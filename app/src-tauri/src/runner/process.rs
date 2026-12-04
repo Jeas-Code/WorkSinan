@@ -2,7 +2,11 @@
 use std::fs;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "windows"))]
+use std::path::PathBuf;
+#[cfg(target_os = "windows")]
+use std::process::Stdio;
 
 use tokio::process::Command as TokioCommand;
 
@@ -278,7 +282,6 @@ pub(crate) fn kill_pid(pid: u32) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         let status = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(0x0800_0000)

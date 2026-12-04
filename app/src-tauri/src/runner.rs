@@ -1803,14 +1803,17 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_resolves_npm_wrapper_to_real_path() {
-        // 只验证"解析结果是一个真实存在的文件"，不依赖具体装了什么工具
-        for name in ["codex", "node"] {
-            let resolved = super::resolve_executable(name);
-            assert!(
-                std::path::Path::new(&resolved).is_file(),
-                "{name} 应解析为真实文件，实际得到 {resolved}"
-            );
-        }
+        // node 是本项目（Tauri + npm）的构建前提，CI 与开发机都必然存在；
+        // codex 等 AI CLI 并非必装，不能作为测试前提（CI 上就因此失败过）。
+        let resolved = super::resolve_executable("node");
+        assert!(
+            std::path::Path::new(&resolved).is_file(),
+            "node 应解析为真实文件，实际得到 {resolved}"
+        );
+
+        // 找不到的命令原样返回，由系统在启动时报错，解析阶段不做兜底猜测
+        let missing = "worksinan-definitely-missing-tool";
+        assert_eq!(super::resolve_executable(missing), missing);
     }
 
     fn sample_task(output_dir: PathBuf) -> Task {

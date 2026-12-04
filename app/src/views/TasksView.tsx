@@ -107,6 +107,61 @@ function workDirLabel(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+const WORK_DIR_HISTORY_KEY = "worksinan.workDirHistory";
+const WORK_DIR_HISTORY_MAX = 8;
+
+/** 工作目录历史只存在本机，换机器不共享；读坏数据时退化成空列表 */
+function readWorkDirHistory(): string[] {
+  try {
+    const raw = window.localStorage.getItem(WORK_DIR_HISTORY_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+      .map((item) => item.trim())
+      .slice(0, WORK_DIR_HISTORY_MAX);
+  } catch {
+    return [];
+  }
+}
+
+function writeWorkDirHistory(list: string[]) {
+  try {
+    window.localStorage.setItem(WORK_DIR_HISTORY_KEY, JSON.stringify(list));
+  } catch {
+    // 本地存储不可用时只是少了历史列表，不影响任务本身
+  }
+}
+
+/** 最近使用过的目录提到最前，重复项不追加 */
+function rememberWorkDir(path: string): string[] {
+  const value = path.trim();
+  if (!value) return readWorkDirHistory();
+  const next = [
+    value,
+    ...readWorkDirHistory().filter((item) => item !== value),
+  ].slice(0, WORK_DIR_HISTORY_MAX);
+  writeWorkDirHistory(next);
+  return next;
+}
+
+/** 任务列表里出现过的目录也并入历史，升级前用过的目录同样可选 */
+function mergeWorkDirHistory(paths: string[]): string[] {
+  const current = readWorkDirHistory();
+  const seen = new Set(current);
+  const appended = paths
+    .map((path) => path.trim())
+    .filter((path) => {
+      if (!path || seen.has(path)) return false;
+      seen.add(path);
+      return true;
+    });
+  if (appended.length === 0) return current;
+  const next = [...current, ...appended].slice(0, WORK_DIR_HISTORY_MAX);
+  writeWorkDirHistory(next);
+  return next;
+}
+
 /**
  * 标签颜色由名称哈希决定：刷新、换机器都保持同色，也不需要把色值存进数据库。
  */
@@ -390,6 +445,11 @@ export default function TasksView({ bootstrap, notify }: Props) {
         if (seq !== requestSeq.current) return;
         setTotal(page.total);
         setCounts(page.statusCounts);
+        mergeWorkDirHistory(
+          page.workDirs
+            .map((item) => item.path)
+            .filter((path): path is string => Boolean(path)),
+        );
         setTasks((prev) => {
           if (!options.append) return page.items;
           const seen = new Set(prev.map((task) => task.id));
@@ -1011,6 +1071,8 @@ function TaskFormModal({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [workDir, setWorkDir] = useState("");
+  const [workDirHistory, setWorkDirHistory] = useState<string[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [newTag, setNewTag] = useState("");
@@ -1052,9 +1114,34 @@ function TaskFormModal({
     setSubmitting("");
     setPendingAttachments([]);
     setDragActive(false);
+    setWorkDirHistory(readWorkDirHistory());
+    setHistoryOpen(false);
     createdTaskId.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, task?.id, defaultTool]);
+
+  // 历史下拉点外部自动收起，避免挡住下面的标签与文档区
+  useEffect(() => {
+    if (!historyOpen) return;
+    const handle = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest("[data-workdir-history]")) setHistoryOpen(false);
+    };
+    document.addEventListener("mousedown", handle);
+    return () => document.removeEventListener("mousedown", handle);
+  }, [historyOpen]);
+
+  const pickHistoryDir = (path: string) => {
+    setWorkDir(path);
+    setWorkDirHistory(rememberWorkDir(path));
+    setHistoryOpen(false);
+  };
+
+  const forgetHistoryDir = (path: string) => {
+    const next = readWorkDirHistory().filter((item) => item !== path);
+    writeWorkDirHistory(next);
+    setWorkDirHistory(next);
+  };
 
   const toggleTag = (name: string) => {
     setSelectedTags((prev) => {
@@ -1130,7 +1217,11 @@ function TaskFormModal({
         multiple: false,
         title: "选择 AI 工作目录",
       });
-      if (typeof picked === "string") setWorkDir(picked);
+      if (typeof picked === "string") {
+        setWorkDir(picked);
+        // 选过就记住，下次新建任务可以直接从历史下拉里选
+        setWorkDirHistory(rememberWorkDir(picked));
+      }
     } catch (error) {
       notify(`选择目录失败：${errText(error)}`, "error");
     }
@@ -1295,6 +1386,8 @@ function TaskFormModal({
       notify("请选择要派发的 AI 工具", "error");
       return;
     }
+    // 手输的目录也纳入历史，方便下次快速选择
+    if (workDir.trim()) setWorkDirHistory(rememberWorkDir(workDir));
     setSubmitting(dispatchNow ? "dispatch" : "create");
     try {
       const input: NewTaskInput = {
@@ -1480,6 +1573,58 @@ function TaskFormModal({
             <SecondaryButton onClick={() => void pickWorkDir()} className="shrink-0">
               <FolderSearch size={13} /> 选择目录
             </SecondaryButton>
+            {workDirHistory.length > 0 ? (
+              <div
+                className="relative shrink-0"
+                title="从最近使用的目录中快速选择"
+                data-workdir-history
+              >
+                <SecondaryButton
+                  onClick={() => setHistoryOpen((prev) => !prev)}
+                  className="whitespace-nowrap"
+                >
+                  <History size={13} /> 历史
+                </SecondaryButton>
+                {historyOpen ? (
+                  <div className="absolute right-0 top-full z-20 mt-1 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
+                    <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 text-[11px] text-slate-400">
+                      <span>最近使用的目录</span>
+                      <span>点击填入</span>
+                    </div>
+                    <ul className="max-h-60 overflow-y-auto py-1">
+                      {workDirHistory.map((path) => (
+                        <li key={path} className="group flex items-center gap-1 px-1">
+                          <button
+                            type="button"
+                            onClick={() => pickHistoryDir(path)}
+                            title={path}
+                            className="flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-2 text-left transition hover:bg-slate-50"
+                          >
+                            <FolderOpen size={13} className="mt-0.5 shrink-0 text-slate-400" />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-xs font-medium text-slate-700">
+                                {workDirLabel(path)}
+                              </span>
+                              <span className="block truncate text-[10.5px] text-slate-400">
+                                {path}
+                              </span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => forgetHistoryDir(path)}
+                            title="从历史中移除"
+                            className="shrink-0 rounded p-1 text-slate-300 opacity-0 transition hover:text-rose-500 group-hover:opacity-100"
+                          >
+                            <X size={12} />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {workDir ? (
               <IconAction title="清除工作目录" onClick={() => setWorkDir("")}>
                 <X size={14} />

@@ -346,6 +346,111 @@ fn resolve_executable(exe: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+/// macOS/Linux 上把工具名解析为真实可执行文件路径。
+///
+/// 从 Finder / Launchpad 启动的应用继承的是极简 PATH（通常只有
+/// /usr/bin:/bin:/usr/sbin:/sbin），`codex`、`workbuddy` 这类装在
+/// ~/.local/bin、/opt/homebrew/bin 里的命令直接按名字 spawn 会报
+/// "No such file or directory (os error 2)"。这里补查 PATH 与常见目录。
+#[cfg(not(target_os = "windows"))]
+fn resolve_executable(exe: &str) -> String {
+    let trimmed = exe.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return trimmed.to_string();
+    }
+    if Path::new(trimmed).is_file() {
+        return trimmed.to_string();
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/bin", ".cargo/bin", ".bun/bin", "bin"] {
+            dirs.push(home.join(rel));
+        }
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    for dir in dirs {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 在 macOS 应用目录里按名字匹配 .app 包。
+///
+/// desktop 模式的 executable 通常写应用名（workbuddy / trae-cn / claude-desktop），
+/// 它既不是 PATH 里的命令，也不是 .app 内的真实可执行文件名，只能交给 `open -a`。
+#[cfg(target_os = "macos")]
+fn find_macos_app(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("app"))
+        .unwrap_or(false)
+        && direct.exists()
+    {
+        return Some(direct.to_path_buf());
+    }
+    let want = normalize_app_name(trimmed);
+    if want.is_empty() {
+        return None;
+    }
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join("Applications"));
+    }
+    for root in roots {
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .map(|ext| ext.eq_ignore_ascii_case("app"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(stem) => stem,
+                None => continue,
+            };
+            let normalized = normalize_app_name(stem);
+            // claude-desktop -> claudedesktop -> claude，对应 Claude.app
+            let want_base = want.trim_end_matches("desktop").trim_end_matches("app");
+            let app_base = normalized
+                .trim_end_matches("desktop")
+                .trim_end_matches("app");
+            if normalized == want || app_base == want_base {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// 应用名归一化：忽略大小写、空格、连字符等差异
+#[cfg(target_os = "macos")]
+fn normalize_app_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand {
     #[cfg(target_os = "windows")]
     {
@@ -948,23 +1053,37 @@ fn launch_desktop(
         .map(|a| substitute(a, vars))
         .collect();
 
-    let mut command = std::process::Command::new({
-        #[cfg(target_os = "windows")]
-        {
-            resolve_executable(&tool.executable)
+    // macOS 的桌面应用通常只能通过 .app 包启动：按名字直接 spawn 会因找不到
+    // 可执行文件而报 os error 2，所以先匹配 .app，再用 open -a 唤起。
+    // 其余平台仍按可执行文件/命令名启动，并把名字解析成真实路径。
+    #[cfg(target_os = "macos")]
+    let mut command = match find_macos_app(&tool.executable) {
+        Some(app) => {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg("-a").arg(&app);
+            if !args.is_empty() {
+                cmd.arg("--args").args(&args);
+            }
+            cmd
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            tool.executable.clone()
+        None => {
+            let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
+            cmd.args(&args);
+            cmd
         }
-    });
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = {
+        let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
+        cmd.args(&args);
+        cmd
+    };
     let run_dir = task
         .work_dir
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| out_dir.to_path_buf());
     command
-        .args(&args)
         .current_dir(&run_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -978,7 +1097,10 @@ fn launch_desktop(
     let pid = match command.spawn() {
         Ok(child) => child.id(),
         Err(e) => {
-            let message = format!("唤起桌面工具失败: {e}");
+            let message = format!(
+                "唤起桌面工具失败（{}）: {e}；请检查 executable 配置或改用完整路径",
+                tool.executable
+            );
             if let Ok(conn) = db_handle.lock() {
                 let _ = db::set_task_status(&conn, &task.id, "failed", Some(0));
             }

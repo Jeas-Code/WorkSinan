@@ -1,0 +1,86 @@
+# WorkAssistant 工具与调度配置示例
+#
+# 客户端首次启动时会自动在工作区生成 config/tools.yaml，通常无需手动创建。
+# 如需自定义，可将本文件复制为 config/tools.yaml 后按需修改。
+#
+# 占位符说明：
+#   {prompt}          任务提示词
+#   {output_dir}      本次任务的产物目录 outputs/<task_id>/
+#   {workspace_root}  当前工作区根目录
+
+# 当前工作区路径；留空或与客户端所选工作区一致。
+workspace_root: ""
+
+scheduler:
+  # 主动巡检开关与轮询间隔（秒）
+  enabled: true
+  interval_seconds: 60
+  # 同时执行的任务数上限
+  max_concurrency: 2
+
+mcp_server:
+  # 仅允许环回地址，其他地址会回退为 127.0.0.1
+  host: "127.0.0.1"
+  port: 18765
+
+tools:
+  codex_cli:
+    name: "Codex CLI"
+    mode: "cli"
+    executable: "codex"
+    args_template: ["exec", "--full-auto", "{prompt}"]
+    context_file: "AGENTS.md"
+    quota:
+      type: "window_limit"
+      max_requests_per_5h: 50
+      warn_threshold: 0.8
+
+  claude_cli:
+    name: "Claude Code"
+    mode: "cli"
+    executable: "claude"
+    args_template: ["-p", "{prompt}", "--output-format", "stream-json"]
+    context_file: "CLAUDE.md"
+    quota:
+      type: "token_billing"
+      monthly_budget_usd: 100.0
+      warn_threshold: 0.85
+
+  antigravity_cli:
+    name: "Antigravity CLI"
+    mode: "cli"
+    # 如不在 PATH 中，请填写可执行文件的绝对路径
+    executable: "agy"
+    args_template: ["run", "--prompt", "{prompt}"]
+    context_file: "GEMINI.md"
+    quota:
+      type: "daily_limit"
+      max_requests_per_day: 200
+      warn_threshold: 0.8
+
+  antigravity_desktop:
+    name: "Antigravity IDE"
+    mode: "desktop"
+    executable: "antigravity"
+    args_template: ["{output_dir}"]
+    context_file: "GEMINI.md"
+    mcp_enabled: true
+
+  claude_desktop:
+    name: "Claude Desktop"
+    mode: "desktop"
+    executable: "claude-desktop"
+    args_template: []
+    context_file: "CLAUDE.md"
+    mcp_enabled: true
+
+  builtin_test:
+    name: "内置链路测试 (Node)"
+    mode: "cli"
+    executable: "node"
+    args_template: ["{workspace_root}/config/test_agent.js", "{output_dir}"]
+    context_file: "AGENTS.md"
+    quota:
+      type: "daily_limit"
+      max_requests_per_day: 100
+      warn_threshold: 0.8

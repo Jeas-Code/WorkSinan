@@ -1,0 +1,376 @@
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  ServerCog,
+  XCircle,
+} from "lucide-react";
+import { api } from "../lib/api";
+import type {
+  Bootstrap,
+  QuotaLog,
+  ToastTone,
+  ToolProbe,
+  ToolQuota,
+} from "../lib/types";
+import {
+  cn,
+  errText,
+  formatNumber,
+  formatUsd,
+  levelColor,
+  QUOTA_TYPE_LABEL,
+} from "../lib/utils";
+import {
+  EmptyState,
+  ProgressBar,
+  SecondaryButton,
+  SectionCard,
+} from "../components/ui";
+
+interface Props {
+  bootstrap: Bootstrap;
+  notify: (message: string, tone?: ToastTone) => void;
+}
+
+export default function MonitorView({ bootstrap, notify }: Props) {
+  const [probes, setProbes] = useState<ToolProbe[]>([]);
+  const [quotas, setQuotas] = useState<ToolQuota[]>([]);
+  const [logs, setLogs] = useState<QuotaLog[]>([]);
+  const [probing, setProbing] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  const loadQuotas = useCallback(async () => {
+    try {
+      const [quotaData, logData] = await Promise.all([
+        api.getQuotaOverview(),
+        api.listQuotaLogs(120),
+      ]);
+      setQuotas(quotaData);
+      setLogs(logData);
+    } catch (error) {
+      notify(`读取额度数据失败：${errText(error)}`, "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  const refreshProbes = useCallback(async () => {
+    setProbing(true);
+    try {
+      setProbes(await api.probeTools());
+    } catch (error) {
+      notify(`探测 AI 工具失败：${errText(error)}`, "error");
+    } finally {
+      setProbing(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadQuotas();
+    void refreshProbes();
+  }, [loadQuotas, refreshProbes]);
+
+  useEffect(() => {
+    const subscriptions = [
+      listen("tasks-changed", () => void loadQuotas()),
+      listen("task-updated", () => void loadQuotas()),
+    ];
+    return () => {
+      subscriptions.forEach((p) => p.then((unlisten) => unlisten()));
+    };
+  }, [loadQuotas]);
+
+  const resetOne = async (toolKey: string, name: string) => {
+    if (!window.confirm(`确定重置「${name}」的额度统计吗？历史流水会被清空。`)) return;
+    try {
+      await api.resetQuota(toolKey);
+      await loadQuotas();
+      notify(`${name} 的额度统计已重置`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
+  const resetAll = async () => {
+    if (!window.confirm("确定重置所有工具的额度统计吗？")) return;
+    try {
+      await api.resetQuota(null);
+      await loadQuotas();
+      notify("全部额度统计已重置", "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
+  const onlineCount = probes.filter((probe) => probe.found).length;
+
+  return (
+    <div className="flex h-full flex-col">
+      <header className="flex items-start justify-between gap-4 border-b border-slate-200 bg-white/85 px-8 py-6 backdrop-blur">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900">
+            额度与工具监控
+          </h1>
+          <p className="mt-1 text-xs text-slate-500">
+            探测本机 AI 工具可用性，聚合调用次数、Token 与费用，超限时及时切换工具
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <SecondaryButton onClick={() => void refreshProbes()} disabled={probing}>
+            {probing ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <RefreshCw size={14} />
+            )}
+            刷新探测
+          </SecondaryButton>
+          <SecondaryButton onClick={() => void resetAll()}>
+            <RotateCcw size={14} /> 重置全部统计
+          </SecondaryButton>
+        </div>
+      </header>
+
+      <div className="flex-1 space-y-5 overflow-y-auto px-8 py-6">
+        <SectionCard
+          title="本机 AI 工具"
+          description={`已检测到 ${onlineCount} / ${probes.length} 个可用工具`}
+          actions={
+            <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              <ServerCog size={13} /> 通过系统 PATH 探测
+            </span>
+          }
+        >
+          <div className="grid grid-cols-2 gap-3 xl:grid-cols-3">
+            {probes.map((probe) => (
+              <div
+                key={probe.key}
+                className={cn(
+                  "rounded-xl border p-4 transition",
+                  probe.found
+                    ? "border-slate-200 bg-white"
+                    : "border-slate-100 bg-slate-50/70",
+                )}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      {probe.found ? (
+                        <CheckCircle2 size={14} className="text-emerald-500" />
+                      ) : (
+                        <XCircle size={14} className="text-slate-300" />
+                      )}
+                      <p className="truncate text-xs font-medium text-slate-800">
+                        {probe.name}
+                      </p>
+                    </div>
+                    <p className="mt-1 font-mono text-[10px] text-slate-400">
+                      {probe.executable} · {probe.mode === "cli" ? "CLI" : "桌面"}
+                    </p>
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-md px-1.5 py-0.5 text-[10px]",
+                      probe.found
+                        ? "bg-emerald-50 text-emerald-600"
+                        : "bg-slate-100 text-slate-400",
+                    )}
+                  >
+                    {probe.found ? "在线" : "未安装"}
+                  </span>
+                </div>
+                <p
+                  className="mt-2 truncate text-[10.5px] text-slate-500"
+                  title={probe.version ?? probe.path ?? ""}
+                >
+                  {probe.version ?? probe.path ?? "未探测到可执行文件"}
+                </p>
+              </div>
+            ))}
+            {probes.length === 0 ? (
+              <p className="col-span-2 py-6 text-center text-xs text-slate-400 xl:col-span-3">
+                {probing ? "正在探测本机工具…" : "暂无工具配置"}
+              </p>
+            ) : null}
+          </div>
+        </SectionCard>
+
+        <SectionCard
+          title="额度使用情况"
+          description="数据来自每次任务执行后写入的 quota_logs 流水"
+          actions={
+            <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              <BarChart3 size={13} /> 近 5 小时 / 今日 / 本月
+            </span>
+          }
+        >
+          {loading ? (
+            <div className="flex justify-center py-10 text-slate-400">
+              <Loader2 className="animate-spin" size={20} />
+            </div>
+          ) : quotas.length === 0 ? (
+            <p className="py-6 text-center text-xs text-slate-400">暂无工具配置</p>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              {quotas.map((quota) => {
+                const color = levelColor(quota.level);
+                return (
+                  <div
+                    key={quota.key}
+                    className="rounded-xl border border-slate-200 p-4"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-xs font-semibold text-slate-800">{quota.name}</p>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                            {quota.mode === "cli" ? "CLI" : "桌面"}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[10.5px] text-slate-400">
+                          {quota.quotaType
+                            ? QUOTA_TYPE_LABEL[quota.quotaType] ?? quota.quotaType
+                            : "未配置额度规则"}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {quota.level === "exceeded" ? (
+                          <span className="rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 ring-1 ring-inset ring-rose-200">
+                            已超限
+                          </span>
+                        ) : quota.level === "warn" ? (
+                          <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 ring-1 ring-inset ring-amber-200">
+                            接近上限
+                          </span>
+                        ) : (
+                          <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 ring-1 ring-inset ring-emerald-200">
+                            正常
+                          </span>
+                        )}
+                        <button
+                          onClick={() => void resetOne(quota.key, quota.name)}
+                          title="重置该工具统计"
+                          className="rounded-md p-1 text-slate-300 transition hover:bg-slate-100 hover:text-slate-500"
+                        >
+                          <RotateCcw size={12} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex items-center gap-2">
+                      <ProgressBar
+                        value={Math.min(100, quota.ratio * 100)}
+                        color={color.bar}
+                        height="h-2"
+                      />
+                      <span className={cn("w-12 text-right text-[10.5px] font-medium", color.text)}>
+                        {Math.round(quota.ratio * 100)}%
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[10.5px] text-slate-400">{quota.message}</p>
+
+                    <div className="mt-3 grid grid-cols-4 gap-2 rounded-lg bg-slate-50 px-3 py-2 text-center">
+                      <div>
+                        <p className="text-[10px] text-slate-400">近 5 小时</p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {formatNumber(quota.calls5h)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400">今日调用</p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {formatNumber(quota.callsToday)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400">本月 Token</p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {formatNumber(
+                            quota.inputTokensMonth + quota.outputTokensMonth,
+                          )}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400">本月费用</p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {formatUsd(quota.costMonth)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </SectionCard>
+
+        <SectionCard
+          title="消耗流水"
+          description="最近 120 条任务执行记录，可用于核对用量与费用"
+          actions={
+            <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              <Activity size={13} /> {logs.length} 条
+            </span>
+          }
+        >
+          {logs.length === 0 ? (
+            <EmptyState
+              icon={<AlertTriangle size={20} />}
+              title="还没有消耗记录"
+              description="派发一次任务后，执行结束会自动写入 Token 与费用流水。"
+            />
+          ) : (
+            <div className="max-h-80 overflow-auto rounded-xl border border-slate-200">
+              <table className="w-full min-w-[720px] text-left text-xs">
+                <thead className="sticky top-0 bg-slate-50 text-[10.5px] uppercase tracking-wide text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">时间</th>
+                    <th className="px-3 py-2 font-medium">工具</th>
+                    <th className="px-3 py-2 font-medium">任务</th>
+                    <th className="px-3 py-2 text-right font-medium">请求数</th>
+                    <th className="px-3 py-2 text-right font-medium">输入 Token</th>
+                    <th className="px-3 py-2 text-right font-medium">输出 Token</th>
+                    <th className="px-3 py-2 text-right font-medium">预估费用</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {logs.map((log) => (
+                    <tr key={log.id} className="border-t border-slate-100">
+                      <td className="whitespace-nowrap px-3 py-2 text-slate-500">
+                        {log.recordedAt}
+                      </td>
+                      <td className="px-3 py-2 font-medium text-slate-700">
+                        {log.toolKey}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[10.5px] text-slate-400">
+                        {log.taskId ? log.taskId.slice(0, 8) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">
+                        {log.requestCount}
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">
+                        {formatNumber(log.inputTokens)}
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">
+                        {formatNumber(log.outputTokens)}
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">
+                        {formatUsd(log.estimatedCostUsd)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}

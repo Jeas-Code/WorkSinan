@@ -1,0 +1,100 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #f8fafc;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}
+
+.markdown-body {
+  @apply text-[14px] leading-7 text-slate-700;
+}
+.markdown-body > *:first-child {
+  margin-top: 0;
+}
+.markdown-body h1 {
+  @apply mb-3 mt-7 text-2xl font-semibold tracking-tight text-slate-900;
+}
+.markdown-body h2 {
+  @apply mb-2 mt-6 border-b border-slate-100 pb-1.5 text-lg font-semibold text-slate-900;
+}
+.markdown-body h3 {
+  @apply mb-2 mt-5 text-[15px] font-semibold text-slate-900;
+}
+.markdown-body p {
+  @apply my-2;
+}
+.markdown-body ul {
+  @apply my-2 list-disc space-y-1 pl-5;
+}
+.markdown-body ol {
+  @apply my-2 list-decimal space-y-1 pl-5;
+}
+.markdown-body li > input[type="checkbox"] {
+  @apply mr-1.5 align-middle;
+}
+.markdown-body a {
+  @apply text-indigo-600 underline decoration-indigo-200 underline-offset-2;
+}
+.markdown-body blockquote {
+  @apply my-3 border-l-4 border-indigo-200 bg-indigo-50/50 px-4 py-2 text-slate-600;
+}
+.markdown-body code {
+  @apply rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-700;
+}
+.markdown-body pre {
+  @apply my-3 overflow-x-auto rounded-xl bg-slate-900 p-4 text-slate-100;
+}
+.markdown-body pre code {
+  @apply bg-transparent p-0 text-[12.5px] text-slate-100;
+}
+.markdown-body table {
+  @apply my-3 w-full border-collapse overflow-hidden rounded-lg text-sm;
+}
+.markdown-body th {
+  @apply border border-slate-200 bg-slate-50 px-3 py-2 text-left font-medium text-slate-700;
+}
+.markdown-body td {
+  @apply border border-slate-200 px-3 py-2;
+}
+.markdown-body hr {
+  @apply my-5 border-slate-200;
+}
+.markdown-body img {
+  @apply my-3 max-w-full rounded-lg;
+}
+
+.terminal-scroll {
+  scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+}

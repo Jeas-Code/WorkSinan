@@ -1,0 +1,26 @@
+# ---- 依赖与构建产物 ----
+node_modules/
+app/node_modules/
+app/dist/
+app/dist-ssr/
+app/src-tauri/target/
+app/src-tauri/gen/
+*.local
+
+# ---- 本地运行数据（工作区） ----
+data/
+logs/
+outputs/
+.screenshots/
+config/tools.yaml
+
+# ---- 环境变量与密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- 编辑器与系统文件 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

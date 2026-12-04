@@ -1,0 +1,33 @@
+[package]
+name = "work-assistant"
+version = "0.1.0"
+description = "WorkAssistant - proactive local AI workbench"
+authors = ["WorkAssistant"]
+edition = "2021"
+
+[lib]
+name = "work_assistant_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-clipboard-manager = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = "0.4"
+tokio = { version = "1", features = ["full"] }
+notify = "6"
+axum = "0.8"
+uuid = { version = "1", features = ["v4"] }
+dirs = "5"
+
+[profile.dev]
+incremental = true

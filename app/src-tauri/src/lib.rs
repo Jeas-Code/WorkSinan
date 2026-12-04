@@ -1,5 +1,7 @@
+pub mod attachments;
 pub mod config;
 pub mod db;
+pub mod import;
 pub mod mcp;
 pub mod runner;
 pub mod scheduler;
@@ -62,6 +64,26 @@ impl EventSink for AppSink {
     fn clipboard(&self, text: &str) {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         let _ = self.app.clipboard().write_text(text);
+    }
+
+    fn clipboard_files(&self, paths: &[PathBuf]) -> Result<(), String> {
+        // Windows 下直接写 CF_HDROP，用户可以在 CLI / AI 客户端里 Ctrl+V 粘贴文件本体；
+        // 其它系统退化为“把路径清单当文本写入”，至少能手动找到文件。
+        match attachments::copy_files_to_clipboard(paths) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let text = paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                use tauri_plugin_clipboard_manager::ClipboardExt;
+                self.app
+                    .clipboard()
+                    .write_text(text)
+                    .map_err(|e| format!("{err}；写入文本也失败: {e}"))
+            }
+        }
     }
 }
 
@@ -912,6 +934,8 @@ fn update_task(
     updated.status = existing.status.clone();
     updated.output_dir = existing.output_dir.clone();
     updated.progress = existing.progress;
+    // 附件通过独立命令增删，编辑表单不会带上它们，这里必须原样保留，否则一改标题就丢附件
+    updated.attachments = existing.attachments.clone();
     // 审核结论只对「当时那一版任务内容」有效：被驳回的任务（review_note 记录驳回原因）
     // 一旦被用户改写，旧原因已经过时，必须清空，否则列表会一直挂着上一轮的驳回提示。
     updated.review_note = None;
@@ -926,6 +950,146 @@ fn update_task(
         json!({ "reason": "updated", "taskId": updated.id }),
     );
     Ok(updated)
+}
+
+// ------------------------------------------------------------------ 命令：附件
+
+fn task_root(state: &AppState) -> Result<PathBuf, String> {
+    Ok(state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone())
+}
+
+/// 追加附件：图片 / 文件会复制到 `data/attachments/<任务ID>/`，清单写回任务
+#[tauri::command]
+async fn save_task_attachments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    files: Vec<attachments::AttachmentInput>,
+) -> Result<db::Task, String> {
+    if files.is_empty() {
+        return Err("没有需要保存的附件".to_string());
+    }
+    let root = task_root(&state)?;
+    let task = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        if task.status == "running" {
+            return Err("任务正在执行，请先中止再修改附件".to_string());
+        }
+        let (list, _saved) = attachments::add_attachments(&root, &id, &task.attachments, files)?;
+        db::set_task_attachments(&conn, &id, &list)?;
+        db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?
+    };
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "attachments", "taskId": id }),
+    );
+    Ok(task)
+}
+
+#[tauri::command]
+fn delete_task_attachment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    attachment_id: String,
+) -> Result<db::Task, String> {
+    let root = task_root(&state)?;
+    let task = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        if task.status == "running" {
+            return Err("任务正在执行，请先中止再修改附件".to_string());
+        }
+        let mut kept = Vec::new();
+        for item in &task.attachments {
+            if item.id == attachment_id {
+                attachments::remove_attachment(&root, item);
+            } else {
+                kept.push(item.clone());
+            }
+        }
+        if kept.len() == task.attachments.len() {
+            return Err("附件不存在（可能已被删除）".to_string());
+        }
+        db::set_task_attachments(&conn, &id, &kept)?;
+        db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?
+    };
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "attachments", "taskId": id }),
+    );
+    Ok(task)
+}
+
+/// 读取附件用于预览：图片返回 data URL，文本返回原文
+#[tauri::command]
+async fn read_task_attachment(
+    state: State<'_, AppState>,
+    id: String,
+    attachment_id: String,
+) -> Result<String, String> {
+    let root = task_root(&state)?;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+    let attachment = task
+        .attachments
+        .iter()
+        .find(|item| item.id == attachment_id)
+        .ok_or_else(|| "附件不存在".to_string())?;
+    attachments::read_attachment(&root, attachment)
+}
+
+/// 把附件文件写进系统剪贴板，直接粘进 CLI / AI 客户端即可
+#[tauri::command]
+async fn copy_task_attachments(state: State<'_, AppState>, id: String) -> Result<usize, String> {
+    let root = task_root(&state)?;
+    let task = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?
+    };
+    if task.attachments.is_empty() {
+        return Err("该任务没有附件".to_string());
+    }
+    let paths: Vec<PathBuf> = task
+        .attachments
+        .iter()
+        .map(|item| attachments::absolute_path(&root, item))
+        .filter(|path| path.exists())
+        .collect();
+    if paths.is_empty() {
+        return Err("附件文件已丢失，请重新上传".to_string());
+    }
+    attachments::copy_files_to_clipboard(&paths)?;
+    Ok(paths.len())
+}
+
+// ------------------------------------------------------------------ 命令：批量导入
+
+/// 批量导入本地文件 / 目录到知识库或会议中心
+#[tauri::command]
+async fn import_documents(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_type: String,
+    paths: Vec<String>,
+    tags: Option<Vec<String>>,
+) -> Result<import::ImportResult, String> {
+    let root = task_root(&state)?;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let result =
+        import::import_documents(&conn, &root, &doc_type, &paths, &tags.unwrap_or_default())?;
+    drop(conn);
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "imported", "count": result.imported.len() }),
+    );
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1769,6 +1933,11 @@ pub fn run() {
             create_tasks_from_todos,
             update_task,
             delete_task,
+            save_task_attachments,
+            delete_task_attachment,
+            read_task_attachment,
+            copy_task_attachments,
+            import_documents,
             list_tags,
             create_tag,
             delete_tag,

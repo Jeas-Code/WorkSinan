@@ -1,9 +1,14 @@
 //! WorkSinan 链路自检工具
 //!
+//! 会真实调用 tools.yaml 里配置的 CLI 工具，跑通「建任务 → 派发 → 日志流 → 产物落盘 → 额度统计」。
+//! 因此运行前必须至少配置一个可用的 CLI 工具（codex_cli / claude_cli ...），
+//! 否则本示例会直接报错退出。
+//!
 //! 用法：
-//!   cargo run --example selftest            创建任务并执行完整 CLI 链路
-//!   cargo run --example selftest -- --create-todo   仅创建一个待办任务（用于 MCP 联调）
-//!   cargo run --example selftest -- --create-auto   创建自动执行任务并等待调度器派发
+//!   cargo run --example selftest                      使用第一个可用的 CLI 工具跑完整链路
+//!   WORKSINAN_SELFTEST_TOOL=claude_cli cargo run --example selftest   指定工具
+//!   cargo run --example selftest -- --create-todo     仅创建一个待办任务（用于 MCP 联调）
+//!   cargo run --example selftest -- --create-auto     创建自动执行任务并等待调度器派发
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -30,6 +35,48 @@ impl EventSink for ConsoleSink {
     fn notify(&self, title: &str, body: &str) {
         println!("[notify] {title} - {body}");
     }
+}
+
+/// 选取自检要调用的工具：优先 `WORKSINAN_SELFTEST_TOOL`，否则取第一个 CLI 模式工具。
+/// 桌面工具在这里没法用——自检需要一个能拿到 stdout 的后台进程。
+fn pick_cli_tool(bundle: &config::ConfigBundle) -> Result<String, String> {
+    let tools = &bundle.tools.tools;
+    if let Ok(explicit) = std::env::var("WORKSINAN_SELFTEST_TOOL") {
+        let key = explicit.trim();
+        if !key.is_empty() {
+            if tools.contains_key(key) {
+                return Ok(key.to_string());
+            }
+            return Err(format!("WORKSINAN_SELFTEST_TOOL={key} 不在 tools.yaml 里"));
+        }
+    }
+    config::ordered_tool_keys(tools)
+        .into_iter()
+        .find(|key| {
+            tools
+                .get(key)
+                .map(|tool| tool.mode == "cli")
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| {
+            "tools.yaml 里没有可用的 CLI 工具，请先配置 codex_cli / claude_cli 后再自检".to_string()
+        })
+}
+
+/// 产物目录里实际落了哪些文件；真实 CLI 的文件名不固定，只做展示不做硬断言
+fn print_artifacts(dir: &str) {
+    let path = std::path::Path::new(dir);
+    let mut files: Vec<String> = std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    println!("OUTPUT_DIR={dir}");
+    println!("ARTIFACTS={}", files.join(", "));
 }
 
 #[tokio::main]
@@ -69,11 +116,14 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    let tool_key = pick_cli_tool(&bundle)?;
+    println!("自检工具: {tool_key}");
+
     if args.iter().any(|arg| arg == "--create-auto") {
         let task = db::Task::new(
-            "调度器自检：自动派发内置测试 Agent".to_string(),
-            "验证 scheduler 定时扫描 auto_run 待办并派发给 CLI 工具，自动生成产物。".to_string(),
-            Some("builtin_test".to_string()),
+            "调度器自检：自动派发给 CLI 工具".to_string(),
+            "验证 scheduler 定时扫描 auto_run 待办并派发，自动生成产物。".to_string(),
+            Some(tool_key.clone()),
             true,
             context_doc_ids,
         );
@@ -91,24 +141,9 @@ async fn main() -> Result<(), String> {
                             .display()
                             .to_string()
                     });
-                    let product = std::path::Path::new(&dir).join("PRODUCT.md");
-                    let result = std::path::Path::new(&dir).join("RESULT.md");
-                    println!("OUTPUT_DIR={dir}");
-                    println!(
-                        "PRODUCT_EXISTS={} PATH={}",
-                        product.exists(),
-                        product.display()
-                    );
-                    println!(
-                        "RESULT_EXISTS={} PATH={}",
-                        result.exists(),
-                        result.display()
-                    );
+                    print_artifacts(&dir);
                     if task.status != "waiting_review" {
                         return Err(format!("调度器任务未成功: {}", task.status));
-                    }
-                    if !product.exists() || !result.exists() {
-                        return Err("调度器任务未生成 PRODUCT.md / RESULT.md".to_string());
                     }
                     println!("SCHEDULER_OK");
                     return Ok(());
@@ -122,10 +157,9 @@ async fn main() -> Result<(), String> {
     }
 
     let task = db::Task::new(
-        "链路自检：生成工作台交付说明".to_string(),
-        "读取关联的会议文档，在当前产物目录生成 PRODUCT.md 交付说明，并输出 token 用量。"
-            .to_string(),
-        Some("builtin_test".to_string()),
+        "链路自检：用真实 CLI 跑通派发与产物落盘".to_string(),
+        "读取关联的会议文档，在当前产物目录产出交付说明，并输出 token 用量。".to_string(),
+        Some(tool_key.clone()),
         false,
         context_doc_ids,
     );
@@ -174,19 +208,7 @@ async fn main() -> Result<(), String> {
             .display()
             .to_string()
     });
-    println!("OUTPUT_DIR={output_dir}");
-    let product = std::path::Path::new(&output_dir).join("PRODUCT.md");
-    let result = std::path::Path::new(&output_dir).join("RESULT.md");
-    println!(
-        "PRODUCT_EXISTS={} PATH={}",
-        product.exists(),
-        product.display()
-    );
-    println!(
-        "RESULT_EXISTS={} PATH={}",
-        result.exists(),
-        result.display()
-    );
+    print_artifacts(&output_dir);
     println!("--- run.log tail ---");
     let log = runner::read_task_log(&workspace_root, &final_task);
     let tail: String = log
@@ -202,16 +224,16 @@ async fn main() -> Result<(), String> {
     {
         let conn = db_handle.lock().map_err(|_| "数据库锁失败".to_string())?;
         println!(
-            "QUOTA builtin_test: {:?}",
-            db::quota_summary(&conn, "builtin_test")?
+            "QUOTA {tool_key}: {:?}",
+            db::quota_summary(&conn, &tool_key)?
         );
     }
 
     if final_task.status != "waiting_review" {
         return Err(format!("任务未进入待审核状态: {}", final_task.status));
     }
-    if !product.exists() || !result.exists() {
-        return Err("未生成 PRODUCT.md / RESULT.md".to_string());
+    if log.trim().is_empty() {
+        return Err("任务没有任何日志输出，CLI 可能未真正启动".to_string());
     }
     println!("SELFTEST_OK");
     Ok(())

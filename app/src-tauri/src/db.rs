@@ -23,6 +23,22 @@ pub struct Document {
     pub updated_at: String,
 }
 
+/// 任务附件（图片 / 文档 / 任意文件）。
+///
+/// `rel_path` 是相对工作区根目录的路径（`data/attachments/<任务ID>/<文件名>`），
+/// 派发任务时会被写进上下文文件，AI 可直接按绝对路径读取。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub id: String,
+    /// 展示用文件名（可能因为重名被追加序号）
+    pub name: String,
+    pub rel_path: String,
+    pub size: u64,
+    /// image / text / binary，前端据此决定预览方式
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -33,6 +49,9 @@ pub struct Task {
     pub assigned_tool: Option<String>,
     pub auto_run: bool,
     pub context_doc_ids: Vec<String>,
+    /// 任务描述里上传的图片与附件
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     /// 用户指定的本地工作目录：AI 可在其中检索资料，界面也按它分类任务
     pub work_dir: Option<String>,
     /// 任务分类标签（自由文本，规范化后存 JSON 数组）
@@ -89,6 +108,7 @@ impl Task {
             assigned_tool,
             auto_run,
             context_doc_ids,
+            attachments: Vec::new(),
             work_dir: None,
             tags: Vec::new(),
             output_dir: None,
@@ -143,10 +163,11 @@ const MIGRATIONS: &[Migration] = &[
     (3, migrate_document_versions),
     (4, migrate_task_tags),
     (5, migrate_task_work_dir),
+    (6, migrate_task_attachments),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 5;
+pub const LATEST_VERSION: i64 = 6;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -453,6 +474,11 @@ fn migrate_task_work_dir(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("创建任务工作目录索引失败: {e}"))
 }
 
+/// v6：任务附件清单（JSON 数组，文件本体存放在 data/attachments/<任务ID>/ 下）
+fn migrate_task_attachments(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "tasks", "attachments", "TEXT DEFAULT '[]'")
+}
+
 // ---------------------------------------------------------------- documents
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_document(
@@ -590,11 +616,12 @@ pub fn all_document_rel_paths(conn: &Connection) -> Result<Vec<String>, String> 
 
 // -------------------------------------------------------------------- tasks
 
-const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir";
+const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]')";
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let ctx: String = row.get(6)?;
     let tags: String = row.get(13)?;
+    let attachments: String = row.get(15)?;
     Ok(Task {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -611,13 +638,14 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         updated_at: row.get(12)?,
         tags: serde_json::from_str(&tags).unwrap_or_default(),
         work_dir: row.get(14)?,
+        attachments: serde_json::from_str(&attachments).unwrap_or_default(),
     })
 }
 
 pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             task.id,
             task.title,
@@ -633,7 +661,8 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.created_at,
             task.updated_at,
             tags_to_json(&task.tags),
-            task.work_dir
+            task.work_dir,
+            attachments_to_json(&task.attachments)
         ],
     )
     .map_err(|e| format!("创建任务失败: {e}"))?;
@@ -644,7 +673,7 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
     // 编辑任务等于换了一版需求，上一轮的审核结论（通过/驳回）不再成立，一并清空。
     // 之前这里不碰 review_note，导致被驳回的任务改完仍挂着旧的驳回原因。
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10 WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -654,11 +683,30 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
             now_string(),
             tags_to_json(&task.tags),
             task.id,
-            task.work_dir
+            task.work_dir,
+            attachments_to_json(&task.attachments)
         ],
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
     Ok(())
+}
+
+/// 只写附件清单：附件可能在表单落库前后被单独增删，避免整条任务被旧快照覆盖
+pub fn set_task_attachments(
+    conn: &Connection,
+    id: &str,
+    attachments: &[Attachment],
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE tasks SET attachments=?1, updated_at=?2 WHERE id=?3",
+        params![attachments_to_json(attachments), now_string(), id],
+    )
+    .map_err(|e| format!("更新任务附件失败: {e}"))?;
+    Ok(())
+}
+
+fn attachments_to_json(items: &[Attachment]) -> String {
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn apply_review(conn: &Connection, id: &str, approved: bool, note: &str) -> Result<(), String> {

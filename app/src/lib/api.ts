@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ArtifactListing,
+  AttachmentInput,
   Bootstrap,
   DocumentHit,
   DocumentItem,
   DocumentVersion,
+  ImportResult,
   McpClient,
   McpSnippet,
   McpStatus,
@@ -49,6 +51,9 @@ export const api = {
     invoke<DocumentItem>("update_document_tags", { relPath, tags }),
   listDocumentVersions: (relPath: string) =>
     invoke<DocumentVersion[]>("list_document_versions", { relPath }),
+  /** 批量导入本地文件 / 目录到知识库或会议中心 */
+  importDocuments: (docType: "knowledge" | "meeting", paths: string[], tags: string[] = []) =>
+    invoke<ImportResult>("import_documents", { docType, paths, tags }),
   readDocumentVersion: (versionId: number) =>
     invoke<string>("read_document_version", { versionId }),
   restoreDocumentVersion: (relPath: string, versionId: number) =>
@@ -75,6 +80,15 @@ export const api = {
     invoke<TaskItem[]>("create_tasks_from_todos", { inputs }),
   updateTask: (id: string, input: NewTaskInput) =>
     invoke<TaskItem>("update_task", { id, input }),
+  /** 追加任务附件（图片 / 文件），返回带最新附件清单的任务 */
+  saveTaskAttachments: (id: string, files: AttachmentInput[]) =>
+    invoke<TaskItem>("save_task_attachments", { id, files }),
+  deleteTaskAttachment: (id: string, attachmentId: string) =>
+    invoke<TaskItem>("delete_task_attachment", { id, attachmentId }),
+  readTaskAttachment: (id: string, attachmentId: string) =>
+    invoke<string>("read_task_attachment", { id, attachmentId }),
+  /** 把附件文件写进系统剪贴板，可直接粘进 CLI / AI 客户端 */
+  copyTaskAttachments: (id: string) => invoke<number>("copy_task_attachments", { id }),
   reviewTask: (id: string, approved: boolean, note?: string) =>
     invoke<void>("review_task", { id, approved, note: note ?? null }),
   listTaskRuns: (id: string) => invoke<TaskRun[]>("list_task_runs", { id }),

@@ -51,6 +51,34 @@ export interface DocumentItem {
   updatedAt: string;
 }
 
+/** 任务附件：图片 / 文档 / 任意文件，文件本体存放在工作区 data/attachments 下 */
+export interface Attachment {
+  id: string;
+  name: string;
+  relPath: string;
+  size: number;
+  kind: "image" | "text" | "binary" | string;
+}
+
+/** 提交给后端的附件：给路径（文件选择器）或给 base64（粘贴 / 拖拽） */
+export interface AttachmentInput {
+  name?: string;
+  path?: string;
+  dataBase64?: string;
+}
+
+export interface ImportSkippedFile {
+  path: string;
+  reason: string;
+}
+
+export interface ImportResult {
+  scanned: number;
+  imported: DocumentItem[];
+  skipped: ImportSkippedFile[];
+  targetDir: string;
+}
+
 export type TaskStatus =
   | "todo"
   | "running"
@@ -66,6 +94,8 @@ export interface TaskItem {
   assignedTool?: string | null;
   autoRun: boolean;
   contextDocIds: string[];
+  /** 任务描述里上传的图片与附件 */
+  attachments: Attachment[];
   /** 用户指定的本地工作目录，AI 可在其中检索资料 */
   workDir?: string | null;
   /** 任务分类标签，用于「按标签」分组展示 */

@@ -11,6 +11,7 @@ fn sample_task() -> Task {
         assigned_tool: Some("claude".to_string()),
         auto_run: false,
         context_doc_ids: Vec::new(),
+        attachments: Vec::new(),
         tags: Vec::new(),
         work_dir: None,
         output_dir: None,

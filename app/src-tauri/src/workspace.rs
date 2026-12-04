@@ -252,7 +252,7 @@ pub fn read_document(root: &Path, rel_path: &str) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("读取文档失败: {e}"))
 }
 
-fn sanitize_file_stem(title: &str) -> String {
+pub(crate) fn sanitize_file_stem(title: &str) -> String {
     let mut out = String::new();
     for ch in title.chars() {
         if ch.is_control() {

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   CalendarDays,
   CheckSquare,
   Eye,
   FileText,
+  FileUp,
+  FolderInput,
   History,
   ListChecks,
   Loader2,
@@ -91,6 +94,7 @@ export default function DocWorkbench({
   const [showTodos, setShowTodos] = useState(false);
   const [todoSubmitting, setTodoSubmitting] = useState(false);
   const [extracting, setExtracting] = useState(false);
+  const [importing, setImporting] = useState<"" | "files" | "dir">("");
 
   const [showRename, setShowRename] = useState(false);
   const [showTags, setShowTags] = useState(false);
@@ -270,6 +274,69 @@ export default function DocWorkbench({
     }
   };
 
+  /** 导入结果统一提示：成功数量 + 前几条跳过原因，避免用户以为文件悄悄丢了 */
+  const runImport = async (paths: string[], kind: "files" | "dir") => {
+    if (paths.length === 0) return;
+    setImporting(kind);
+    try {
+      const result = await api.importDocuments(docType, paths);
+      const data = await refreshList();
+      if (result.imported.length > 0) {
+        const first = data.find((doc) => doc.relPath === result.imported[0].relPath);
+        if (first) setSelected(first);
+      }
+      const skipped = result.skipped
+        .slice(0, 3)
+        .map((item) => `${item.path.split(/[\\/]/).pop() ?? item.path}：${item.reason}`);
+      if (result.imported.length === 0) {
+        notify(`没有导入任何文档${skipped.length ? `：${skipped.join("；")}` : ""}`, "error");
+        return;
+      }
+      const skipNote =
+        result.skipped.length > 0
+          ? `，跳过 ${result.skipped.length} 个（${skipped[0]}）`
+          : "";
+      notify(`已导入 ${result.imported.length} 篇文档${skipNote}`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setImporting("");
+    }
+  };
+
+  const importFiles = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: true,
+        title: docType === "knowledge" ? "选择要导入知识库的文件" : "选择要导入会议中心的文件",
+        filters: [
+          {
+            name: "文档",
+            extensions: ["md", "markdown", "txt", "csv", "docx", "xlsx"],
+          },
+        ],
+      });
+      if (!picked) return;
+      await runImport(Array.isArray(picked) ? picked : [picked], "files");
+    } catch (error) {
+      notify(`选择文件失败：${errText(error)}`, "error");
+    }
+  };
+
+  const importDir = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "选择要批量导入的本地目录（含子目录）",
+      });
+      if (typeof picked !== "string") return;
+      await runImport([picked], "dir");
+    } catch (error) {
+      notify(`选择目录失败：${errText(error)}`, "error");
+    }
+  };
+
   const handleRename = async (nextTitle: string) => {
     if (!selected) return;
     const clean = nextTitle.trim();
@@ -385,6 +452,30 @@ export default function DocWorkbench({
           <p className="mt-1 text-xs text-slate-500">{subtitle}</p>
         </div>
         <div className="flex items-center gap-2">
+          <SecondaryButton
+            onClick={() => void importFiles()}
+            disabled={importing !== ""}
+            title="批量导入 md / txt / CSV / Word / Excel 文件"
+          >
+            {importing === "files" ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <FileUp size={14} />
+            )}{" "}
+            导入文件
+          </SecondaryButton>
+          <SecondaryButton
+            onClick={() => void importDir()}
+            disabled={importing !== ""}
+            title="选择本地目录，递归导入其中的文档"
+          >
+            {importing === "dir" ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <FolderInput size={14} />
+            )}{" "}
+            导入目录
+          </SecondaryButton>
           <SecondaryButton onClick={() => void rescan()} title="重新扫描磁盘文档">
             <RefreshCw size={14} /> 同步
           </SecondaryButton>

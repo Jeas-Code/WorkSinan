@@ -5496,6 +5496,7 @@ dependencies = [
  "axum",
  "chrono",
  "dirs 5.0.1",
+ "flate2",
  "notify",
  "rusqlite",
  "serde",

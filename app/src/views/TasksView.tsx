@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type {
+  ClipboardEvent as ReactClipboardEvent,
+  DragEvent as ReactDragEvent,
+  ReactNode,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   CalendarDays,
   CheckCheck,
+  ClipboardCopy,
   FileText,
   FolderOpen,
   FolderSearch,
   FolderTree,
   History,
+  ImagePlus,
   ListTodo,
   Loader2,
   Package,
+  Paperclip,
   Pencil,
   Play,
   Plus,
@@ -30,6 +37,8 @@ import {
 import { api } from "../lib/api";
 import type {
   ArtifactInfo,
+  Attachment,
+  AttachmentInput,
   Bootstrap,
   DocumentItem,
   NewTaskInput,
@@ -202,13 +211,108 @@ function progressStage(task: TaskItem, toolMode?: string): string {
   if (task.status === "waiting_review") {
     return "等待审核";
   }
-  // 桌面任务在外部应用里执行，进度停在 50，提示语要能告诉用户下一步做什么
+  // 桌面任务在外部应用里执行：刚派发时处于「等待接手」，之后由 AI 的 MCP 上报
+  // 或产物落盘兜底推进真实进度，不再固定停在 50%
   if (toolMode === "desktop") {
-    return "桌面工具执行中";
+    if (task.progress < 15) return "等待接手";
+    if (task.progress < 90) return "桌面工具执行中";
+    return "收尾中";
   }
   if (task.progress < 10) return "准备上下文";
   if (task.progress < 90) return "执行中";
   return "收尾中";
+}
+
+/** 待上传附件：文件选择器给路径，粘贴 / 拖拽给 base64 内容 */
+interface PendingAttachment {
+  key: string;
+  name: string;
+  size: number;
+  path?: string;
+  dataBase64?: string;
+  /** 图片的 data URL，用于落库前的缩略图预览 */
+  preview?: string;
+}
+
+/** 附件上限与后端 attachments::MAX_ATTACHMENT_BYTES 保持一致 */
+const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** 附件小卡片：图片显示缩略图，其它显示回形针 */
+function AttachmentPill({
+  name,
+  kind,
+  size,
+  preview,
+  onRemove,
+  onPreview,
+  onCopy,
+}: {
+  name: string;
+  kind?: string;
+  size?: number;
+  preview?: string;
+  onRemove?: () => void;
+  onPreview?: () => void;
+  onCopy?: () => void;
+}) {
+  const clickable = Boolean(onPreview ?? onCopy);
+  return (
+    <span className="group inline-flex max-w-[15rem] items-center gap-1.5 rounded-lg border border-slate-200 bg-white py-1 pl-1 pr-1.5 text-[11px] text-slate-600">
+      {preview ? (
+        <img src={preview} alt={name} className="h-7 w-7 rounded object-cover" />
+      ) : (
+        <span className="flex h-7 w-7 items-center justify-center rounded bg-slate-50 text-slate-400">
+          {kind === "image" ? <ImagePlus size={13} /> : <Paperclip size={13} />}
+        </span>
+      )}
+      <button
+        type="button"
+        onClick={onPreview ?? onCopy}
+        disabled={!clickable}
+        title={preview ? name : `${name}${size ? ` · ${formatSize(size)}` : ""}`}
+        className={cn(
+          "max-w-[9rem] truncate text-left",
+          clickable ? "hover:text-indigo-600" : "cursor-default",
+        )}
+      >
+        {name}
+      </button>
+      {onCopy ? (
+        <button
+          type="button"
+          onClick={onCopy}
+          title="复制该附件到剪贴板"
+          className="shrink-0 rounded p-0.5 text-slate-300 transition hover:text-slate-600"
+        >
+          <ClipboardCopy size={12} />
+        </button>
+      ) : null}
+      {onRemove ? (
+        <button
+          type="button"
+          onClick={onRemove}
+          title="移除附件"
+          className="shrink-0 rounded p-0.5 text-slate-300 transition hover:text-rose-500"
+        >
+          <X size={12} />
+        </button>
+      ) : null}
+    </span>
+  );
 }
 
 export default function TasksView({ bootstrap, notify }: Props) {
@@ -232,7 +336,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const [editTask, setEditTask] = useState<TaskItem | null>(null);
   const [detail, setDetail] = useState<{
     task: TaskItem;
-    tab: "artifacts" | "history" | "log";
+    tab: "artifacts" | "attachments" | "history" | "log";
   } | null>(null);
   const [reviewTarget, setReviewTarget] = useState<TaskItem | null>(null);
   const [desktopTarget, setDesktopTarget] = useState<TaskItem | null>(null);
@@ -317,6 +421,14 @@ export default function TasksView({ bootstrap, notify }: Props) {
       .listDocuments()
       .then(setDocuments)
       .catch(() => setDocuments([]));
+  }, []);
+
+  const reloadDocuments = useCallback(async () => {
+    try {
+      setDocuments(await api.listDocuments());
+    } catch {
+      // 文档列表读取失败不影响任务列表，保持旧数据即可
+    }
   }, []);
 
   useEffect(() => {
@@ -447,6 +559,16 @@ export default function TasksView({ bootstrap, notify }: Props) {
     void runAction(task, () => api.deleteTask(task.id), "任务已删除");
   };
 
+  /** 把任务附件写进系统剪贴板：派发到桌面工具后，用户直接在 AI 客户端里 Ctrl+V */
+  const copyAttachments = async (task: TaskItem) => {
+    try {
+      const count = await api.copyTaskAttachments(task.id);
+      notify(`已复制 ${count} 个附件，直接在 CLI / AI 客户端里 Ctrl+V 粘贴即可`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
   const handleCompleteDesktop = async (task: TaskItem, summary: string) => {
     setBusyId(task.id);
     try {
@@ -546,6 +668,17 @@ export default function TasksView({ bootstrap, notify }: Props) {
                 </span>
               </span>
               <span>关联文档：{task.contextDocIds.length}</span>
+              {task.attachments.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setDetail({ task, tab: "attachments" })}
+                  title="查看任务附件"
+                  className="inline-flex items-center gap-1 text-slate-500 transition hover:text-indigo-600"
+                >
+                  <Paperclip size={11} className="shrink-0" />
+                  附件：{task.attachments.length}
+                </button>
+              ) : null}
               <span>创建：{task.createdAt}</span>
               <span className="font-mono text-slate-300">{task.id.slice(0, 8)}</span>
             </div>
@@ -555,7 +688,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
                   value={task.progress}
                   color={task.status === "waiting_review" ? "bg-violet-500" : "bg-blue-500"}
                 />
-                <span className="w-28 shrink-0 text-right text-[11px] text-slate-500">
+                <span className="w-32 shrink-0 text-right text-[11px] text-slate-500">
                   {progressStage(task, toolMode)}{" "}
                   · {task.progress}%
                 </span>
@@ -597,6 +730,14 @@ export default function TasksView({ bootstrap, notify }: Props) {
             >
               <Pencil size={15} />
             </IconAction>
+            {task.attachments.length > 0 ? (
+              <IconAction
+                title="复制附件到剪贴板（可直接粘进 CLI / AI 客户端）"
+                onClick={() => void copyAttachments(task)}
+              >
+                <ClipboardCopy size={15} />
+              </IconAction>
+            ) : null}
             <IconAction
               title="查看产物"
               onClick={() => setDetail({ task, tab: "artifacts" })}
@@ -804,6 +945,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
         documents={documents}
         tags={tagOptions}
         onTagsChanged={() => void loadTags()}
+        onDocumentsChanged={() => void reloadDocuments()}
         notify={notify}
         onSaved={() => void loadTasks()}
       />
@@ -814,6 +956,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
           initialTab={detail.tab}
           onClose={() => setDetail(null)}
           onReview={(task) => setReviewTarget(task)}
+          onCopyAttachments={(task) => void copyAttachments(task)}
           notify={notify}
         />
       ) : null}
@@ -849,6 +992,7 @@ function TaskFormModal({
   documents,
   tags,
   onTagsChanged,
+  onDocumentsChanged,
   notify,
   onSaved,
 }: {
@@ -859,6 +1003,7 @@ function TaskFormModal({
   documents: DocumentItem[];
   tags: TagInfo[];
   onTagsChanged: () => void;
+  onDocumentsChanged: () => void;
   notify: (message: string, tone?: ToastTone) => void;
   onSaved: () => void;
 }) {
@@ -874,6 +1019,12 @@ function TaskFormModal({
   const [autoRun, setAutoRun] = useState(false);
   const [docQuery, setDocQuery] = useState("");
   const [submitting, setSubmitting] = useState<"create" | "dispatch" | "">("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const [importingDocs, setImportingDocs] = useState(false);
+  /** 新建流程中已落库的任务 ID：附件上传失败后重试时复用，避免重复建任务 */
+  const createdTaskId = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -885,6 +1036,7 @@ function TaskFormModal({
       setSelectedTags(task.tags ?? []);
       setTool(task.assignedTool ?? "");
       setAutoRun(task.autoRun);
+      setAttachments(task.attachments ?? []);
     } else {
       setTitle("");
       setDescription("");
@@ -893,10 +1045,14 @@ function TaskFormModal({
       setSelectedTags([]);
       setTool(defaultTool);
       setAutoRun(false);
+      setAttachments([]);
     }
     setDocQuery("");
     setNewTag("");
     setSubmitting("");
+    setPendingAttachments([]);
+    setDragActive(false);
+    createdTaskId.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, task?.id, defaultTool]);
 
@@ -980,6 +1136,156 @@ function TaskFormModal({
     }
   };
 
+  /** 粘贴 / 拖拽进来的 File 先读成 data URL，落库时再交给后端解码 */
+  const addBrowserFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    const accepted = files.filter((file) => {
+      if (file.size > ATTACHMENT_MAX_BYTES) {
+        notify(`「${file.name}」超过 50MB，未添加`, "error");
+        return false;
+      }
+      return true;
+    });
+    if (accepted.length === 0) return;
+    try {
+      const items = await Promise.all(
+        accepted.map(async (file, index) => {
+          const dataUrl = await readFileAsDataUrl(file);
+          const isImage = file.type.startsWith("image/");
+          return {
+            key: `${Date.now()}-${index}-${file.name}`,
+            name: file.name || `粘贴的图片-${index + 1}.png`,
+            size: file.size,
+            dataBase64: dataUrl,
+            preview: isImage ? dataUrl : undefined,
+          } satisfies PendingAttachment;
+        }),
+      );
+      setPendingAttachments((prev) => [...prev, ...items]);
+      notify(`已添加 ${items.length} 个附件，保存任务后生效`, "success");
+    } catch (error) {
+      notify(`读取附件失败：${errText(error)}`, "error");
+    }
+  };
+
+  /** 直接在描述框里 Ctrl+V：截图、复制的图片、复制的文件都会落到附件里 */
+  const handleDescriptionPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void addBrowserFiles(files);
+  };
+
+  const handleDescriptionDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragActive(false);
+    // Tauri 关闭了原生拖放拦截，这里拿到的是浏览器 File，可直接读内容
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) void addBrowserFiles(files);
+  };
+
+  const pickAttachments = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: true,
+        title: "选择要附加的图片或文件",
+        filters: [
+          {
+            name: "图片与文档",
+            extensions: [
+              "png",
+              "jpg",
+              "jpeg",
+              "gif",
+              "webp",
+              "bmp",
+              "svg",
+              "pdf",
+              "doc",
+              "docx",
+              "xls",
+              "xlsx",
+              "ppt",
+              "pptx",
+              "txt",
+              "md",
+              "csv",
+              "json",
+              "zip",
+            ],
+          },
+        ],
+      });
+      if (!picked) return;
+      const list = Array.isArray(picked) ? picked : [picked];
+      setPendingAttachments((prev) => {
+        const added: PendingAttachment[] = [];
+        for (const path of list) {
+          if (prev.some((item) => item.path === path)) continue;
+          added.push({ key: `path-${path}`, name: baseName(path), size: 0, path });
+        }
+        return [...prev, ...added];
+      });
+    } catch (error) {
+      notify(`选择附件失败：${errText(error)}`, "error");
+    }
+  };
+
+  const removeSavedAttachment = async (attachment: Attachment) => {
+    if (!task) return;
+    if (!window.confirm(`删除附件「${attachment.name}」？`)) return;
+    try {
+      const updated = await api.deleteTaskAttachment(task.id, attachment.id);
+      setAttachments(updated.attachments ?? []);
+      notify("附件已删除", "success");
+      onSaved();
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
+  /** 关联知识库时可直接选一个本地目录，把里面的文档批量导入并自动勾选 */
+  const importKnowledgeDir = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "选择要导入知识库的本地目录",
+      });
+      if (typeof picked !== "string") return;
+      setImportingDocs(true);
+      const result = await api.importDocuments("knowledge", [picked]);
+      const ids = result.imported.map((doc) => doc.id);
+      setSelectedDocs((prev) => [...new Set([...prev, ...ids])]);
+      onDocumentsChanged();
+      if (result.imported.length === 0) {
+        const reason = result.skipped[0]?.reason ?? "目录里没有可导入的文档";
+        notify(`没有导入任何文档：${reason}`, "error");
+      } else {
+        const skipped = result.skipped.length
+          ? `，跳过 ${result.skipped.length} 个（${result.skipped[0].reason}）`
+          : "";
+        notify(`已导入 ${result.imported.length} 篇文档并自动勾选${skipped}`, "success");
+      }
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setImportingDocs(false);
+    }
+  };
+
+  /** 待上传附件统一在任务落库后提交：新建任务需要先拿到任务 ID */
+  const uploadPending = async (taskId: string) => {
+    if (pendingAttachments.length === 0) return;
+    const files: AttachmentInput[] = pendingAttachments.map((item) =>
+      item.path
+        ? { name: item.name, path: item.path }
+        : { name: item.name, dataBase64: item.dataBase64 },
+    );
+    await api.saveTaskAttachments(taskId, files);
+    setPendingAttachments([]);
+  };
+
   const submit = async (dispatchNow: boolean) => {
     if (!title.trim()) {
       notify("请填写任务标题", "error");
@@ -1000,16 +1306,32 @@ function TaskFormModal({
         tags: selectedTags,
         workDir: workDir.trim() || null,
       };
-      if (task) {
-        await api.updateTask(task.id, input);
-        notify("任务已更新", "success");
+      // 新建时先落任务再传附件；如果附件上传失败，用户重试时不能再建一条重复任务，
+      // 所以把已创建的任务 ID 记住，后续保存走更新。
+      const editingId = task?.id;
+      let finalId: string | null = editingId ?? createdTaskId.current ?? null;
+      if (finalId) {
+        await api.updateTask(finalId, input);
+        // 附件是独立命令维护的，这里只补交新增的待上传项
+        await uploadPending(finalId);
       } else {
         const created = await api.createTask(input);
-        if (dispatchNow) {
-          await api.dispatchTask(created.id, tool);
-        }
-        notify(dispatchNow ? "任务已创建并派发" : "任务已创建", "success");
+        createdTaskId.current = created.id;
+        finalId = created.id;
+        // 附件必须在派发前落库，否则上下文文件里不会有它们
+        await uploadPending(created.id);
       }
+      if (dispatchNow && !editingId && finalId) {
+        await api.dispatchTask(finalId, tool);
+      }
+      notify(
+        editingId
+          ? "任务已更新"
+          : dispatchNow
+            ? "任务已创建并派发"
+            : "任务已创建",
+        "success",
+      );
       onSaved();
       onClose();
     } catch (error) {
@@ -1076,15 +1398,76 @@ function TaskFormModal({
             className={inputClass}
           />
         </Field>
-        <Field label="任务描述" hint="可选">
-          <textarea
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            placeholder="补充目标、约束、期望的产物形式…"
-            className={textareaClass}
-            rows={3}
-          />
-        </Field>
+        <div>
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-600">
+              任务描述 <span className="font-normal text-slate-400">（可选）</span>
+            </span>
+            <span className="text-[11px] text-slate-400">
+              支持拖拽 / 粘贴图片与附件
+            </span>
+          </div>
+          <div
+            className="relative"
+            onDragOver={(event) => {
+              event.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={handleDescriptionDrop}
+          >
+            <textarea
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              onPaste={handleDescriptionPaste}
+              placeholder="补充目标、约束、期望的产物形式…（可直接 Ctrl+V 粘贴截图）"
+              className={cn(
+                textareaClass,
+                dragActive && "border-indigo-400 ring-2 ring-indigo-100",
+              )}
+              rows={3}
+            />
+            {dragActive ? (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg border-2 border-dashed border-indigo-300 bg-indigo-50/80 text-[11px] font-medium text-indigo-600">
+                松手即可添加为附件
+              </div>
+            ) : null}
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {attachments.map((attachment) => (
+              <AttachmentPill
+                key={attachment.id}
+                name={attachment.name}
+                kind={attachment.kind}
+                size={attachment.size}
+                onRemove={() => void removeSavedAttachment(attachment)}
+              />
+            ))}
+            {pendingAttachments.map((item) => (
+              <AttachmentPill
+                key={item.key}
+                name={item.name}
+                size={item.size}
+                preview={item.preview}
+                onRemove={() =>
+                  setPendingAttachments((prev) => prev.filter((p) => p.key !== item.key))
+                }
+              />
+            ))}
+            <SecondaryButton onClick={() => void pickAttachments()} className="px-2 py-1">
+              <Paperclip size={12} /> 添加附件
+            </SecondaryButton>
+            {pendingAttachments.length > 0 ? (
+              <span className="text-[10.5px] text-amber-600">
+                {pendingAttachments.length} 个附件待保存（点「保存修改」后生效）
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 text-[11px] leading-4 text-slate-400">
+            图片与附件会复制到工作区，派发时随上下文一起交给 AI；执行后可在任务卡片点「复制附件」，
+            直接粘贴进 CLI 或 AI 客户端。
+          </p>
+        </div>
 
         <Field label="AI 工作目录" hint="可选，选中后 AI 可读写">
           <div className="flex items-center gap-2">
@@ -1178,12 +1561,25 @@ function TaskFormModal({
         </div>
 
         <div>
-          <div className="mb-1.5 flex items-center justify-between">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium text-slate-600">
               关联知识库 / 会议文档
             </span>
-            <span className="text-[11px] text-slate-400">
+            <span className="flex items-center gap-2 text-[11px] text-slate-400">
               已选 {selectedDocs.length} 篇
+              <SecondaryButton
+                onClick={() => void importKnowledgeDir()}
+                disabled={importingDocs}
+                className="px-2 py-1"
+                title="选择本地目录，批量导入其中的 md / txt / Word / Excel 文档"
+              >
+                {importingDocs ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <FolderSearch size={12} />
+                )}
+                从本地目录导入
+              </SecondaryButton>
             </span>
           </div>
           <input
@@ -1195,7 +1591,7 @@ function TaskFormModal({
           <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200">
             {filteredDocs.length === 0 ? (
               <p className="px-3 py-6 text-center text-xs text-slate-400">
-                没有可用的知识或会议文档
+                没有可用的知识或会议文档，可点右上角「从本地目录导入」批量导入
               </p>
             ) : (
               filteredDocs.map((doc) => {
@@ -1288,6 +1684,7 @@ function TaskFormModal({
 
 const DETAIL_TABS = [
   { key: "artifacts", label: "产物", icon: Package },
+  { key: "attachments", label: "附件", icon: Paperclip },
   { key: "history", label: "执行历史", icon: History },
   { key: "log", label: "运行日志", icon: Terminal },
 ] as const;
@@ -1314,15 +1711,17 @@ function TaskDetailDrawer({
   initialTab,
   onClose,
   onReview,
+  onCopyAttachments,
   notify,
 }: {
   task: TaskItem;
-  initialTab: "artifacts" | "history" | "log";
+  initialTab: "artifacts" | "attachments" | "history" | "log";
   onClose: () => void;
   onReview: (task: TaskItem) => void;
+  onCopyAttachments: (task: TaskItem) => void;
   notify: (message: string, tone?: ToastTone) => void;
 }) {
-  const [tab, setTab] = useState<"artifacts" | "history" | "log">(initialTab);
+  const [tab, setTab] = useState<"artifacts" | "attachments" | "history" | "log">(initialTab);
   const [logText, setLogText] = useState("");
   const [loadingLog, setLoadingLog] = useState(true);
   const [artifacts, setArtifacts] = useState<ArtifactInfo[]>([]);
@@ -1334,6 +1733,11 @@ function TaskDetailDrawer({
   const [artifactError, setArtifactError] = useState("");
   const [runs, setRuns] = useState<TaskRun[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(false);
+  const [attachmentPreview, setAttachmentPreview] = useState<{
+    id: string;
+    text: string;
+    error?: string;
+  } | null>(null);
   const preRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
@@ -1443,6 +1847,24 @@ function TaskDetailDrawer({
 
   const artifact = artifacts.find((item) => item.relPath === selectedArtifact);
 
+  const openAttachmentPreview = async (attachment: Attachment) => {
+    if (attachmentPreview?.id === attachment.id) {
+      setAttachmentPreview(null);
+      return;
+    }
+    setAttachmentPreview({ id: attachment.id, text: "" });
+    try {
+      const text = await api.readTaskAttachment(task.id, attachment.id);
+      setAttachmentPreview({ id: attachment.id, text });
+    } catch (error) {
+      setAttachmentPreview({ id: attachment.id, text: "", error: errText(error) });
+    }
+  };
+
+  const previewAttachment = task.attachments.find(
+    (item) => item.id === attachmentPreview?.id,
+  );
+
   return (
     <div className="fixed bottom-0 left-60 right-0 z-40 flex h-[52vh] flex-col border-t border-slate-800 bg-slate-950 shadow-2xl">
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-white/10 px-5">
@@ -1475,6 +1897,15 @@ function TaskDetailDrawer({
               <CheckCheck size={13} /> 审核
             </button>
           ) : null}
+          {task.attachments.length > 0 ? (
+            <button
+              onClick={() => onCopyAttachments(task)}
+              title="把附件文件复制到剪贴板，可直接粘进 CLI / AI 客户端"
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <ClipboardCopy size={13} /> 复制附件
+            </button>
+          ) : null}
           {task.outputDir ? (
             <button
               onClick={() =>
@@ -1496,6 +1927,75 @@ function TaskDetailDrawer({
           </button>
         </div>
       </div>
+
+      {tab === "attachments" ? (
+        <div className="flex min-h-0 flex-1">
+          <aside className="flex w-64 shrink-0 flex-col border-r border-white/10">
+            <div className="flex items-center justify-between border-b border-white/10 px-4 py-1.5">
+              <span className="text-[10.5px] uppercase tracking-wide text-slate-500">
+                任务附件
+              </span>
+              <span className="text-[10px] text-slate-600">
+                {task.attachments.length} 个
+              </span>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto py-2">
+              {task.attachments.length === 0 ? (
+                <p className="px-4 py-6 text-center text-[11px] leading-5 text-slate-500">
+                  还没有附件。编辑任务后可在描述下方拖拽或粘贴图片、文件。
+                </p>
+              ) : (
+                task.attachments.map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => void openAttachmentPreview(item)}
+                    className={cn(
+                      "flex w-full items-center gap-2 px-4 py-2 text-left transition",
+                      attachmentPreview?.id === item.id
+                        ? "bg-white/10 text-slate-100"
+                        : "text-slate-400 hover:bg-white/5 hover:text-slate-200",
+                    )}
+                  >
+                    {item.kind === "image" ? (
+                      <ImagePlus size={13} className="shrink-0" />
+                    ) : (
+                      <Paperclip size={13} className="shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate text-[11.5px]">
+                      {item.name}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-slate-600">
+                      {formatSize(item.size)}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+            <p className="border-t border-white/10 px-4 py-2 text-[10px] leading-4 text-slate-500">
+              执行任务时附件会随上下文交给 AI；点顶部「复制附件」可粘贴进 CLI / AI 客户端。
+            </p>
+          </aside>
+          <section className="min-w-0 flex-1 overflow-y-auto bg-slate-900/60 px-6 py-4">
+            {!previewAttachment ? (
+              <p className="text-xs text-slate-500">选择左侧附件进行预览</p>
+            ) : attachmentPreview?.error ? (
+              <p className="text-xs text-amber-400">{attachmentPreview.error}</p>
+            ) : !attachmentPreview?.text ? (
+              <p className="text-xs text-slate-500">正在加载附件…</p>
+            ) : previewAttachment.kind === "image" ? (
+              <img
+                src={attachmentPreview.text}
+                alt={previewAttachment.name}
+                className="max-h-[calc(52vh-120px)] max-w-full rounded-lg border border-white/10 bg-white/5"
+              />
+            ) : (
+              <pre className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-5 text-slate-300">
+                {attachmentPreview.text}
+              </pre>
+            )}
+          </section>
+        </div>
+      ) : null}
 
       {tab === "log" ? (
         <pre

@@ -31,6 +31,8 @@ axum = "0.8"
 uuid = { version = "1", features = ["v4"] }
 dirs = "5"
 tauri-plugin-single-instance = "2.5.5"
+# 解析 docx / xlsx（本质是 zip 容器）时解压 deflate 条目
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,0 +1,162 @@
+use std::fs;
+use std::path::Path;
+
+use worksinan_lib::db::{self, Attachment};
+use worksinan_lib::import;
+
+fn setup() -> (tempfile::TempDir, rusqlite::Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::init(&dir.path().join("data/work_assistant.db")).unwrap();
+    (dir, conn)
+}
+
+fn write(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn imports_markdown_and_text_from_directory() {
+    let (dir, conn) = setup();
+    let src = dir.path().join("素材");
+    write(
+        &src.join("需求.md"),
+        "---\ntitle: 需求评审纪要\ntags:\n  - 产品\n---\n\n# 需求评审纪要\n\n- 结论一\n",
+    );
+    write(&src.join("备注.txt"), "第一行\n\n\n\n第二行\n");
+    write(&src.join("data.json"), "{}");
+    write(&src.join(".git/ignored.md"), "# 不应导入");
+
+    let result = import::import_documents(
+        &conn,
+        dir.path(),
+        "knowledge",
+        &[src.to_string_lossy().to_string()],
+        &["批量导入".to_string()],
+    )
+    .expect("导入成功");
+
+    assert_eq!(result.imported.len(), 2, "md 与 txt 都应导入");
+    assert_eq!(result.skipped.len(), 1, "json 应被跳过");
+    assert!(result
+        .skipped
+        .iter()
+        .any(|item| item.path.ends_with("data.json")));
+
+    let docs = db::list_documents(&conn, Some("knowledge")).unwrap();
+    assert_eq!(docs.len(), 2);
+    let requirement = docs.iter().find(|doc| doc.title == "需求评审纪要").unwrap();
+    assert!(
+        requirement.tags.contains("产品") && requirement.tags.contains("批量导入"),
+        "原有标签与导入标签都要保留：{}",
+        requirement.tags
+    );
+    assert!(requirement.rel_path.starts_with("knowledge/"));
+    assert!(db::get_document_by_rel(&conn, &requirement.rel_path)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn imports_into_meeting_directory_without_overwriting() {
+    let (dir, conn) = setup();
+    let first = dir.path().join("a");
+    let second = dir.path().join("b");
+    write(&first.join("周会.md"), "# 周会\n\n- [ ] 跟进报价\n");
+    write(&second.join("周会.md"), "# 周会\n\n- [ ] 跟进合同\n");
+
+    let result = import::import_documents(
+        &conn,
+        dir.path(),
+        "meeting",
+        &[
+            first.to_string_lossy().to_string(),
+            second.to_string_lossy().to_string(),
+        ],
+        &[],
+    )
+    .expect("导入成功");
+
+    assert_eq!(result.imported.len(), 2, "同名文档不能互相覆盖");
+    assert!(
+        result.target_dir.ends_with("data\\meetings")
+            || result.target_dir.ends_with("data/meetings")
+    );
+    let names: Vec<String> = fs::read_dir(dir.path().join("data/meetings"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names.len(), 2, "磁盘上应有两份文件：{names:?}");
+}
+
+#[test]
+fn legacy_office_formats_are_skipped_with_hint() {
+    let (dir, conn) = setup();
+    let legacy = dir.path().join("旧版.doc");
+    fs::write(&legacy, b"not a zip").unwrap();
+    write(&dir.path().join("说明.txt"), "内容");
+
+    let result = import::import_documents(
+        &conn,
+        dir.path(),
+        "knowledge",
+        &[legacy.to_string_lossy().to_string()],
+        &[],
+    )
+    .unwrap();
+    assert!(result.imported.is_empty());
+    assert!(result.skipped[0].reason.contains("docx"));
+}
+
+#[test]
+fn unknown_doc_type_is_rejected() {
+    let (dir, conn) = setup();
+    let err = import::import_documents(&conn, dir.path(), "blog", &[], &[]).unwrap_err();
+    assert!(err.contains("knowledge"));
+}
+
+#[test]
+fn attachments_round_trip_through_database() {
+    let (_dir, conn) = setup();
+    let mut task = db::Task::new(
+        "带附件的任务".to_string(),
+        String::new(),
+        None,
+        false,
+        vec![],
+    );
+    let attachment = Attachment {
+        id: "att-1".to_string(),
+        name: "截图.png".to_string(),
+        rel_path: "data/attachments/task-1/截图.png".to_string(),
+        size: 1024,
+        kind: "image".to_string(),
+    };
+    task.attachments = vec![attachment];
+    db::insert_task(&conn, &task).unwrap();
+
+    let stored = db::get_task(&conn, &task.id).unwrap().unwrap();
+    assert_eq!(stored.attachments.len(), 1);
+    assert_eq!(stored.attachments[0].name, "截图.png");
+    assert_eq!(stored.attachments[0].kind, "image");
+
+    // 单独更新附件清单（新增第二个）后仍能读回
+    let mut list = stored.attachments.clone();
+    list.push(Attachment {
+        id: "att-2".to_string(),
+        name: "报价单.xlsx".to_string(),
+        rel_path: "data/attachments/task-1/报价单.xlsx".to_string(),
+        size: 2048,
+        kind: "binary".to_string(),
+    });
+    db::set_task_attachments(&conn, &task.id, &list).unwrap();
+    let updated = db::get_task(&conn, &task.id).unwrap().unwrap();
+    assert_eq!(updated.attachments.len(), 2);
+    assert_eq!(
+        updated.attachments[1].rel_path,
+        "data/attachments/task-1/报价单.xlsx"
+    );
+}

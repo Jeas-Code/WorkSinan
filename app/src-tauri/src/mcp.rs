@@ -769,9 +769,14 @@ fn complete_task_impl(
     db::set_task_status(&conn, &task.id, "waiting_review", Some(100))?;
     drop(conn);
 
-    // 客户端已交付，占位必须在这里释放，否则任务会一直占着并发位
+    // 客户端已交付，占位必须在这里释放，否则任务会一直占着并发位。
+    // 桌面任务也可能由 AI 通过 MCP 主动完成，此时 watcher 线程还持有 Desktop 占位，
+    // 一并释放；watcher 后续的 release 会因 Arc::ptr_eq 不匹配退化为空操作。
     if let Ok(mut map) = state.running.lock() {
-        if map.get(&task.id).map(|p| p.kind) == Some(runner::RunKind::Mcp) {
+        if matches!(
+            map.get(&task.id).map(|p| p.kind),
+            Some(runner::RunKind::Mcp | runner::RunKind::Desktop)
+        ) {
             map.remove(&task.id);
         }
     }
@@ -862,9 +867,14 @@ fn fail_task_impl(
     };
     let line = format!("[MCP] 任务失败：{}", reason.trim());
     append_task_run_log(&task, &line);
-    // 失败同样要交还占位，否则并发位会被永久占用
+    // 失败同样要交还占位，否则并发位会被永久占用。
+    // 桌面任务也可能由 AI 通过 MCP 上报失败，Desktop 占位一并释放；
+    // watcher 后续的 release 会因 Arc::ptr_eq 不匹配退化为空操作。
     if let Ok(mut map) = state.running.lock() {
-        if map.get(task_id).map(|p| p.kind) == Some(runner::RunKind::Mcp) {
+        if matches!(
+            map.get(task_id).map(|p| p.kind),
+            Some(runner::RunKind::Mcp | runner::RunKind::Desktop)
+        ) {
             map.remove(task_id);
         }
     }

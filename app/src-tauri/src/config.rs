@@ -277,16 +277,6 @@ tools:
     args_template: ["{{work_dir}}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
-  builtin_test:
-    name: "内置链路测试 (Node)"
-    mode: "cli"
-    executable: "node"
-    args_template: ["{{workspace_root}}/config/test_agent.js", "{{output_dir}}"]
-    context_file: "AGENTS.md"
-    quota:
-      type: "daily_limit"
-      max_requests_per_day: 100
-      warn_threshold: 0.8
 "#
     )
 }
@@ -296,6 +286,7 @@ pub fn ensure_layout(root: &Path) -> Result<(), String> {
         "data/knowledge",
         "data/meetings",
         "data/tasks",
+        "data/attachments",
         "outputs",
         "config",
         "logs",
@@ -531,7 +522,7 @@ pub fn sanitize_mcp_host(host: &str) -> String {
 
 /// 常用工具的展示顺序，未列出的按名称排序追加
 pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
-    const PREFERRED: [&str; 8] = [
+    const PREFERRED: [&str; 7] = [
         "codex_cli",
         "claude_cli",
         "antigravity_cli",
@@ -539,7 +530,6 @@ pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
         "claude_desktop",
         "workbuddy_desktop",
         "trae_cn_desktop",
-        "builtin_test",
     ];
     let mut keys: Vec<String> = Vec::new();
     for k in PREFERRED {

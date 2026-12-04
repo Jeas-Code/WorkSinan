@@ -9,7 +9,11 @@
 #   {prompt}          任务提示词
 #   {output_dir}      本次任务的产物目录 outputs/<task_id>/
 #   {workspace_root}  当前工作区根目录
+#   {context_file}    上下文文件的绝对路径（产物目录下的 AGENTS.md / CLAUDE.md 等）
+#   {task_id}         任务 ID
+#   {title}           任务标题
 #   {work_dir}        任务关联的本地工作目录（未指定时回退为产物目录）
+# 未知占位符会在保存时报错，可用占位符以上面 7 个为准。
 # 指定本地工作目录后，CLI 工具会以该目录为工作根目录运行，可直接修改项目文件；
 # 产物仍写入 {output_dir}，因此 CLI 参数里通常需要把产物目录加入可写范围（如 --add-dir）。
 #
@@ -106,14 +110,3 @@ tools:
     args_template: ["{work_dir}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
-
-  builtin_test:
-    name: "内置链路测试 (Node)"
-    mode: "cli"
-    executable: "node"
-    args_template: ["{workspace_root}/config/test_agent.js", "{output_dir}"]
-    context_file: "AGENTS.md"
-    quota:
-      type: "daily_limit"
-      max_requests_per_day: 100
-      warn_threshold: 0.8

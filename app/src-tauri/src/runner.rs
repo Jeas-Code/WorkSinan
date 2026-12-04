@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,10 @@ pub trait EventSink: Send + Sync {
     fn notify(&self, title: &str, body: &str);
     fn output_changed(&self, _task_id: &str) {}
     fn clipboard(&self, _text: &str) {}
+    /// 把附件的真实文件写入剪贴板，用户可直接在 CLI / AI 客户端里 Ctrl+V
+    fn clipboard_files(&self, _paths: &[PathBuf]) -> Result<(), String> {
+        Err("当前环境不支持复制文件".to_string())
+    }
 }
 
 /// 一次执行由谁发起。三种来源共享同一张占位表，但收尾路径完全不同：
@@ -119,7 +123,11 @@ fn context_file_name(tool: &ToolDef) -> String {
         .unwrap_or_else(|| "AGENTS.md".to_string())
 }
 
-fn build_context_content(task: &Task, docs: &[(String, String, String)]) -> String {
+fn build_context_content(
+    task: &Task,
+    docs: &[(String, String, String)],
+    workspace_root: Option<&Path>,
+) -> String {
     let mut out = String::new();
     out.push_str("# WorkSinan 任务上下文\n\n");
     out.push_str("## 任务信息\n\n");
@@ -155,6 +163,25 @@ fn build_context_content(task: &Task, docs: &[(String, String, String)]) -> Stri
             out.push_str(&format!("> 来源: {rel_path}\n\n"));
             out.push_str(content.trim());
             out.push_str("\n\n---\n\n");
+        }
+    }
+    out.push_str("\n## 任务附件\n\n");
+    if task.attachments.is_empty() {
+        out.push_str("（本次任务没有附件）\n");
+    } else {
+        out.push_str("用户在任务描述里上传了以下图片 / 文件，可直接按路径读取：\n\n");
+        for attachment in &task.attachments {
+            let path = workspace_root
+                .map(|root| {
+                    crate::attachments::absolute_path(root, attachment)
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .unwrap_or_else(|| attachment.rel_path.clone());
+            out.push_str(&format!(
+                "- {}（{}，{} 字节）\n  - 路径: {}\n",
+                attachment.name, attachment.kind, attachment.size, path
+            ));
         }
     }
     out.push_str("\n> 本文件由 WorkSinan 自动生成，用于向 AI 工具注入任务上下文。\n");
@@ -193,8 +220,27 @@ fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) -> String {
             )
         })
         .unwrap_or_default();
+    // 附件数量直接写进 prompt：桌面 AI 客户端里用户先粘贴的就是这段文字，
+    // 让它知道上下文文件里还有哪些图片 / 文件可以读。
+    let attachment_hint = if task.attachments.is_empty() {
+        String::new()
+    } else {
+        let names = task
+            .attachments
+            .iter()
+            .take(6)
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let more = if task.attachments.len() > 6 {
+            format!(" 等 {} 个附件", task.attachments.len())
+        } else {
+            String::new()
+        };
+        format!("本次任务附带 {names}{more}，文件路径见上下文文件的「任务附件」一节，可直接读取。")
+    };
     format!(
-        "你是 WorkSinan 派发的执行代理。任务：{title}。说明：{desc}。{work_dir_hint}完整上下文已写入 {}，请先阅读该文件。本次任务的交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
+        "你是 WorkSinan 派发的执行代理。任务：{title}。说明：{desc}。{work_dir_hint}{attachment_hint}完整上下文已写入 {}，请先阅读该文件。本次任务的交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
         context_path.display(),
         output_dir.display(),
         task.id
@@ -294,7 +340,10 @@ fn resolve_executable(exe: &str) -> String {
             return found.clone();
         }
     }
-    candidates.first().cloned().unwrap_or_else(|| trimmed.to_string())
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand {
@@ -525,7 +574,7 @@ pub fn prepare_context(
     let out_dir = output_dir_for(workspace_root, &task.id);
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
     let docs = load_context_docs(conn, workspace_root, task)?;
-    let context = build_context_content(task, &docs);
+    let context = build_context_content(task, &docs, Some(workspace_root));
     let context_path = out_dir.join(context_file);
     fs::write(&context_path, context).map_err(|e| format!("写入上下文文件失败: {e}"))?;
     Ok((out_dir, context_path))
@@ -645,7 +694,16 @@ pub async fn dispatch(
 
     if tool.mode == "desktop" {
         return launch_desktop(
-            &task, &tool, &tool_key, &vars, &out_dir, &log_path, &db_handle, &running, &sink,
+            &task,
+            &tool,
+            &tool_key,
+            &vars,
+            &workspace_root,
+            &out_dir,
+            &log_path,
+            &db_handle,
+            &running,
+            &sink,
         );
     }
 
@@ -877,6 +935,7 @@ fn launch_desktop(
     tool: &ToolDef,
     tool_key: &str,
     vars: &TemplateVars,
+    workspace_root: &Path,
     out_dir: &Path,
     log_path: &Path,
     db_handle: &Arc<Mutex<Connection>>,
@@ -931,10 +990,12 @@ fn launch_desktop(
         }
     };
 
+    let mut desktop_run_id: Option<i64> = None;
     if let Ok(conn) = db_handle.lock() {
         let _ = db::set_task_output_dir(&conn, &task.id, &out_dir.to_string_lossy());
-        // 外部工具还在生成产物，保持「执行中」，等用户点「标记桌面执行完成」再转待审核
-        let _ = db::set_task_status(&conn, &task.id, "running", Some(50));
+        // 桌面工具的执行过程不可观测，派发时只给「已交付、等待接手」的低位进度；
+        // 后续由产物监听兜底推进，或由桌面 AI 通过 MCP report_progress 上报真实阶段。
+        let _ = db::set_task_status(&conn, &task.id, "running", Some(DESKTOP_PROGRESS_QUEUED));
         // 桌面工具无法采集用量，标记为“不适用”，不再计入“未取到用量”告警
         let _ = db::add_quota_log(
             &conn,
@@ -954,6 +1015,7 @@ fn launch_desktop(
             &log_path.to_string_lossy(),
         ) {
             let _ = db::set_run_pid(&conn, run_id, pid);
+            desktop_run_id = Some(run_id);
         }
     }
 
@@ -974,22 +1036,82 @@ fn launch_desktop(
         );
     }
 
-    sink.clipboard(&vars.prompt);
+    // 本次执行记录的 run_id 就是 MCP 的 claimToken（verify_claim 只校验 latest_open_run）。
+    // 把它写进上下文文件并随 prompt 一起复制到剪贴板，桌面 AI 才有凭据回传真实进度。
+    let claim_hint = desktop_run_id.map(|run_id| {
+        format!(
+            "\n\n## 进度回传（MCP）\n\n\
+             - claimToken: `{run_id}`\n\
+             - 端点: `http://127.0.0.1:18765/mcp`（Streamable HTTP，JSON-RPC）\n\
+             - 每完成一个阶段调用 `report_progress`，参数示例：\
+             `{{\"task_id\":\"{}\",\"claim_token\":\"{run_id}\",\"progress\":40,\"message\":\"已完成 A 部分\"}}`\n\
+             - 进度取值 5–95；全部完成时调用 `complete_task` 提交 200 字以内摘要，进度自动置 100\n\
+             - 使用原生 MCP 客户端时把该端点加入 mcpServers；也可用 curl 直接 POST 到该端点\n",
+            task.id
+        )
+    });
+    if let Some(hint) = &claim_hint {
+        // 上下文文件是 AI 最先读的文件之一，追加失败也不影响本次派发
+        let context_path = out_dir.join(tool.context_file.as_deref().unwrap_or("AGENTS.md"));
+        if let Ok(mut file) = OpenOptions::new().append(true).open(&context_path) {
+            let _ = file.write_all(hint.as_bytes());
+        }
+        append_log(
+            log_path,
+            &format!(
+                "[WorkSinan] MCP 进度回传凭证：claimToken={}",
+                desktop_run_id.unwrap_or_default()
+            ),
+        );
+    }
+    let prompt_text = if claim_hint.is_some() {
+        format!(
+            "{}\n\n本次执行可通过 MCP 回传真实进度，凭据与调用示例见上下文文件末尾的「进度回传」一节。",
+            vars.prompt
+        )
+    } else {
+        vars.prompt.clone()
+    };
+    sink.clipboard(&prompt_text);
+
+    // 桌面客户端里 Prompt 落在输入框后，附件还需要用户自己找文件；这里把附件
+    // 真实文件写进剪贴板，用户直接在 AI 客户端里 Ctrl+V 就能一起带上。
+    let mut attachment_note = String::new();
+    if !task.attachments.is_empty() {
+        let paths: Vec<PathBuf> = task
+            .attachments
+            .iter()
+            .map(|item| crate::attachments::absolute_path(workspace_root, item))
+            .filter(|path| path.exists())
+            .collect();
+        match sink.clipboard_files(&paths) {
+            Ok(()) => {
+                attachment_note = format!(
+                    "，{} 个附件已复制到剪贴板（可直接 Ctrl+V 粘进对话框）",
+                    paths.len()
+                )
+            }
+            Err(_) => {
+                attachment_note =
+                    "，附件已写入工作区（可在任务卡片点「复制附件」再试一次）".to_string()
+            }
+        }
+    }
     append_log(
         log_path,
         &format!(
-            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板，后台监听产物目录",
-            tool.name
+            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板{}，后台监听产物目录",
+            tool.name, attachment_note
         ),
     );
     sink.log(
         &task.id,
         &format!(
-            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板，等待你在应用内生成产物",
-            tool.name
+            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板{}，等待你在应用内生成产物",
+            tool.name, attachment_note
         ),
     );
-    sink.status(&task.id, "running", 50);
+    sink.status(&task.id, "running", DESKTOP_PROGRESS_QUEUED);
     sink.notify(
         "已唤起桌面 AI 工具",
         &format!(
@@ -1035,6 +1157,9 @@ fn launch_desktop(
         }
         let started = Instant::now();
         let mut notified = false;
+        let mut seen_artifacts = 0usize;
+        // 一次写入通常会产生 create + modify 两条事件，按路径去重才能数清「第几份产物」
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(event)) => {
@@ -1046,12 +1171,27 @@ fn launch_desktop(
                                     || n == "AGENTS.md"
                                     || n == "CLAUDE.md"
                                     || n == "GEMINI.md"
+                                    || n == "RESULT.md"
                             })
                             .unwrap_or(false)
                         {
                             continue;
                         }
                         watch_sink.output_changed(&watch_task);
+                        if !seen_paths.insert(path) {
+                            continue;
+                        }
+                        seen_artifacts += 1;
+                        // 产物落盘说明桌面 AI 确实在产出：把低位占位换成真实推进。
+                        // 目标值只进不退，避免覆盖 AI 通过 MCP 上报的更高进度。
+                        let target = if seen_artifacts == 1 {
+                            DESKTOP_PROGRESS_ARTIFACT
+                        } else {
+                            DESKTOP_PROGRESS_MULTI
+                        };
+                        if let Ok(conn) = watch_run_id.lock() {
+                            bump_desktop_progress(&conn, &watch_task, target, &watch_sink);
+                        }
                         if !notified {
                             notified = true;
                             watch_sink.notify("检测到新产物", "桌面 AI 工具正在向产物目录写入文件");
@@ -1081,6 +1221,29 @@ fn launch_desktop(
     });
 
     Ok(())
+}
+
+/// 桌面任务派发后的占位进度：表示「已交付、等待桌面 AI 接手」，不代表真实执行量。
+const DESKTOP_PROGRESS_QUEUED: i64 = 10;
+/// 监听窗口内首次检测到产物落盘时的兜底进度。
+const DESKTOP_PROGRESS_ARTIFACT: i64 = 80;
+/// 继续有新产物落盘时的兜底进度；真正的 100 仍需 complete_task 或人工确认。
+const DESKTOP_PROGRESS_MULTI: i64 = 90;
+
+/// 只进不退地推进桌面任务进度：桌面 AI 若已通过 MCP 报过更高值，这里保留原值。
+fn bump_desktop_progress(conn: &Connection, task_id: &str, target: i64, sink: &Arc<dyn EventSink>) {
+    let Ok(Some(task)) = db::get_task(conn, task_id) else {
+        return;
+    };
+    if task.status != "running" || task.progress >= target {
+        return;
+    }
+    let _ = db::set_task_progress(conn, task_id, target);
+    sink.status(task_id, "running", target);
+    sink.log(
+        task_id,
+        &format!("[WorkSinan] 产物已落盘，进度自动推进到 {target}%"),
+    );
 }
 
 /// 桌面工具外部执行的监听时长：超过后自动释放占位
@@ -1613,7 +1776,10 @@ mod tests {
     fn windows_quotes_args_containing_cjk_and_spaces() {
         let prompt = "你是 WorkSinan 派发的执行代理。任务：测试";
         let quoted = quote_arg_windows(prompt);
-        assert!(quoted.starts_with('"') && quoted.ends_with('"'), "应整体加引号");
+        assert!(
+            quoted.starts_with('"') && quoted.ends_with('"'),
+            "应整体加引号"
+        );
         assert_eq!(&quoted[1..quoted.len() - 1], prompt, "引号内内容不应被改动");
     }
 
@@ -1656,6 +1822,7 @@ mod tests {
             assigned_tool: None,
             auto_run: false,
             context_doc_ids: Vec::new(),
+            attachments: Vec::new(),
             work_dir: None,
             tags: Vec::new(),
             output_dir: Some(output_dir.to_string_lossy().to_string()),

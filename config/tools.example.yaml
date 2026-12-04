@@ -7,7 +7,11 @@
 #   {prompt}          任务提示词
 #   {output_dir}      本次任务的产物目录 outputs/<task_id>/
 #   {workspace_root}  当前工作区根目录
+#   {context_file}    上下文文件的绝对路径（产物目录下的 AGENTS.md / CLAUDE.md 等）
+#   {task_id}         任务 ID
+#   {title}           任务标题
 #   {work_dir}        任务关联的本地工作目录（未指定时回退为产物目录）
+# 未知占位符会在保存时报错，可用占位符以上面 7 个为准。
 # 指定本地工作目录后，CLI 工具会以该目录为工作根目录运行，可直接修改项目文件；
 # 产物仍写入 {output_dir}，因此 CLI 参数里通常需要把产物目录加入可写范围（如 --add-dir）。
 #
@@ -15,7 +19,7 @@
 #   json  —— 只解析结构化 JSON 事件（如 Claude Code 的 --output-format stream-json、
 #            Codex 的 --json，用量在 turn.completed 事件的 usage 字段里）
 #   text  —— 只解析文本中的 input/output token、cost 等关键字
-#   留空  —— 自动识别（先 JSON 后文本）
+#   auto 或留空 —— 自动识别（先 JSON 后文本，默认）
 # usage_aggregate（可选）多轮输出的用量聚合方式：
 #   last —— 取最后一条累计值（默认，适用于 Claude Code 等输出累计量的工具）
 #   sum  —— 逐条累加（适用于 Codex 等每轮只输出增量的工具）
@@ -114,14 +118,3 @@ tools:
     args_template: ["{work_dir}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
-
-  builtin_test:
-    name: "内置链路测试 (Node)"
-    mode: "cli"
-    executable: "node"
-    args_template: ["{workspace_root}/config/test_agent.js", "{output_dir}"]
-    context_file: "AGENTS.md"
-    quota:
-      type: "daily_limit"
-      max_requests_per_day: 100
-      warn_threshold: 0.8

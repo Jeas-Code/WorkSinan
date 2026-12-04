@@ -2302,7 +2302,9 @@ pub fn shell_command(line: &str) -> TokioCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, list_artifacts, parse_usage, quote_arg_windows, ARTIFACT_MAX_DEPTH};
+    use super::{
+        base64_encode, list_artifacts, parse_usage, quote_arg_windows, ARTIFACT_MAX_DEPTH,
+    };
     use crate::db::Task;
     use std::fs;
     use std::path::PathBuf;
@@ -2373,7 +2375,11 @@ mod tests {
     /// 普通日志行不应被误判为用量
     #[test]
     fn ignores_non_usage_lines() {
-        assert!(parse_usage("{\"type\":\"thread.started\",\"thread_id\":\"x\"}", Some("json")).is_none());
+        assert!(parse_usage(
+            "{\"type\":\"thread.started\",\"thread_id\":\"x\"}",
+            Some("json")
+        )
+        .is_none());
         assert!(parse_usage("正在分析代码…", None).is_none());
     }
 

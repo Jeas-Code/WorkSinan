@@ -1,0 +1,21 @@
+#!/bin/sh
+# 推送前复跑 CI 的 Rust 检查，避免格式 / 静态检查问题直到线上才发现。
+# 启用方式（每个克隆执行一次）：git config core.hooksPath .githooks
+set -e
+
+root=$(git rev-parse --show-toplevel)
+cd "$root/app/src-tauri" || exit 0
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "[pre-push] 未找到 cargo，跳过 Rust 检查"
+  exit 0
+fi
+
+echo "[pre-push] cargo fmt --all -- --check"
+cargo fmt --all -- --check
+
+echo "[pre-push] cargo clippy --all-targets -- -D warnings"
+cargo clippy --all-targets -- -D warnings
+
+echo "[pre-push] cargo test"
+cargo test

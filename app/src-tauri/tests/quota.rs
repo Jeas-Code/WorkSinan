@@ -21,7 +21,10 @@ fn quota_summary_counts_history_as_unknown() {
     let summary = db::quota_summary(&conn, "codex_cli").unwrap();
     assert_eq!(summary.calls_today, 1);
     assert_eq!(summary.calls_5h, 1);
-    assert_eq!(summary.unknown_logs_month, 1, "空 usage_source 应视为未取到用量");
+    assert_eq!(
+        summary.unknown_logs_month, 1,
+        "空 usage_source 应视为未取到用量"
+    );
     assert!(summary.last_log_at.is_some());
 }
 
@@ -40,33 +43,15 @@ fn list_quota_logs_hides_duplicate_mcp_rows() {
     )
     .unwrap();
     // 旧版本在 MCP 完成时补写的重复流水
-    db::add_quota_log(
-        &conn,
-        "mcp",
-        Some("task-1"),
-        0,
-        0,
-        0.0,
-        1,
-        "not_applicable",
-    )
-    .unwrap();
+    db::add_quota_log(&conn, "mcp", Some("task-1"), 0, 0, 0.0, 1, "not_applicable").unwrap();
     // 纯 MCP 任务仍应保留
-    db::add_quota_log(
-        &conn,
-        "mcp",
-        Some("task-2"),
-        0,
-        0,
-        0.0,
-        1,
-        "not_applicable",
-    )
-    .unwrap();
+    db::add_quota_log(&conn, "mcp", Some("task-2"), 0, 0, 0.0, 1, "not_applicable").unwrap();
 
     let logs = db::list_quota_logs(&conn, 20).unwrap();
     assert_eq!(logs.len(), 2, "同一任务的 mcp 重复行应被隐藏");
-    assert!(logs.iter().any(|log| log.task_id.as_deref() == Some("task-2")));
+    assert!(logs
+        .iter()
+        .any(|log| log.task_id.as_deref() == Some("task-2")));
     assert!(!logs
         .iter()
         .any(|log| log.task_id.as_deref() == Some("task-1") && log.tool_key == "mcp"));

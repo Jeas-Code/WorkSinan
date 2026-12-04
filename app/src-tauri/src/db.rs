@@ -1220,7 +1220,11 @@ pub fn evaluate_quota(
     let message = if is_money {
         format!("{label}：${used:.2} / ${limit:.2}")
     } else {
-        format!("{label}：{} / {}", used.round() as i64, limit.round() as i64)
+        format!(
+            "{label}：{} / {}",
+            used.round() as i64,
+            limit.round() as i64
+        )
     };
     Ok(QuotaCheck {
         level: level.to_string(),

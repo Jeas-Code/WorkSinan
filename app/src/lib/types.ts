@@ -230,6 +230,8 @@ export interface ToolQuota {
   unknownLogsMonth: number;
   warnThreshold: number;
   usageAggregate: "last" | "sum" | string;
+  /** 最近一条流水的记录时间，为空表示该工具还没有执行流水 */
+  lastLogAt?: string | null;
 }
 
 export interface TrashItem {
@@ -247,6 +249,8 @@ export interface ToolProbe {
   found: boolean;
   version?: string | null;
   path?: string | null;
+  /** 实际唤起方式：app（应用包）/ cli（命令行）/ path（文件路径） */
+  launcher?: "app" | "cli" | "path" | string | null;
 }
 
 export interface QuotaLog {

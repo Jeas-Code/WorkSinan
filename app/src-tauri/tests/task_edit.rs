@@ -52,6 +52,29 @@ fn editing_rejected_task_clears_review_state() {
     assert_eq!(stored.status, "todo");
 }
 
+/// 文档重命名后 ID 会变化，任务里的旧引用必须替换成新 ID，
+/// 否则派发时知识库 / 会议纪要正文会丢失。
+#[test]
+fn document_rename_keeps_task_reference() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let conn = db::init(&dir.path().join("work_assistant.db")).expect("初始化数据库");
+
+    let mut task = sample_task();
+    task.context_doc_ids = vec!["old-doc-id".to_string(), "other-doc-id".to_string()];
+    db::insert_task(&conn, &task).expect("写入任务");
+
+    let changed = db::replace_context_doc_id(&conn, "old-doc-id", "new-doc-id").expect("替换引用");
+    assert_eq!(changed, 1);
+
+    let stored = db::get_task(&conn, "task-edit-1")
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(
+        stored.context_doc_ids,
+        vec!["new-doc-id".to_string(), "other-doc-id".to_string()]
+    );
+}
+
 /// 编辑只应影响内容与审核字段，创建时间、产物目录等身份信息保持原样。
 #[test]
 fn editing_task_preserves_identity_fields() {

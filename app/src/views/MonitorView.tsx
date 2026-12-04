@@ -50,6 +50,23 @@ function usageSourceLabel(source: string): string {
   return source === "json" ? "JSON" : "文本";
 }
 
+/** 探测结果里的实际唤起方式，避免把「经 CLI 唤起」误显示成桌面应用已安装 */
+function launcherLabel(probe: ToolProbe): string {
+  if (!probe.found) return probe.mode === "cli" ? "CLI" : "桌面";
+  if (probe.launcher === "app") return "应用包";
+  if (probe.launcher === "path") return "文件路径";
+  if (probe.launcher === "cli") {
+    return probe.mode === "desktop" ? "经 CLI 唤起" : "CLI";
+  }
+  return probe.mode === "cli" ? "CLI" : "桌面";
+}
+
+/** 流水中显示工具名称而不是配置键；mcp 是外部客户端接管，不是真实工具 */
+function toolDisplayName(toolKey: string, names: Map<string, string>): string {
+  if (toolKey === "mcp") return "外部接管（MCP）";
+  return names.get(toolKey) ?? toolKey;
+}
+
 export default function MonitorView({ notify }: Props) {
   const [probes, setProbes] = useState<ToolProbe[]>([]);
   const [quotas, setQuotas] = useState<ToolQuota[]>([]);
@@ -155,6 +172,9 @@ export default function MonitorView({ notify }: Props) {
   };
 
   const onlineCount = probes.filter((probe) => probe.found).length;
+  const toolNames = new Map<string, string>();
+  probes.forEach((probe) => toolNames.set(probe.key, probe.name));
+  quotas.forEach((quota) => toolNames.set(quota.key, quota.name));
 
   return (
     <div className="flex h-full flex-col">
@@ -188,7 +208,7 @@ export default function MonitorView({ notify }: Props) {
           description={`已检测到 ${onlineCount} / ${probes.length} 个可用工具`}
           actions={
             <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
-              <ServerCog size={13} /> 通过系统 PATH 探测
+              <ServerCog size={13} /> 按 PATH 与应用目录探测
             </span>
           }
         >
@@ -216,7 +236,7 @@ export default function MonitorView({ notify }: Props) {
                       </p>
                     </div>
                     <p className="mt-1 font-mono text-[10px] text-slate-400">
-                      {probe.executable} · {probe.mode === "cli" ? "CLI" : "桌面"}
+                      {probe.executable} · {launcherLabel(probe)}
                     </p>
                   </div>
                   <span
@@ -227,14 +247,16 @@ export default function MonitorView({ notify }: Props) {
                         : "bg-slate-100 text-slate-400",
                     )}
                   >
-                    {probe.found ? "在线" : "未安装"}
+                    {probe.found ? "可用" : "未安装"}
                   </span>
                 </div>
                 <p
                   className="mt-2 truncate text-[10.5px] text-slate-500"
-                  title={probe.version ?? probe.path ?? ""}
+                  title={probe.path ?? probe.version ?? ""}
                 >
-                  {probe.version ?? probe.path ?? "未探测到可执行文件"}
+                  {probe.found
+                    ? probe.version ?? probe.path ?? "已检测到（版本未知）"
+                    : `未探测到${probe.mode === "desktop" ? "应用包或可执行文件" : "可执行文件"}`}
                 </p>
               </div>
             ))}
@@ -248,7 +270,7 @@ export default function MonitorView({ notify }: Props) {
 
         <SectionCard
           title="额度使用情况"
-          description="数据来自每次任务执行后写入的 quota_logs 流水"
+          description="数据来自派发任务写入的 quota_logs 流水，不含在终端手动运行工具"
           actions={
             <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
               <BarChart3 size={13} /> 近 5 小时 / 今日 / 本月
@@ -281,14 +303,20 @@ export default function MonitorView({ notify }: Props) {
                         <p className="mt-0.5 text-[10.5px] text-slate-400">
                           {quota.quotaType
                             ? QUOTA_TYPE_LABEL[quota.quotaType] ?? quota.quotaType
-                            : "未配置额度规则"}
+                            : "未设置额度规则"}
                           <span className="ml-1.5 text-slate-400/80">
-                            · 用量{quota.usageAggregate === "sum" ? "逐条累加" : "取末尾累计值"}
+                            {quota.quotaType
+                              ? `· 用量${quota.usageAggregate === "sum" ? "逐条累加" : "取末尾累计值"}`
+                              : "· 仅统计派发次数与用量"}
                           </span>
                         </p>
                       </div>
                       <div className="flex items-center gap-1.5">
-                        {quota.level === "exceeded" ? (
+                        {!quota.quotaType ? (
+                          <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-inset ring-slate-200">
+                            未设额度
+                          </span>
+                        ) : quota.level === "exceeded" ? (
                           <span className="rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 ring-1 ring-inset ring-rose-200">
                             已超限
                           </span>
@@ -327,17 +355,23 @@ export default function MonitorView({ notify }: Props) {
                       </div>
                     </div>
 
-                    <div className="mt-3 flex items-center gap-2">
-                      <ProgressBar
-                        value={Math.min(100, quota.ratio * 100)}
-                        color={color.bar}
-                        height="h-2"
-                      />
-                      <span className={cn("w-12 text-right text-[10.5px] font-medium", color.text)}>
-                        {Math.round(quota.ratio * 100)}%
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-[10.5px] text-slate-400">{quota.message}</p>
+                    {quota.quotaType ? (
+                      <>
+                        <div className="mt-3 flex items-center gap-2">
+                          <ProgressBar
+                            value={Math.min(100, quota.ratio * 100)}
+                            color={color.bar}
+                            height="h-2"
+                          />
+                          <span className={cn("w-12 text-right text-[10.5px] font-medium", color.text)}>
+                            {Math.round(quota.ratio * 100)}%
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-[10.5px] text-slate-400">{quota.message}</p>
+                      </>
+                    ) : (
+                      <p className="mt-3 text-[10.5px] text-slate-400">{quota.message}</p>
+                    )}
                     {quota.unknownLogsMonth > 0 ? (
                       <p className="mt-1.5 rounded-md bg-amber-50 px-2 py-1 text-[10.5px] leading-4 text-amber-700">
                         本月有 {quota.unknownLogsMonth} 次执行未取到用量数据（该 CLI
@@ -408,11 +442,9 @@ export default function MonitorView({ notify }: Props) {
                         </p>
                       </div>
                       <div>
-                        <p className="text-[10px] text-slate-400">本月 Token</p>
+                        <p className="text-[10px] text-slate-400">本月调用</p>
                         <p className="text-xs font-semibold text-slate-700">
-                          {formatNumber(
-                            quota.inputTokensMonth + quota.outputTokensMonth,
-                          )}
+                          {formatNumber(quota.callsMonth)}
                         </p>
                       </div>
                       <div>
@@ -421,6 +453,15 @@ export default function MonitorView({ notify }: Props) {
                           {formatUsd(quota.costMonth)}
                         </p>
                       </div>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400">
+                      <span title="本月 Token = 输入 + 输出（含缓存命中）">
+                        本月 Token：输入 {formatNumber(quota.inputTokensMonth)} · 输出{" "}
+                        {formatNumber(quota.outputTokensMonth)}
+                      </span>
+                      <span>
+                        {quota.lastLogAt ? `最近记录 ${quota.lastLogAt}` : "暂无执行流水"}
+                      </span>
                     </div>
                   </div>
                 );
@@ -431,7 +472,7 @@ export default function MonitorView({ notify }: Props) {
 
         <SectionCard
           title="消耗流水"
-          description="最近 120 条任务执行记录，可用于核对用量与费用"
+          description="最近 120 条派发执行记录，可用于核对用量与费用"
           actions={
             <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
               <Activity size={13} /> {logs.length} 条
@@ -452,7 +493,7 @@ export default function MonitorView({ notify }: Props) {
                     <th className="px-3 py-2 font-medium">时间</th>
                     <th className="px-3 py-2 font-medium">工具</th>
                     <th className="px-3 py-2 font-medium">任务</th>
-                    <th className="px-3 py-2 text-right font-medium">请求数</th>
+                    <th className="px-3 py-2 text-right font-medium">执行次数</th>
                     <th className="px-3 py-2 text-right font-medium">输入 Token</th>
                     <th className="px-3 py-2 text-right font-medium">输出 Token</th>
                     <th className="px-3 py-2 text-right font-medium">用量来源</th>
@@ -465,8 +506,11 @@ export default function MonitorView({ notify }: Props) {
                       <td className="whitespace-nowrap px-3 py-2 text-slate-500">
                         {log.recordedAt}
                       </td>
-                      <td className="px-3 py-2 font-medium text-slate-700">
-                        {log.toolKey}
+                      <td
+                        className="px-3 py-2 font-medium text-slate-700"
+                        title={log.toolKey}
+                      >
+                        {toolDisplayName(log.toolKey, toolNames)}
                       </td>
                       <td className="px-3 py-2 font-mono text-[10.5px] text-slate-400">
                         {log.taskId ? log.taskId.slice(0, 8) : "—"}

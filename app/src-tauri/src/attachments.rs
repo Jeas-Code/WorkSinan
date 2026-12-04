@@ -333,9 +333,10 @@ pub fn read_attachment(root: &Path, attachment: &Attachment) -> Result<String, S
 /// 把附件真实路径写进系统剪贴板，用户可直接在 CLI / AI 客户端里 Ctrl+V。
 ///
 /// 同时写入两份数据：CF_HDROP（文件本体，AI 客户端会当成附件）与
-/// CF_UNICODETEXT（换行分隔的路径文本，终端 / CLI 里粘贴也能拿到路径）。
+/// CF_UNICODETEXT（`text`，通常包含 Prompt 和附件路径；未传时退化为路径清单）。
+/// 文字必须在同一次写入里落盘，避免后续写附件时把 Prompt 覆盖掉。
 #[cfg(target_os = "windows")]
-pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<(), String> {
+pub fn copy_files_to_clipboard(paths: &[PathBuf], text: Option<&str>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
     if paths.is_empty() {
@@ -362,14 +363,20 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<(), String> {
         buffer[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
     }
 
-    let mut text: Vec<u16> = Vec::new();
-    for path in paths {
-        for unit in path.as_os_str().encode_wide() {
-            text.push(unit);
+    let mut text: Vec<u16> = match text {
+        Some(value) => value.encode_utf16().collect(),
+        None => {
+            let mut list = Vec::new();
+            for path in paths {
+                for unit in path.as_os_str().encode_wide() {
+                    list.push(unit);
+                }
+                list.push('\r' as u16);
+                list.push('\n' as u16);
+            }
+            list
         }
-        text.push('\r' as u16);
-        text.push('\n' as u16);
-    }
+    };
     text.push(0);
 
     unsafe {
@@ -436,7 +443,7 @@ unsafe fn alloc_and_fill(bytes: &[u8]) -> Option<*mut core::ffi::c_void> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn copy_files_to_clipboard(_paths: &[PathBuf]) -> Result<(), String> {
+pub fn copy_files_to_clipboard(_paths: &[PathBuf], _text: Option<&str>) -> Result<(), String> {
     Err("当前系统暂不支持复制文件到剪贴板".to_string())
 }
 

@@ -25,8 +25,10 @@ pub trait EventSink: Send + Sync {
     fn notify(&self, title: &str, body: &str);
     fn output_changed(&self, _task_id: &str) {}
     fn clipboard(&self, _text: &str) {}
-    /// 把附件的真实文件写入剪贴板，用户可直接在 CLI / AI 客户端里 Ctrl+V
-    fn clipboard_files(&self, _paths: &[PathBuf]) -> Result<(), String> {
+    /// 一次性把 Prompt 文本与附件真实文件写入剪贴板。
+    ///
+    /// 必须原子写入：先写 Prompt、再写附件会把 Prompt 覆盖成只剩路径。
+    fn clipboard_task(&self, _text: &str, _files: &[PathBuf]) -> Result<(), String> {
         Err("当前环境不支持复制文件".to_string())
     }
 }
@@ -123,6 +125,83 @@ fn context_file_name(tool: &ToolDef) -> String {
         .unwrap_or_else(|| "AGENTS.md".to_string())
 }
 
+/// 工作目录清单最多递归的层数与条目数。
+/// 上下文文件会整体交给 AI，不能把大型仓库全部展开，只列足够定位文件的浅层结构。
+const WORK_DIR_MAX_DEPTH: usize = 3;
+const WORK_DIR_MAX_ENTRIES: usize = 300;
+
+fn collect_work_dir_entries(
+    dir: &Path,
+    base: &Path,
+    depth: usize,
+    entries: &mut Vec<String>,
+    truncated: &mut bool,
+) {
+    if *truncated || depth >= WORK_DIR_MAX_DEPTH {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+    items.sort();
+    for path in items {
+        if entries.len() >= WORK_DIR_MAX_ENTRIES {
+            *truncated = true;
+            return;
+        }
+        let is_dir = path.is_dir();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // 跳过 .git / node_modules / target 等与任务无关且体量巨大的目录
+        if is_dir && crate::import::skip_dir_name(&name) {
+            continue;
+        }
+        let rel = path.strip_prefix(base).unwrap_or(&path);
+        let mut text = rel
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if is_dir {
+            text.push('/');
+        }
+        entries.push(text);
+        if is_dir {
+            collect_work_dir_entries(&path, base, depth + 1, entries, truncated);
+        }
+    }
+}
+
+/// 生成工作目录的文件清单，让 AI 无需先执行 ls 也能知道目录里有什么。
+fn work_dir_overview(work_dir: &Path) -> String {
+    if !work_dir.is_dir() {
+        return "（目录不存在或不可访问）\n".to_string();
+    }
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    collect_work_dir_entries(work_dir, work_dir, 0, &mut entries, &mut truncated);
+    let mut out = String::new();
+    if entries.is_empty() {
+        out.push_str("（目录为空）\n");
+    } else {
+        out.push_str(&format!(
+            "以下清单最多列出 {WORK_DIR_MAX_DEPTH} 层、{WORK_DIR_MAX_ENTRIES} 项，仅用于快速了解目录结构；需要正文或更深层文件时，请按路径直接读取。\n\n"
+        ));
+        for entry in &entries {
+            out.push_str(&format!("- {entry}\n"));
+        }
+        if truncated {
+            out.push_str(&format!(
+                "\n（条目超过 {WORK_DIR_MAX_ENTRIES} 项，已截断；请直接在目录中检索剩余文件）\n"
+            ));
+        }
+    }
+    out
+}
+
 fn build_context_content(
     task: &Task,
     docs: &[(String, String, String)],
@@ -138,6 +217,9 @@ fn build_context_content(
         "- 自动执行: {}\n",
         if task.auto_run { "是" } else { "否" }
     ));
+    if !task.tags.is_empty() {
+        out.push_str(&format!("- 标签: {}\n", task.tags.join(" / ")));
+    }
     out.push_str("\n## 任务描述\n\n");
     if task.description.trim().is_empty() {
         out.push_str("（未填写详细描述）\n");
@@ -145,12 +227,25 @@ fn build_context_content(
         out.push_str(task.description.trim());
         out.push('\n');
     }
+    // 审核打回后重新派发时，AI 必须知道上一轮为什么没通过，否则容易原样再交一遍
+    if let Some(note) = task
+        .review_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+    {
+        out.push_str("\n## 上次审核意见（打回原因）\n\n");
+        out.push_str(note);
+        out.push('\n');
+    }
     out.push_str("\n## 本地工作目录\n\n");
     match task.work_dir.as_deref() {
         Some(dir) => {
             out.push_str(&format!("- 路径: {dir}\n"));
             out.push_str("- 用途: 本次任务以该目录为 AI 工作目录，可检索资料并按任务要求修改其中的项目文件。\n");
-            out.push_str("- 约束: 只改动与任务相关的内容，不要删除或重写无关文件。\n");
+            out.push_str("- 约束: 只改动与任务相关的内容，不要删除或重写无关文件。\n\n");
+            out.push_str("### 目录内容概览\n\n");
+            out.push_str(&work_dir_overview(Path::new(dir)));
         }
         None => out.push_str("（本次任务未指定本地工作目录）\n"),
     }
@@ -160,7 +255,9 @@ fn build_context_content(
     } else {
         for (rel_path, title, content) in docs {
             out.push_str(&format!("### {title}\n\n"));
-            out.push_str(&format!("> 来源: {rel_path}\n\n"));
+            if !rel_path.is_empty() {
+                out.push_str(&format!("> 来源: {rel_path}\n\n"));
+            }
             out.push_str(content.trim());
             out.push_str("\n\n---\n\n");
         }
@@ -178,9 +275,19 @@ fn build_context_content(
                         .to_string()
                 })
                 .unwrap_or_else(|| attachment.rel_path.clone());
+            // 附件可能在派发前被移动/删除，提前标注，避免 AI 反复尝试读取不存在的文件
+            let missing = workspace_root.is_some() && !Path::new(&path).is_file();
             out.push_str(&format!(
-                "- {}（{}，{} 字节）\n  - 路径: {}\n",
-                attachment.name, attachment.kind, attachment.size, path
+                "- {}（{}，{} 字节）{}\n  - 路径: {}\n",
+                attachment.name,
+                attachment.kind,
+                attachment.size,
+                if missing {
+                    "（文件不存在，可能已被移动或删除）"
+                } else {
+                    ""
+                },
+                path
             ));
         }
     }
@@ -195,21 +302,75 @@ fn load_context_docs(
 ) -> Result<Vec<(String, String, String)>, String> {
     let mut result = Vec::new();
     for id in &task.context_doc_ids {
-        if let Some(doc) = db::get_document_by_id(conn, id)? {
-            let content = workspace::read_document(root, &doc.rel_path)
-                .unwrap_or_else(|e| format!("（读取失败: {e}）"));
-            result.push((doc.rel_path.clone(), doc.title.clone(), content));
+        match db::get_document_by_id(conn, id)? {
+            Some(doc) => {
+                let content = workspace::read_document(root, &doc.rel_path)
+                    .unwrap_or_else(|e| format!("（读取失败: {e}）"));
+                result.push((doc.rel_path.clone(), doc.title.clone(), content));
+            }
+            // 文档可能已被删除或索引失效；显式写进上下文，避免 AI 误以为「没有关联文档」
+            None => result.push((
+                String::new(),
+                format!("未找到关联文档（ID: {id}）"),
+                "（该关联文档已不存在或无法读取正文，请根据任务描述继续执行，必要时向用户确认。）"
+                    .to_string(),
+            )),
         }
     }
     Ok(result)
 }
 
+/// 剪贴板最终内容 = Prompt 正文 + 附件路径清单。
+/// Prompt 与附件必须一次写入，分开写会互相覆盖。
+fn clipboard_payload(prompt: &str, files: &[PathBuf]) -> String {
+    if files.is_empty() {
+        return prompt.to_string();
+    }
+    let mut text = String::from(prompt);
+    text.push_str("\n\n附件路径：\n");
+    for path in files {
+        text.push_str(&format!("- {}\n", path.display()));
+    }
+    text
+}
+
+/// 把任务字段压成 Prompt 里的一句话：空值返回空串，非空时统一补句号。
+fn prompt_hint(label: &str, value: &str) -> String {
+    let text = value
+        .trim()
+        .trim_end_matches(['。', '！', '？', '.', '!', '?', '；', ';']);
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("{label}：{text}。")
+    }
+}
+
 fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) -> String {
     let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    // 描述、工作目录、附件清单、任务 ID 都已在上下文文件里，prompt 只保留
-    // 「做什么 + 读哪个文件 + 产物写到哪」，避免同一份内容重复计费。
+    // 任务描述、标签、上次打回原因都必须直接出现在 prompt 里：
+    // 桌面工具从剪贴板粘贴时，用户/AI 第一眼看到的就是这段文字，
+    // 不能只把它们藏在上下文文件里。
+    let description_hint = prompt_hint("任务描述", &task.description);
+    let tags_hint = if task.tags.is_empty() {
+        String::new()
+    } else {
+        prompt_hint("任务标签", &task.tags.join(" / "))
+    };
+    let review_hint = task
+        .review_note
+        .as_deref()
+        .map(|note| prompt_hint("上次审核意见（打回原因）", note))
+        .unwrap_or_default();
+    let work_dir_hint = task
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| format!("本地工作目录：{dir}。"))
+        .unwrap_or_default();
     format!(
-        "你是 WorkSinan 派发的执行代理。本次任务：{title}。完整上下文（任务描述、本地工作目录、关联文档与附件清单）已写入 {}，请先阅读该文件并按其要求执行。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
+        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{review_hint}{work_dir_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单）已写入 {}，请先阅读该文件并按其要求执行。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
         context_path.display(),
         output_dir.display()
     )
@@ -329,6 +490,26 @@ fn resolve_executable(exe: &str) -> String {
     if Path::new(trimmed).is_file() {
         return trimmed.to_string();
     }
+    match locate_executable(trimmed) {
+        Some(path) => path.to_string_lossy().to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+/// 按名字在 PATH 与常见安装目录里找真实可执行文件。
+///
+/// GUI 进程继承的是极简 PATH，`codex`、`claude` 这类装在 ~/.local/bin 的命令
+/// 直接查 PATH 会漏掉；探测与启动都复用这份目录列表，避免两处结果不一致。
+#[cfg(not(target_os = "windows"))]
+pub fn locate_executable(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') {
+        let path = PathBuf::from(trimmed);
+        return path.is_file().then_some(path);
+    }
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default();
@@ -342,10 +523,10 @@ fn resolve_executable(exe: &str) -> String {
     for dir in dirs {
         let candidate = dir.join(trimmed);
         if candidate.is_file() {
-            return candidate.to_string_lossy().to_string();
+            return Some(candidate);
         }
     }
-    trimmed.to_string()
+    None
 }
 
 /// 在 macOS 应用目录里按名字匹配 .app 包。
@@ -353,7 +534,7 @@ fn resolve_executable(exe: &str) -> String {
 /// desktop 模式的 executable 通常写应用名（workbuddy / trae-cn / claude-desktop），
 /// 它既不是 PATH 里的命令，也不是 .app 内的真实可执行文件名，只能交给 `open -a`。
 #[cfg(target_os = "macos")]
-fn find_macos_app(name: &str) -> Option<PathBuf> {
+pub fn find_macos_app(name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return None;
@@ -417,6 +598,20 @@ fn normalize_app_name(name: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+/// 从 `.app/Contents/MacOS/<二进制>` 这类内部路径反推出所在的应用包。
+/// 配置里写完整可执行文件路径时，探测结果应展示应用包而不是内部二进制。
+#[cfg(target_os = "macos")]
+pub fn app_bundle_from_path(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|part| {
+            part.extension()
+                .map(|ext| ext.eq_ignore_ascii_case("app"))
+                .unwrap_or(false)
+                && part.exists()
+        })
+        .map(Path::to_path_buf)
 }
 
 fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand {
@@ -494,14 +689,28 @@ fn json_number(value: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-fn usage_from_value(value: &Value) -> Usage {
+/// 从一段 JSON 解析出的用量。同一行可能既带累计值又带本行增量：
+/// Codex 的 `token_count` 事件就同时给出 `total_token_usage` 与
+/// `last_token_usage`，只取其中一种会重复计算或漏算。
+#[derive(Debug, Clone, Copy, Default)]
+struct ParsedUsage {
+    cumulative: Usage,
+    incremental: Usage,
+    source: &'static str,
+}
+
+impl ParsedUsage {
+    fn is_empty(&self) -> bool {
+        self.cumulative.is_empty() && self.incremental.is_empty()
+    }
+}
+
+/// 读取一个 usage 对象里的 token / 费用字段。
+///
+/// Claude 的 `input_tokens` 不含缓存命中部分，缓存 token 单独列出；
+/// 这里把它们合并进输入 token，否则「本月 Token」会明显偏低。
+fn usage_from_object(value: &Value) -> Usage {
     let mut usage = Usage::default();
-    if let Some(v) = value.get("usage") {
-        usage.merge(usage_from_value(v));
-    }
-    if let Some(v) = value.get("message").and_then(|m| m.get("usage")) {
-        usage.merge(usage_from_value(v));
-    }
     if let Some(n) = json_number(value, &["input_tokens", "inputTokens", "prompt_tokens"]) {
         usage.input_tokens = n as i64;
     }
@@ -511,22 +720,142 @@ fn usage_from_value(value: &Value) -> Usage {
     ) {
         usage.output_tokens = n as i64;
     }
-    if let Some(n) = json_number(value, &["estimated_cost_usd", "total_cost_usd", "cost_usd"]) {
+    for key in [
+        "cache_read_input_tokens",
+        "cacheReadInputTokens",
+        "cache_creation_input_tokens",
+        "cacheCreationInputTokens",
+    ] {
+        if let Some(n) = value.get(key).and_then(|v| v.as_f64()) {
+            usage.input_tokens += n as i64;
+        }
+    }
+    if let Some(n) = json_number(
+        value,
+        &[
+            "estimated_cost_usd",
+            "total_cost_usd",
+            "cost_usd",
+            "costUSD",
+        ],
+    ) {
         usage.cost_usd = n;
     }
     usage
 }
 
-fn parse_usage(line: &str, mode: Option<&str>) -> Option<(Usage, &'static str)> {
+fn merge_usage(target: &mut Usage, other: Usage) {
+    if target.input_tokens == 0 {
+        target.input_tokens = other.input_tokens;
+    }
+    if target.output_tokens == 0 {
+        target.output_tokens = other.output_tokens;
+    }
+    if target.cost_usd == 0.0 {
+        target.cost_usd = other.cost_usd;
+    }
+}
+
+/// 按事件类型判断用量是「累计值」还是「本行增量」。
+fn usage_from_event(value: &Value) -> ParsedUsage {
+    let mut parsed = ParsedUsage::default();
+
+    // Codex 0.16x：{"type":"token_count","info":{"total_token_usage":{…},"last_token_usage":{…}}}
+    if let Some(info) = value.get("info") {
+        if let Some(total) = info.get("total_token_usage") {
+            merge_usage(&mut parsed.cumulative, usage_from_object(total));
+        }
+        if let Some(last) = info.get("last_token_usage") {
+            merge_usage(&mut parsed.incremental, usage_from_object(last));
+        }
+    }
+
+    // 会话日志把事件包在 payload 里，兼容这种嵌套结构
+    if let Some(payload) = value.get("payload") {
+        let nested = usage_from_event(payload);
+        merge_usage(&mut parsed.cumulative, nested.cumulative);
+        merge_usage(&mut parsed.incremental, nested.incremental);
+    }
+
+    let event_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match event_type {
+        // Claude Code stream-json 的终态事件：usage 为整轮累计，费用也在顶层
+        "result" => {
+            if let Some(usage) = value.get("usage") {
+                merge_usage(&mut parsed.cumulative, usage_from_object(usage));
+            }
+            if let Some(n) = json_number(
+                value,
+                &[
+                    "total_cost_usd",
+                    "estimated_cost_usd",
+                    "cost_usd",
+                    "costUSD",
+                ],
+            ) {
+                parsed.cumulative.cost_usd = n;
+            }
+        }
+        // Claude Code 每条 assistant 消息只带本轮增量
+        "assistant" => {
+            if let Some(usage) = value
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .or_else(|| value.get("usage"))
+            {
+                merge_usage(&mut parsed.incremental, usage_from_object(usage));
+            }
+        }
+        // Codex 每轮结束时给出累计用量
+        "turn.completed" => {
+            if let Some(usage) = value.get("usage") {
+                merge_usage(&mut parsed.cumulative, usage_from_object(usage));
+            }
+        }
+        _ => {}
+    }
+
+    if parsed.is_empty() {
+        // 无类型信息的通用输出：顶层 usage / message.usage / 顶层字段
+        if let Some(usage) = value.get("usage") {
+            merge_usage(&mut parsed.cumulative, usage_from_object(usage));
+        } else if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
+            merge_usage(&mut parsed.cumulative, usage_from_object(usage));
+        } else {
+            let usage = usage_from_object(value);
+            if !usage.is_empty() {
+                parsed.cumulative = usage;
+            }
+        }
+        if let Some(n) = json_number(
+            value,
+            &[
+                "estimated_cost_usd",
+                "total_cost_usd",
+                "cost_usd",
+                "costUSD",
+            ],
+        ) {
+            parsed.cumulative.cost_usd = n;
+        }
+    }
+
+    parsed
+}
+
+fn parse_usage(line: &str, mode: Option<&str>) -> Option<ParsedUsage> {
     let trimmed = line.trim();
     let trimmed = trimmed.strip_prefix("[stderr]").unwrap_or(trimmed).trim();
     let mode = mode.unwrap_or("auto");
 
     if mode != "text" && trimmed.starts_with('{') {
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-            let usage = usage_from_value(&value);
-            if !usage.is_empty() {
-                return Some((usage, "json"));
+            let parsed = usage_from_event(&value);
+            if !parsed.is_empty() {
+                return Some(ParsedUsage {
+                    source: "json",
+                    ..parsed
+                });
             }
         }
     }
@@ -576,7 +905,11 @@ fn parse_usage(line: &str, mode: Option<&str>) -> Option<(Usage, &'static str)> 
     if usage.is_empty() {
         None
     } else {
-        Some((usage, "text"))
+        Some(ParsedUsage {
+            cumulative: usage,
+            incremental: Usage::default(),
+            source: "text",
+        })
     }
 }
 
@@ -882,7 +1215,8 @@ async fn monitor_cli(
     }
     drop(tx);
 
-    let mut usage = Usage::default();
+    let mut cumulative = Usage::default();
+    let mut incremental = Usage::default();
     let mut usage_source = "unavailable";
     let usage_aggregate = tool
         .usage_aggregate
@@ -905,13 +1239,16 @@ async fn monitor_cli(
                 append_log(&log_path, &line);
                 sink.log(&task_id, &line);
 
-                if let Some((u, source)) = parse_usage(&line, usage_mode.as_deref()) {
-                    if usage_aggregate == "sum" {
-                        usage.add(u);
-                    } else {
-                        usage.merge(u);
+                if let Some(parsed) = parse_usage(&line, usage_mode.as_deref()) {
+                    // 累计事件取最后一条；增量事件逐条累加，最后按配置二选一，
+                    // 避免 Codex 同时输出 total 与 last 时被重复计算。
+                    if !parsed.cumulative.is_empty() {
+                        cumulative.merge(parsed.cumulative);
                     }
-                    usage_source = source;
+                    if !parsed.incremental.is_empty() {
+                        incremental.add(parsed.incremental);
+                    }
+                    usage_source = parsed.source;
                 }
                 // 工具自身输出百分比时优先采用（只前进、不到 100）
                 if let Some(progress) = parse_progress(&line) {
@@ -956,6 +1293,19 @@ async fn monitor_cli(
         ("failed", last_progress)
     };
 
+    // 按配置选择统计口径：sum 优先用增量累加；last 优先用工具给出的累计值。
+    // 若工具只输出其中一种，则自动回退到另一种，避免整轮用量为 0。
+    let usage = if usage_aggregate == "sum" {
+        if !incremental.is_empty() {
+            incremental
+        } else {
+            cumulative
+        }
+    } else if !cumulative.is_empty() {
+        cumulative
+    } else {
+        incremental
+    };
     let final_usage_source = if usage.is_empty() {
         "unavailable"
     } else {
@@ -1154,30 +1504,29 @@ fn launch_desktop(
             ),
         );
     }
-    let prompt_text = vars.prompt.clone();
-    sink.clipboard(&prompt_text);
-
-    // 桌面客户端里 Prompt 落在输入框后，附件还需要用户自己找文件；这里把附件
-    // 真实文件写进剪贴板，用户直接在 AI 客户端里 Ctrl+V 就能一起带上。
+    // 桌面客户端里 Prompt 落在输入框后，附件还需要用户自己找文件；这里把 Prompt
+    // 与附件路径合并成一次剪贴板写入。分开写会让后写的附件路径覆盖 Prompt，
+    // macOS 上曾因此只剩一行图片路径，AI 客户端完全拿不到任务上下文。
+    let attachment_paths: Vec<PathBuf> = task
+        .attachments
+        .iter()
+        .map(|item| crate::attachments::absolute_path(workspace_root, item))
+        .filter(|path| path.exists())
+        .collect();
+    let clipboard_text = clipboard_payload(&vars.prompt, &attachment_paths);
     let mut attachment_note = String::new();
-    if !task.attachments.is_empty() {
-        let paths: Vec<PathBuf> = task
-            .attachments
-            .iter()
-            .map(|item| crate::attachments::absolute_path(workspace_root, item))
-            .filter(|path| path.exists())
-            .collect();
-        match sink.clipboard_files(&paths) {
-            Ok(()) => {
+    match sink.clipboard_task(&clipboard_text, &attachment_paths) {
+        Ok(()) => {
+            if !attachment_paths.is_empty() {
                 attachment_note = format!(
-                    "，{} 个附件已复制到剪贴板（可直接 Ctrl+V 粘进对话框）",
-                    paths.len()
-                )
+                    "，Prompt 与 {} 个附件路径已复制到剪贴板（可直接 Ctrl+V 粘进对话框）",
+                    attachment_paths.len()
+                );
             }
-            Err(_) => {
-                attachment_note =
-                    "，附件已写入工作区（可在任务卡片点「复制附件」再试一次）".to_string()
-            }
+        }
+        Err(_) => {
+            sink.clipboard(&clipboard_text);
+            attachment_note = "，核心 Prompt 与附件路径已复制到剪贴板".to_string();
         }
     }
     append_log(
@@ -1953,7 +2302,7 @@ pub fn shell_command(line: &str) -> TokioCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, list_artifacts, quote_arg_windows, ARTIFACT_MAX_DEPTH};
+    use super::{base64_encode, list_artifacts, parse_usage, quote_arg_windows, ARTIFACT_MAX_DEPTH};
     use crate::db::Task;
     use std::fs;
     use std::path::PathBuf;
@@ -1984,6 +2333,48 @@ mod tests {
             let q = quote_arg_windows(s);
             assert!(q.starts_with('"') && q.ends_with('"'), "{s} 应被加引号");
         }
+    }
+
+    /// Codex 的 token_count 事件同时给出累计与增量，必须分别归入两种口径，
+    /// 否则 sum 模式会把累计值也累加一遍，导致用量翻倍。
+    #[test]
+    fn parses_codex_token_count_cumulative_and_incremental() {
+        let line = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":900,"output_tokens":80,"total_tokens":1280},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":20,"total_tokens":320},"model_context_window":100000}}"#;
+        let parsed = parse_usage(line, Some("json")).expect("应能解析 token_count");
+        assert_eq!(parsed.cumulative.input_tokens, 1200);
+        assert_eq!(parsed.cumulative.output_tokens, 80);
+        assert_eq!(parsed.incremental.input_tokens, 300);
+        assert_eq!(parsed.incremental.output_tokens, 20);
+        assert_eq!(parsed.source, "json");
+    }
+
+    /// Claude Code 的终态事件是整轮累计值，缓存 token 要并入输入；
+    /// 费用字段 total_cost_usd 不能被漏掉。
+    #[test]
+    fn parses_claude_result_event_with_cache_and_cost() {
+        let line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":100,"cache_read_input_tokens":5000,"cache_creation_input_tokens":200,"output_tokens":60},"total_cost_usd":0.0123}"#;
+        let parsed = parse_usage(line, Some("json")).expect("应能解析 result");
+        assert_eq!(parsed.cumulative.input_tokens, 5300);
+        assert_eq!(parsed.cumulative.output_tokens, 60);
+        assert!((parsed.cumulative.cost_usd - 0.0123).abs() < 1e-9);
+        assert!(parsed.incremental.is_empty());
+    }
+
+    /// assistant 消息只带单轮增量，供 sum 模式累加
+    #[test]
+    fn parses_claude_assistant_message_as_incremental() {
+        let line = r#"{"type":"assistant","message":{"role":"assistant","usage":{"input_tokens":12,"output_tokens":34}}}"#;
+        let parsed = parse_usage(line, Some("json")).expect("应能解析 assistant");
+        assert_eq!(parsed.incremental.input_tokens, 12);
+        assert_eq!(parsed.incremental.output_tokens, 34);
+        assert!(parsed.cumulative.is_empty());
+    }
+
+    /// 普通日志行不应被误判为用量
+    #[test]
+    fn ignores_non_usage_lines() {
+        assert!(parse_usage("{\"type\":\"thread.started\",\"thread_id\":\"x\"}", Some("json")).is_none());
+        assert!(parse_usage("正在分析代码…", None).is_none());
     }
 
     /// 工具名应能解析到真实可执行文件（npm 的 .cmd 包装脚本）
@@ -2025,6 +2416,168 @@ mod tests {
     }
 
     #[test]
+    fn context_lists_work_dir_files_and_skips_noisy_dirs() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("node_modules").join("pkg")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("README.md"), "readme").unwrap();
+        fs::write(root.join("src").join("main.ts"), "main").unwrap();
+        fs::write(root.join("docs").join("guide.md"), "guide").unwrap();
+        fs::write(root.join("node_modules").join("pkg").join("index.js"), "x").unwrap();
+        fs::write(root.join(".git").join("config"), "x").unwrap();
+
+        let mut task = sample_task(root.join("out"));
+        task.work_dir = Some(root.to_string_lossy().to_string());
+        let context = super::build_context_content(&task, &[], Some(root));
+
+        assert!(context.contains("README.md"), "顶层文件应出现在清单里");
+        assert!(context.contains("src/main.ts"), "子目录文件应出现在清单里");
+        assert!(
+            context.contains("docs/guide.md"),
+            "普通子目录应出现在清单里"
+        );
+        assert!(
+            !context.contains("node_modules"),
+            "构建目录不应展开，否则上下文会被撑爆"
+        );
+        assert!(!context.contains(".git/"), "版本库内部文件不应出现在清单里");
+    }
+
+    #[test]
+    fn context_includes_knowledge_and_meeting_documents() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        fs::create_dir_all(dir.path().join("data/knowledge")).unwrap();
+        fs::create_dir_all(dir.path().join("data/meetings")).unwrap();
+        fs::write(
+            dir.path().join("data/knowledge/spec.md"),
+            "---\ntitle: 需求文档\n---\n\n知识库正文",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("data/meetings/sync.md"),
+            "---\ntitle: 同步会议\n---\n\n会议纪要正文",
+        )
+        .unwrap();
+        let conn = crate::db::init(&dir.path().join("test.db")).expect("初始化数据库");
+        let docs = crate::workspace::sync_documents(&conn, dir.path()).expect("同步文档");
+
+        let mut task = sample_task(dir.path().join("out"));
+        task.context_doc_ids = docs.iter().map(|doc| doc.id.clone()).collect();
+        let loaded = super::load_context_docs(&conn, dir.path(), &task).expect("加载文档");
+        let context = super::build_context_content(&task, &loaded, Some(dir.path()));
+
+        assert!(context.contains("知识库正文"), "知识库正文必须进入上下文");
+        assert!(
+            context.contains("会议纪要正文"),
+            "会议纪要正文必须进入上下文"
+        );
+        assert!(context.contains("knowledge/spec.md"), "应标明知识库来源");
+        assert!(context.contains("meetings/sync.md"), "应标明会议来源");
+    }
+
+    #[test]
+    fn context_flags_missing_linked_documents() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let conn = crate::db::init(&dir.path().join("test.db")).expect("初始化数据库");
+        let mut task = sample_task(dir.path().join("out"));
+        task.context_doc_ids = vec!["missing-doc-id".to_string()];
+
+        let docs = super::load_context_docs(&conn, dir.path(), &task).expect("加载文档");
+        let context = super::build_context_content(&task, &docs, Some(dir.path()));
+
+        assert!(
+            context.contains("missing-doc-id"),
+            "找不到的关联文档必须显式标注，不能静默省略"
+        );
+    }
+
+    #[test]
+    fn prompt_mentions_work_dir_and_all_context_sections() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut task = sample_task(out.clone());
+        task.work_dir = Some(dir.path().to_string_lossy().to_string());
+
+        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(prompt.contains(dir.path().to_string_lossy().as_ref()));
+        assert!(prompt.contains("本地工作目录文件清单"));
+        assert!(prompt.contains("关联知识库 / 会议文档正文"));
+        assert!(prompt.contains("任务附件清单"));
+    }
+
+    #[test]
+    fn prompt_includes_task_description() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut task = sample_task(out.clone());
+        task.description = "额度与工具监控很多数据项不准确，需要修正完善功能。".to_string();
+
+        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(
+            prompt.contains("额度与工具监控很多数据项不准确，需要修正完善功能。"),
+            "任务描述必须直接出现在 Prompt 里: {prompt}"
+        );
+    }
+
+    #[test]
+    fn prompt_omits_empty_description_cleanly() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let task = sample_task(out.clone());
+
+        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(!prompt.contains("任务描述："), "没有描述时不应出现空字段");
+    }
+
+    #[test]
+    fn prompt_includes_tags_and_review_note() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut task = sample_task(out.clone());
+        task.tags = vec!["紧急".to_string(), "后端".to_string()];
+        task.review_note = Some("缺少数据来源".to_string());
+
+        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(prompt.contains("任务标签：紧急 / 后端。"));
+        assert!(prompt.contains("上次审核意见（打回原因）：缺少数据来源。"));
+    }
+
+    #[test]
+    fn context_includes_tags_and_review_note() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut task = sample_task(dir.path().join("out"));
+        task.tags = vec!["紧急".to_string(), "后端".to_string()];
+        task.review_note = Some("缺少数据来源".to_string());
+
+        let context = super::build_context_content(&task, &[], Some(dir.path()));
+        assert!(context.contains("- 标签: 紧急 / 后端"));
+        assert!(context.contains("## 上次审核意见（打回原因）"));
+        assert!(context.contains("缺少数据来源"));
+    }
+
+    #[test]
+    fn context_flags_missing_attachment_file() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut task = sample_task(dir.path().join("out"));
+        task.attachments = vec![crate::db::Attachment {
+            id: "a1".to_string(),
+            name: "missing.png".to_string(),
+            rel_path: "data/attachments/task/missing.png".to_string(),
+            size: 12,
+            kind: "image".to_string(),
+        }];
+
+        let context = super::build_context_content(&task, &[], Some(dir.path()));
+        assert!(
+            context.contains("文件不存在"),
+            "丢失的附件必须显式标注: {context}"
+        );
+    }
+
+    #[test]
     fn base64_encoding_matches_rfc4648() {
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
@@ -2034,6 +2587,23 @@ mod tests {
         assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
     }
 
+    #[test]
+    fn clipboard_payload_keeps_prompt_and_attachment_paths() {
+        let files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.md")];
+        let payload = super::clipboard_payload("完整的任务 Prompt", &files);
+
+        assert!(
+            payload.starts_with("完整的任务 Prompt"),
+            "Prompt 必须保留在最前面"
+        );
+        assert!(payload.contains("/tmp/a.png"));
+        assert!(payload.contains("/tmp/b.md"));
+    }
+
+    #[test]
+    fn clipboard_payload_returns_prompt_when_no_attachments() {
+        assert_eq!(super::clipboard_payload("只有 Prompt", &[]), "只有 Prompt");
+    }
     #[test]
     fn artifact_listing_sorts_result_first_and_skips_internal_files() {
         let dir = tempfile::tempdir().expect("临时目录");

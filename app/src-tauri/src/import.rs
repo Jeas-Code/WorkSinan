@@ -57,7 +57,7 @@ fn supported_ext(ext: &str) -> bool {
     )
 }
 
-fn skip_dir_name(name: &str) -> bool {
+pub(crate) fn skip_dir_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         ".git"

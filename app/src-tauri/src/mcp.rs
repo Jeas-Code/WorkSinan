@@ -764,8 +764,26 @@ fn complete_task_impl(
     std::fs::write(&result_path, content).map_err(|e| format!("写入 RESULT.md 失败: {e}"))?;
 
     let _ = db::finish_run(&conn, run_id, 0);
-    // MCP 客户端不产生本地用量采集，标记为“不适用”，避免污染“未取到用量”统计
-    let _ = db::add_quota_log(&conn, "mcp", Some(&task.id), 0, 0, 0.0, 1, "not_applicable");
+    // MCP 客户端不产生本地用量采集，标记为“不适用”，避免污染“未取到用量”统计。
+    // 桌面任务在派发时已经写过一条流水，这里只在没有记录时补写，
+    // 且优先记到任务实际使用的工具上，避免出现重复的 “mcp” 计数。
+    if !db::has_quota_log_for_task(&conn, &task.id).unwrap_or(false) {
+        let tool_key = task
+            .assigned_tool
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+            .unwrap_or_else(|| "mcp".to_string());
+        let _ = db::add_quota_log(
+            &conn,
+            &tool_key,
+            Some(&task.id),
+            0,
+            0,
+            0.0,
+            1,
+            "not_applicable",
+        );
+    }
     db::set_task_status(&conn, &task.id, "waiting_review", Some(100))?;
     drop(conn);
 

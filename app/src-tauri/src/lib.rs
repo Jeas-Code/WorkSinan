@@ -66,17 +66,16 @@ impl EventSink for AppSink {
         let _ = self.app.clipboard().write_text(text);
     }
 
-    fn clipboard_files(&self, paths: &[PathBuf]) -> Result<(), String> {
-        // Windows 下直接写 CF_HDROP，用户可以在 CLI / AI 客户端里 Ctrl+V 粘贴文件本体；
-        // 其它系统退化为“把路径清单当文本写入”，至少能手动找到文件。
-        match attachments::copy_files_to_clipboard(paths) {
+    fn clipboard_task(&self, text: &str, files: &[PathBuf]) -> Result<(), String> {
+        if files.is_empty() {
+            self.clipboard(text);
+            return Ok(());
+        }
+        // Windows 下同一次写入 CF_HDROP（文件本体）与 CF_UNICODETEXT（Prompt + 路径）；
+        // 其它系统不支持文件对象，退化为写入合并后的文本，保证 Prompt 不被覆盖。
+        match attachments::copy_files_to_clipboard(files, Some(text)) {
             Ok(()) => Ok(()),
             Err(err) => {
-                let text = paths
-                    .iter()
-                    .map(|path| path.to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n");
                 use tauri_plugin_clipboard_manager::ClipboardExt;
                 self.app
                     .clipboard()
@@ -160,6 +159,7 @@ struct ToolQuotaDto {
     unknown_logs_month: i64,
     warn_threshold: f64,
     usage_aggregate: String,
+    last_log_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -172,6 +172,8 @@ struct ToolProbeDto {
     found: bool,
     version: Option<String>,
     path: Option<String>,
+    /// 实际唤起方式：app（应用包）/ cli（命令行）/ path（文件路径）
+    launcher: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -622,12 +624,21 @@ fn rename_document(
         .map_err(|_| "读取配置失败".to_string())?
         .workspace_root
         .clone();
+    // 重命名会走「新建文件 + 重新索引」，文档 ID 会变化；先记下旧 ID，
+    // 索引完成后把任务里的引用替换成新 ID，避免知识库 / 会议纪要上下文丢失。
+    let old_id = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::get_document_by_rel(&conn, &rel_path)?.map(|doc| doc.id)
+    };
     let new_rel = workspace::rename_document(&root, &rel_path, &title)?;
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     workspace::sync_documents(&conn, &root)?;
     let doc = db::get_document_by_rel(&conn, &new_rel)
         .or_else(|_| db::get_document_by_rel(&conn, &rel_path))?
         .ok_or_else(|| "重命名后文档索引更新失败".to_string())?;
+    if let Some(old_id) = old_id {
+        db::replace_context_doc_id(&conn, &old_id, &doc.id)?;
+    }
     let _ = app.emit("documents-changed", json!({}));
     Ok(doc)
 }
@@ -1059,7 +1070,11 @@ async fn read_task_attachment(
 
 /// 把附件文件写进系统剪贴板，直接粘进 CLI / AI 客户端即可
 #[tauri::command]
-async fn copy_task_attachments(state: State<'_, AppState>, id: String) -> Result<usize, String> {
+async fn copy_task_attachments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<usize, String> {
     let root = task_root(&state)?;
     let task = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -1077,7 +1092,18 @@ async fn copy_task_attachments(state: State<'_, AppState>, id: String) -> Result
     if paths.is_empty() {
         return Err("附件文件已丢失，请重新上传".to_string());
     }
-    attachments::copy_files_to_clipboard(&paths)?;
+    // 非 Windows 系统不支持剪贴板文件对象，退化为路径文本，保证按钮在各平台都可用
+    if let Err(err) = attachments::copy_files_to_clipboard(&paths, None) {
+        let text = paths
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        app.clipboard()
+            .write_text(text)
+            .map_err(|e| format!("{err}；写入文本也失败: {e}"))?;
+    }
     Ok(paths.len())
 }
 
@@ -1381,13 +1407,23 @@ fn quota_overview(state: &AppState) -> Result<Vec<ToolQuotaDto>, String> {
         };
         let summary = db::quota_summary(&conn, &key)?;
         let check = db::evaluate_quota(&conn, &key, tool)?;
+        // 没有额度规则时，说明当前卡片的数据边界，避免把 0 误读成「额度充足」
+        let base_message = if tool.quota.is_none() {
+            if tool.mode == "desktop" {
+                "桌面工具不采集本地用量，仅统计派发次数".to_string()
+            } else {
+                "未配置额度规则，仅统计派发用量".to_string()
+            }
+        } else {
+            check.message
+        };
         let message = if summary.unknown_logs_month > 0 {
             format!(
                 "{}（本月 {} 次执行未取到用量）",
-                check.message, summary.unknown_logs_month
+                base_message, summary.unknown_logs_month
             )
         } else {
-            check.message
+            base_message
         };
         result.push(ToolQuotaDto {
             key: key.clone(),
@@ -1409,6 +1445,7 @@ fn quota_overview(state: &AppState) -> Result<Vec<ToolQuotaDto>, String> {
                 .usage_aggregate
                 .clone()
                 .unwrap_or_else(|| "last".to_string()),
+            last_log_at: summary.last_log_at,
         });
     }
     Ok(result)
@@ -1480,31 +1517,138 @@ fn adjust_quota_usage(
     quota_overview(&state)
 }
 
-async fn resolve_executable_path(executable: &str) -> Option<String> {
+/// 探测到的启动目标：真实路径 + 实际唤起方式。
+struct ProbeTarget {
+    path: String,
+    launcher: &'static str,
+}
+
+/// 按命令名解析真实可执行文件。
+///
+/// 旧实现直接取 `command -v` 的第一行，如果用户在 zsh 里把 codex 定义成了
+/// 带代理环境的 shell 函数，得到的是函数名而不是文件路径，结果既无法校验
+/// 也存在误报。这里要求结果必须是真实文件，并补查 whence / type -P。
+async fn resolve_command_path(executable: &str) -> Option<String> {
     let trimmed = executable.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let direct = std::path::Path::new(trimmed);
-    if direct.is_file() {
-        return Some(direct.to_string_lossy().to_string());
+
+    #[cfg(not(target_os = "windows"))]
+    if let Some(path) = runner::locate_executable(trimmed) {
+        return Some(path.to_string_lossy().to_string());
     }
+
     let line = if cfg!(target_os = "windows") {
         format!("where {trimmed}")
     } else {
-        format!("command -v {trimmed}")
+        format!(
+            "command -v {trimmed} 2>/dev/null; whence -p {trimmed} 2>/dev/null; type -P {trimmed} 2>/dev/null"
+        )
     };
     let mut cmd = runner::shell_command(&line);
-    match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            text.lines()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty())
-                .map(|s| s.to_string())
-        }
-        _ => None,
+    let output = match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        _ => return None,
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && Path::new(line).is_file())
+        .map(str::to_string)
+}
+
+/// 解析工具的真实启动目标。
+///
+/// 桌面工具在 macOS 上通常写成应用名（workbuddy / trae-cn）或 .app 内部路径，
+/// 它们既不是 PATH 命令也不是普通文件，必须先按 .app 包匹配，否则监控页会
+/// 把已安装的桌面应用误报成「未安装」；反之，桌面工具配置成 codex 这类
+/// CLI 时也要如实标记为「经命令行唤起」，不能谎称桌面应用已安装。
+async fn resolve_probe_target(executable: &str, mode: &str) -> Option<ProbeTarget> {
+    let trimmed = executable.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let direct = Path::new(trimmed);
+        // 配置成 /Applications/X.app 或 X.app/Contents/MacOS/X
+        if let Some(app) = runner::app_bundle_from_path(direct) {
+            return Some(ProbeTarget {
+                path: app.to_string_lossy().to_string(),
+                launcher: "app",
+            });
+        }
+        if direct
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+            && direct.exists()
+        {
+            return Some(ProbeTarget {
+                path: direct.to_string_lossy().to_string(),
+                launcher: "app",
+            });
+        }
+        if mode == "desktop" {
+            if let Some(app) = runner::find_macos_app(trimmed) {
+                return Some(ProbeTarget {
+                    path: app.to_string_lossy().to_string(),
+                    launcher: "app",
+                });
+            }
+        }
+    }
+
+    if Path::new(trimmed).is_file() {
+        return Some(ProbeTarget {
+            path: trimmed.to_string(),
+            launcher: if mode == "desktop" { "path" } else { "cli" },
+        });
+    }
+
+    resolve_command_path(trimmed).await.map(|path| ProbeTarget {
+        path,
+        launcher: "cli",
+    })
+}
+
+/// 读取 macOS 应用包版本号：优先解析 Info.plist（XML），
+/// 二进制 plist 再交给系统工具 defaults 读取。
+#[cfg(target_os = "macos")]
+fn macos_app_version(app: &Path) -> Option<String> {
+    let plist = app.join("Contents").join("Info.plist");
+    if let Ok(text) = fs::read_to_string(&plist) {
+        if let Some(version) = plist_string(&text, "CFBundleShortVersionString") {
+            return Some(version);
+        }
+        if let Some(version) = plist_string(&text, "CFBundleVersion") {
+            return Some(version);
+        }
+    }
+    let output = std::process::Command::new("/usr/bin/defaults")
+        .arg("read")
+        .arg(plist.to_string_lossy().to_string())
+        .arg("CFBundleShortVersionString")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+#[cfg(target_os = "macos")]
+fn plist_string(text: &str, key: &str) -> Option<String> {
+    let marker = format!("<key>{key}</key>");
+    let index = text.find(&marker)?;
+    let rest = &text[index + marker.len()..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")? + start;
+    let value = rest[start..end].trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 async fn probe_version(executable: &str) -> Option<String> {
@@ -1548,17 +1692,30 @@ async fn probe_tools(state: State<'_, AppState>) -> Result<Vec<ToolProbeDto>, St
 
     let mut result = Vec::new();
     for (key, name, mode, executable) in tools {
-        let path = resolve_executable_path(&executable).await;
-        let found = path.is_some();
-        let version = if found {
-            if mode == "desktop" {
-                Some("桌面应用已安装".to_string())
-            } else {
-                probe_version(&executable).await
+        let target = resolve_probe_target(&executable, &mode).await;
+        let found = target.is_some();
+        let (path, launcher, mut version) = match target {
+            Some(target) => {
+                #[cfg(target_os = "macos")]
+                let version = if target.launcher == "app" {
+                    macos_app_version(Path::new(&target.path))
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "macos"))]
+                let version = None;
+                (
+                    Some(target.path),
+                    Some(target.launcher.to_string()),
+                    version,
+                )
             }
-        } else {
-            None
+            None => (None, None, None),
         };
+        // 应用包读不到版本时，桌面工具若实际是 CLI 唤起，仍可用 --version 补全
+        if found && version.is_none() && launcher.as_deref() != Some("app") {
+            version = probe_version(&executable).await;
+        }
         result.push(ToolProbeDto {
             key,
             name,
@@ -1567,6 +1724,7 @@ async fn probe_tools(state: State<'_, AppState>) -> Result<Vec<ToolProbeDto>, St
             found,
             version,
             path,
+            launcher,
         });
     }
     Ok(result)

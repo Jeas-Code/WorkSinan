@@ -131,6 +131,8 @@ pub struct QuotaSummary {
     pub output_tokens_month: i64,
     pub cost_month: f64,
     pub unknown_logs_month: i64,
+    /// 最近一条流水的记录时间，用来判断数据是否过期
+    pub last_log_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,6 +616,60 @@ pub fn all_document_rel_paths(conn: &Connection) -> Result<Vec<String>, String> 
         .map_err(|e| e.to_string())
 }
 
+/// 文档重命名后重新索引会生成新 ID，把任务里的旧引用替换成新 ID。
+///
+/// 否则任务仍指向已删除的旧文档，派发时上下文里只剩「未找到关联文档」，
+/// 知识库 / 会议纪要的正文就实际丢失了。
+pub fn replace_context_doc_id(
+    conn: &Connection,
+    old_id: &str,
+    new_id: &str,
+) -> Result<usize, String> {
+    if old_id.is_empty() || old_id == new_id {
+        return Ok(0);
+    }
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(context_doc_ids,'[]') FROM tasks
+                 WHERE instr(context_doc_ids, ?1) > 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![old_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut changed = 0;
+    for (task_id, raw) in rows {
+        let mut ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut hit = false;
+        for id in &mut ids {
+            if id == old_id {
+                *id = new_id.to_string();
+                hit = true;
+            }
+        }
+        if !hit {
+            continue;
+        }
+        ids.sort();
+        ids.dedup();
+        let json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "UPDATE tasks SET context_doc_ids=?1, updated_at=?2 WHERE id=?3",
+            params![json, now_string(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 // -------------------------------------------------------------------- tasks
 
 const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]')";
@@ -1025,11 +1081,20 @@ pub fn quota_summary(conn: &Connection, tool_key: &str) -> Result<QuotaSummary, 
         .map_err(|e| e.to_string())?;
     let unknown_logs_month: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM quota_logs WHERE tool_key=?1 AND recorded_at LIKE ?2 AND usage_source='unavailable'",
+            // 升级前的历史流水没有 usage_source（空串），同样属于「未取到用量」
+            "SELECT COUNT(*) FROM quota_logs WHERE tool_key=?1 AND recorded_at LIKE ?2
+               AND COALESCE(usage_source,'') IN ('unavailable','')",
             params![tool_key, format!("{month}%")],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
+    let last_log_at: Option<String> = conn
+        .query_row(
+            "SELECT MAX(recorded_at) FROM quota_logs WHERE tool_key=?1",
+            params![tool_key],
+            |r| r.get(0),
+        )
+        .unwrap_or(None);
 
     Ok(QuotaSummary {
         calls_5h,
@@ -1039,15 +1104,39 @@ pub fn quota_summary(conn: &Connection, tool_key: &str) -> Result<QuotaSummary, 
         output_tokens_month,
         cost_month,
         unknown_logs_month,
+        last_log_at,
     })
+}
+
+/// 该任务是否已经写过额度流水（桌面任务派发时写过一条，
+/// MCP 提交完成时不能再重复写，否则调用次数翻倍）。
+pub fn has_quota_log_for_task(conn: &Connection, task_id: &str) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM quota_logs WHERE task_id=?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(count > 0)
 }
 
 pub fn list_quota_logs(conn: &Connection, limit: i64) -> Result<Vec<QuotaLog>, String> {
     let mut stmt = conn
         .prepare(
+            // 历史版本在桌面任务完成时还会补写一条 tool_key='mcp' 的流水，
+            // 与派发时的真实工具流水重复。这里隐藏同一任务下多余的 mcp 记录，
+            // 纯 MCP 任务（没有其他工具流水）仍然保留。
             "SELECT id, tool_key, task_id, COALESCE(input_tokens,0), COALESCE(output_tokens,0),
                     COALESCE(estimated_cost_usd,0.0), COALESCE(request_count,0), COALESCE(usage_source,''), COALESCE(recorded_at,'')
-             FROM quota_logs ORDER BY id DESC LIMIT ?1",
+             FROM quota_logs q
+             WHERE NOT (
+                 q.tool_key='mcp' AND q.task_id IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM quota_logs other
+                     WHERE other.task_id=q.task_id AND other.tool_key<>'mcp'
+                 )
+             )
+             ORDER BY id DESC LIMIT ?1",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -1091,23 +1180,26 @@ pub fn evaluate_quota(
         });
     };
     let summary = quota_summary(conn, tool_key)?;
-    let (used, limit, label) = match rule.quota_type.as_str() {
+    let (used, limit, label, is_money) = match rule.quota_type.as_str() {
         "window_limit" => (
             summary.calls_5h as f64,
             rule.max_requests_per_5h.unwrap_or(0) as f64,
             "近 5 小时调用",
+            false,
         ),
         "daily_limit" => (
             summary.calls_today as f64,
             rule.max_requests_per_day.unwrap_or(0) as f64,
             "今日调用",
+            false,
         ),
         "token_billing" => (
             summary.cost_month,
             rule.monthly_budget_usd.unwrap_or(0.0),
-            "本月费用 (USD)",
+            "本月费用",
+            true,
         ),
-        _ => (0.0, 0.0, "未知限制"),
+        _ => (0.0, 0.0, "未知限制", false),
     };
     if limit <= 0.0 {
         return Ok(QuotaCheck {
@@ -1124,7 +1216,12 @@ pub fn evaluate_quota(
     } else {
         "ok"
     };
-    let message = format!("{label}: {used:.2} / {limit:.2}");
+    // 请求数是整数，费用保留两位；统一用中文冒号，避免出现 "0.00 / 50.00" 的误导
+    let message = if is_money {
+        format!("{label}：${used:.2} / ${limit:.2}")
+    } else {
+        format!("{label}：{} / {}", used.round() as i64, limit.round() as i64)
+    };
     Ok(QuotaCheck {
         level: level.to_string(),
         ratio,

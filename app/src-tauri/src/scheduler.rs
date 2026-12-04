@@ -204,7 +204,7 @@ pub fn start_scheduler(
     });
 }
 
-/// 监听 data/meetings 目录，自动把新放入的 Markdown 同步进数据库
+/// 监听 data/meetings 与 data/knowledge 目录，自动把外部新增或修改的 Markdown 同步进数据库
 pub fn start_meeting_watcher(
     app: AppHandle,
     db: Arc<Mutex<Connection>>,
@@ -220,7 +220,9 @@ pub fn start_meeting_watcher(
         .workspace_root
         .clone();
     let meetings: PathBuf = root.join("data").join("meetings");
+    let knowledge: PathBuf = root.join("data").join("knowledge");
     std::fs::create_dir_all(&meetings).map_err(|e| format!("创建会议目录失败: {e}"))?;
+    std::fs::create_dir_all(&knowledge).map_err(|e| format!("创建知识库目录失败: {e}"))?;
 
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
@@ -230,6 +232,9 @@ pub fn start_meeting_watcher(
     watcher
         .watch(&meetings, RecursiveMode::Recursive)
         .map_err(|e| format!("监听会议目录失败: {e}"))?;
+    watcher
+        .watch(&knowledge, RecursiveMode::Recursive)
+        .map_err(|e| format!("监听知识库目录失败: {e}"))?;
 
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(watcher);
@@ -252,10 +257,12 @@ pub fn start_meeting_watcher(
             match workspace::sync_documents(&conn, &root) {
                 Ok(added) => {
                     for doc in added {
-                        let _ = app.emit(
-                            "meeting-added",
-                            json!({ "title": doc.title, "relPath": doc.rel_path }),
-                        );
+                        if doc.doc_type == "meeting" {
+                            let _ = app.emit(
+                                "meeting-added",
+                                json!({ "title": doc.title, "relPath": doc.rel_path }),
+                            );
+                        }
                     }
                     let _ = app.emit("documents-changed", json!({}));
                 }

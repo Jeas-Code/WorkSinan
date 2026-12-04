@@ -127,6 +127,9 @@ html.dark .bg-slate-50\/60,
 html.dark .bg-slate-50\/70 {
   background-color: rgba(15, 23, 42, 0.6);
 }
+html.dark .bg-slate-50\/95 {
+  background-color: rgba(11, 18, 32, 0.95);
+}
 html.dark .bg-slate-100 {
   background-color: #1e293b;
 }
@@ -134,12 +137,25 @@ html.dark .bg-slate-200,
 html.dark .bg-slate-200\/70 {
   background-color: #334155;
 }
+/* 深色下作为选中态底色的深色药丸需要抬亮，否则与页面背景融为一体 */
+html.dark .bg-slate-900 {
+  background-color: #334155;
+}
+html.dark .bg-slate-300 {
+  background-color: #475569;
+}
 
+html.dark .border-slate-50 {
+  border-color: #1e293b;
+}
 html.dark .border-slate-100 {
   border-color: #1e293b;
 }
 html.dark .border-slate-200 {
   border-color: #1f2937;
+}
+html.dark .border-slate-200\/70 {
+  border-color: rgba(31, 41, 55, 0.7);
 }
 html.dark .border-slate-300 {
   border-color: #334155;
@@ -169,6 +185,9 @@ html.dark .text-slate-500 {
 html.dark .text-slate-400 {
   color: #64748b;
 }
+html.dark .text-slate-400\/80 {
+  color: rgba(100, 116, 139, 0.8);
+}
 
 html.dark .hover\:bg-slate-50:hover {
   background-color: #1e293b;
@@ -181,6 +200,30 @@ html.dark .hover\:bg-slate-200:hover {
 }
 html.dark .hover\:bg-white:hover {
   background-color: #1e293b;
+}
+html.dark .hover\:border-slate-200:hover {
+  border-color: #1f2937;
+}
+html.dark .hover\:border-slate-300:hover {
+  border-color: #334155;
+}
+html.dark .hover\:text-slate-500:hover {
+  color: #94a3b8;
+}
+html.dark .hover\:text-slate-600:hover {
+  color: #cbd5e1;
+}
+html.dark .hover\:text-slate-700:hover {
+  color: #e2e8f0;
+}
+html.dark .hover\:text-indigo-600:hover {
+  color: #818cf8;
+}
+html.dark .focus\:border-indigo-400:focus {
+  border-color: #818cf8;
+}
+html.dark .focus\:ring-indigo-100:focus {
+  --tw-ring-color: rgba(99, 102, 241, 0.25);
 }
 
 html.dark .placeholder\:text-slate-400::placeholder {
@@ -219,6 +262,12 @@ html.dark .bg-teal-50 {
 html.dark .bg-rose-50 {
   background-color: rgba(244, 63, 94, 0.16);
 }
+html.dark .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.2);
+}
+html.dark .bg-orange-50 {
+  background-color: rgba(249, 115, 22, 0.18);
+}
 html.dark .bg-blue-50 {
   background-color: rgba(59, 130, 246, 0.16);
 }
@@ -233,6 +282,13 @@ html.dark .text-emerald-700 {
 html.dark .text-amber-600,
 html.dark .text-amber-700 {
   color: #fbbf24;
+}
+html.dark .text-amber-600\/90 {
+  color: rgba(251, 191, 36, 0.9);
+}
+html.dark .text-orange-600,
+html.dark .text-orange-700 {
+  color: #fb923c;
 }
 html.dark .text-violet-600,
 html.dark .text-violet-700 {
@@ -277,6 +333,12 @@ html.dark .ring-rose-200 {
 html.dark .ring-blue-200 {
   --tw-ring-color: rgba(59, 130, 246, 0.38);
 }
+html.dark .ring-sky-200 {
+  --tw-ring-color: rgba(14, 165, 233, 0.4);
+}
+html.dark .ring-orange-200 {
+  --tw-ring-color: rgba(249, 115, 22, 0.4);
+}
 html.dark .ring-indigo-100 {
   --tw-ring-color: rgba(99, 102, 241, 0.3);
 }
@@ -289,6 +351,9 @@ html.dark .border-rose-200 {
 }
 html.dark .border-indigo-200 {
   border-color: rgba(99, 102, 241, 0.4);
+}
+html.dark .border-indigo-300 {
+  border-color: rgba(99, 102, 241, 0.45);
 }
 html.dark .hover\:bg-rose-50:hover {
   background-color: rgba(244, 63, 94, 0.18);

@@ -14,6 +14,7 @@ import {
 import { api } from "./lib/api";
 import type { Bootstrap, McpStatus, ThemeMode, ToastTone } from "./lib/types";
 import { cn, errText } from "./lib/utils";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import TasksView from "./views/TasksView";
 import KnowledgeView from "./views/KnowledgeView";
 import MeetingsView from "./views/MeetingsView";
@@ -219,31 +220,36 @@ export default function App() {
       </aside>
 
       <main className="min-w-0 flex-1">
-        {view === "tasks" && (
-          <TasksView
-            bootstrap={bootstrap}
-            refreshBootstrap={refreshBootstrap}
-            notify={notify}
-          />
-        )}
-        {view === "knowledge" && (
-          <KnowledgeView bootstrap={bootstrap} notify={notify} />
-        )}
-        {view === "meetings" && (
-          <MeetingsView bootstrap={bootstrap} notify={notify} />
-        )}
-        {view === "monitor" && (
-          <MonitorView bootstrap={bootstrap} notify={notify} />
-        )}
-        {view === "settings" && (
-          <SettingsView
-            bootstrap={bootstrap}
-            refreshBootstrap={refreshBootstrap}
-            notify={notify}
-            theme={theme}
-            onThemeChange={setTheme}
-          />
-        )}
+        <ErrorBoundary
+          key={view}
+          scope={NAV_ITEMS.find((item) => item.key === view)?.label}
+        >
+          {view === "tasks" && (
+            <TasksView
+              bootstrap={bootstrap}
+              refreshBootstrap={refreshBootstrap}
+              notify={notify}
+            />
+          )}
+          {view === "knowledge" && (
+            <KnowledgeView bootstrap={bootstrap} notify={notify} />
+          )}
+          {view === "meetings" && (
+            <MeetingsView bootstrap={bootstrap} notify={notify} />
+          )}
+          {view === "monitor" && (
+            <MonitorView bootstrap={bootstrap} notify={notify} />
+          )}
+          {view === "settings" && (
+            <SettingsView
+              bootstrap={bootstrap}
+              refreshBootstrap={refreshBootstrap}
+              notify={notify}
+              theme={theme}
+              onThemeChange={setTheme}
+            />
+          )}
+        </ErrorBoundary>
       </main>
 
       <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex w-80 flex-col gap-2">

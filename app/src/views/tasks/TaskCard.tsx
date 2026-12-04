@@ -1,0 +1,217 @@
+import { memo } from "react";
+import {
+  CheckCheck,
+  ClipboardCopy,
+  FolderOpen,
+  FolderTree,
+  History,
+  Loader2,
+  Package,
+  Paperclip,
+  Pencil,
+  Play,
+  Square,
+  SquareCheck,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import type { TaskItem } from "../../lib/types";
+import { cn, TASK_STATUS_META } from "../../lib/utils";
+import { ProgressBar } from "../../components/ui";
+import { progressStage, workDirLabel } from "./helpers";
+import type { DetailTabKey } from "./helpers";
+import { IconAction, TagChip } from "./TaskWidgets";
+
+interface Props {
+  task: TaskItem;
+  toolName: string;
+  toolMode?: string;
+  busy: boolean;
+  onDispatch: (task: TaskItem) => void;
+  onAbort: (task: TaskItem) => void;
+  onDelete: (task: TaskItem) => void;
+  onEdit: (task: TaskItem) => void;
+  onReview: (task: TaskItem) => void;
+  onCompleteDesktop: (task: TaskItem) => void;
+  onCopyAttachments: (task: TaskItem) => void;
+  onOpenDetail: (task: TaskItem, tab: DetailTabKey) => void;
+  onOpenOutputDir: (outputDir: string) => void;
+}
+
+export const TaskCard = memo(function TaskCard({
+  task,
+  toolName,
+  toolMode,
+  busy,
+  onDispatch,
+  onAbort,
+  onDelete,
+  onEdit,
+  onReview,
+  onCompleteDesktop,
+  onCopyAttachments,
+  onOpenDetail,
+  onOpenOutputDir,
+}: Props) {
+  const meta = TASK_STATUS_META[task.status];
+  const running = task.status === "running";
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition hover:shadow-card">
+      <div className="flex items-start gap-3">
+        <span className={cn("mt-2 h-2 w-2 shrink-0 rounded-full", meta.dot)} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-medium text-slate-900">{task.title}</h3>
+            <span
+              className={cn(
+                "rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset",
+                meta.badge,
+              )}
+            >
+              {meta.label}
+            </span>
+            {task.autoRun ? (
+              <span className="rounded-md bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 ring-1 ring-inset ring-teal-200">
+                主动执行
+              </span>
+            ) : null}
+            {task.tags.slice(0, 3).map((tag) => (
+              <TagChip key={tag} name={tag} />
+            ))}
+            {task.tags.length > 3 ? (
+              <span className="text-[10px] text-slate-400">
+                +{task.tags.length - 3}
+              </span>
+            ) : null}
+          </div>
+          {task.description ? (
+            <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">
+              {task.description}
+            </p>
+          ) : null}
+          {task.reviewNote ? (
+            <p className="mt-1 rounded-md bg-amber-50/70 px-2 py-1 text-[11px] leading-4 text-amber-700">
+              审核备注：{task.reviewNote}
+            </p>
+          ) : null}
+          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-400">
+            <span>工具：{toolName}</span>
+            <span className="inline-flex min-w-0 items-center gap-1">
+              <FolderTree size={11} className="shrink-0" />
+              <span
+                className="max-w-[240px] truncate"
+                title={
+                  task.workDir
+                    ? "AI 以该目录为工作目录，可按任务修改其中的文件"
+                    : "未指定本地工作目录（AI 只使用关联文档）"
+                }
+              >
+                目录：{task.workDir ? workDirLabel(task.workDir) : "未指定"}
+              </span>
+            </span>
+            <span>关联文档：{task.contextDocIds.length}</span>
+            {task.attachments.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => onOpenDetail(task, "attachments")}
+                title="查看任务附件"
+                className="inline-flex items-center gap-1 text-slate-500 transition hover:text-indigo-600"
+              >
+                <Paperclip size={11} className="shrink-0" />
+                附件：{task.attachments.length}
+              </button>
+            ) : null}
+            <span>创建：{task.createdAt}</span>
+            <span className="font-mono text-slate-300">{task.id.slice(0, 8)}</span>
+          </div>
+          {running || task.status === "waiting_review" ? (
+            <div className="mt-3 flex items-center gap-2">
+              <ProgressBar
+                value={task.progress}
+                color={task.status === "waiting_review" ? "bg-violet-500" : "bg-blue-500"}
+              />
+              <span className="w-32 shrink-0 text-right text-[11px] text-slate-500">
+                {progressStage(task, toolMode)} · {task.progress}%
+              </span>
+            </div>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-0.5">
+          {busy ? (
+            <Loader2 size={16} className="mx-2 animate-spin text-indigo-500" />
+          ) : running ? (
+            <>
+              {toolMode === "desktop" ? (
+                // 桌面任务由外部应用执行，WorkSinan 无法 kill，只能让用户告知何时完成
+                <IconAction
+                  title="标记桌面执行完成"
+                  onClick={() => onCompleteDesktop(task)}
+                >
+                  <SquareCheck size={15} />
+                </IconAction>
+              ) : null}
+              <IconAction title="中止任务" onClick={() => onAbort(task)} danger>
+                <Square size={15} />
+              </IconAction>
+            </>
+          ) : (
+            <IconAction title="派发 / 重新执行" onClick={() => onDispatch(task)}>
+              <Play size={15} />
+            </IconAction>
+          )}
+          {task.status === "waiting_review" ? (
+            <IconAction title="审核产物" onClick={() => onReview(task)}>
+              <CheckCheck size={15} />
+            </IconAction>
+          ) : null}
+          <IconAction
+            title="编辑任务"
+            disabled={running}
+            onClick={() => onEdit(task)}
+          >
+            <Pencil size={15} />
+          </IconAction>
+          {task.attachments.length > 0 ? (
+            <IconAction
+              title="复制附件到剪贴板（可直接粘进 CLI / AI 客户端）"
+              onClick={() => onCopyAttachments(task)}
+            >
+              <ClipboardCopy size={15} />
+            </IconAction>
+          ) : null}
+          <IconAction
+            title="查看产物"
+            onClick={() => onOpenDetail(task, "artifacts")}
+          >
+            <Package size={15} />
+          </IconAction>
+          <IconAction
+            title="执行历史"
+            onClick={() => onOpenDetail(task, "history")}
+          >
+            <History size={15} />
+          </IconAction>
+          <IconAction
+            title="查看实时日志"
+            onClick={() => onOpenDetail(task, "log")}
+          >
+            <Terminal size={15} />
+          </IconAction>
+          <IconAction
+            title="打开产物目录"
+            disabled={!task.outputDir}
+            onClick={() => {
+              if (task.outputDir) onOpenOutputDir(task.outputDir);
+            }}
+          >
+            <FolderOpen size={15} />
+          </IconAction>
+          <IconAction title="删除任务" onClick={() => onDelete(task)} danger>
+            <Trash2 size={15} />
+          </IconAction>
+        </div>
+      </div>
+    </div>
+  );
+});

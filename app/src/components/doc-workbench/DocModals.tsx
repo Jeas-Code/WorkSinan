@@ -1,0 +1,425 @@
+import { useEffect, useState } from "react";
+import { CheckSquare, Loader2, Plus, RotateCcw } from "lucide-react";
+import { api } from "../../lib/api";
+import type {
+  Bootstrap,
+  DocumentVersion,
+  ToastTone,
+  TodoItem,
+} from "../../lib/types";
+import { cn, errText } from "../../lib/utils";
+import {
+  Field,
+  inputClass,
+  Modal,
+  PrimaryButton,
+  SecondaryButton,
+  Toggle,
+} from "../ui";
+
+export function CreateDocModal({
+  open,
+  label,
+  creating,
+  title,
+  tags,
+  onTitleChange,
+  onTagsChange,
+  onClose,
+  onSubmit,
+}: {
+  open: boolean;
+  label: string;
+  creating: boolean;
+  title: string;
+  tags: string;
+  onTitleChange: (value: string) => void;
+  onTagsChange: (value: string) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={label}
+      description="文档会以纯 Markdown + YAML Frontmatter 保存到工作区"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <PrimaryButton onClick={onSubmit} disabled={creating}>
+            {creating ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
+            创建
+          </PrimaryButton>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <Field label="标题">
+          <input
+            autoFocus
+            value={title}
+            onChange={(event) => onTitleChange(event.target.value)}
+            placeholder="例如：2026-12-04 需求评审会"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="标签" hint="使用逗号分隔">
+          <input
+            value={tags}
+            onChange={(event) => onTagsChange(event.target.value)}
+            placeholder="会议, 需求, WorkSinan"
+            className={inputClass}
+          />
+        </Field>
+      </div>
+    </Modal>
+  );
+}
+
+export function ExtractTodosModal({
+  open,
+  bootstrap,
+  todos,
+  checked,
+  tool,
+  autoRun,
+  submitting,
+  onToggle,
+  onToolChange,
+  onAutoRunChange,
+  onClose,
+  onSubmit,
+}: {
+  open: boolean;
+  bootstrap: Bootstrap;
+  todos: TodoItem[];
+  checked: number[];
+  tool: string;
+  autoRun: boolean;
+  submitting: boolean;
+  onToggle: (index: number) => void;
+  onToolChange: (value: string) => void;
+  onAutoRunChange: (value: boolean) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="提取会议待办"
+      description="勾选需要转为任务的待办项，会议文件会自动挂载为上下文"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <PrimaryButton
+            onClick={onSubmit}
+            disabled={submitting || checked.length === 0}
+          >
+            {submitting ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : (
+              <CheckSquare size={13} />
+            )}
+            创建 {checked.length} 个任务
+          </PrimaryButton>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200 p-2">
+          {todos.map((item, index) => {
+            const isChecked = checked.includes(index);
+            return (
+              <label
+                key={`${item.line}-${index}`}
+                className={cn(
+                  "flex cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 transition",
+                  isChecked ? "bg-indigo-50/70" : "hover:bg-slate-50",
+                )}
+              >
+                <input
+                  type="checkbox"
+                  checked={isChecked}
+                  onChange={() => onToggle(index)}
+                  className="mt-0.5 accent-indigo-600"
+                />
+                <span className="flex-1 text-xs leading-5 text-slate-700">{item.text}</span>
+                <span className="text-[10px] text-slate-400">L{item.line}</span>
+              </label>
+            );
+          })}
+        </div>
+        <div className="grid grid-cols-2 gap-4">
+          <Field label="执行工具">
+            <select
+              value={tool}
+              onChange={(event) => onToolChange(event.target.value)}
+              className={inputClass}
+            >
+              <option value="">暂不分配</option>
+              <optgroup label="CLI（后台自动执行）">
+                {bootstrap.tools
+                  .filter((item) => item.mode === "cli")
+                  .map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.name}
+                    </option>
+                  ))}
+              </optgroup>
+              <optgroup label="桌面客户端">
+                {bootstrap.tools
+                  .filter((item) => item.mode === "desktop")
+                  .map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.name}
+                    </option>
+                  ))}
+              </optgroup>
+            </select>
+          </Field>
+          <div className="flex items-end pb-2">
+            <Toggle
+              checked={autoRun}
+              onChange={onAutoRunChange}
+              label="允许主动巡检自动执行"
+            />
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+export function RenameModal({
+  currentTitle,
+  onClose,
+  onSubmit,
+  notify,
+}: {
+  currentTitle: string;
+  onClose: () => void;
+  onSubmit: (title: string) => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [title, setTitle] = useState(currentTitle);
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setBusy(true);
+    try {
+      await onSubmit(title);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="重命名文档"
+      description="会同步修改文件名与正文 frontmatter 中的 title；标题重复时自动追加序号，不会覆盖已有文档。"
+      width="max-w-md"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <PrimaryButton onClick={() => void submit()} disabled={busy}>
+            {busy ? <Loader2 size={13} className="animate-spin" /> : null}
+            保存
+          </PrimaryButton>
+        </>
+      }
+    >
+      <Field label="新标题">
+        <input
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") void submit();
+          }}
+          className={inputClass}
+          autoFocus
+        />
+      </Field>
+    </Modal>
+  );
+}
+
+export function TagsModal({
+  current,
+  onClose,
+  onSubmit,
+  notify,
+}: {
+  current: string[];
+  onClose: () => void;
+  onSubmit: (tags: string[]) => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [text, setText] = useState(current.join(", "));
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    const tags = text
+      .split(/[,，]/)
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    setBusy(true);
+    try {
+      await onSubmit(tags);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="编辑标签"
+      description="标签保存在文档的 YAML Frontmatter 中，可用于知识库筛选。"
+      width="max-w-md"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <PrimaryButton onClick={() => void submit()} disabled={busy}>
+            {busy ? <Loader2 size={13} className="animate-spin" /> : null}
+            保存
+          </PrimaryButton>
+        </>
+      }
+    >
+      <Field label="标签" hint="使用逗号分隔；留空表示移除全部标签">
+        <input
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") void submit();
+          }}
+          placeholder="例如：需求, 复盘, WorkSinan"
+          className={inputClass}
+          autoFocus
+        />
+      </Field>
+    </Modal>
+  );
+}
+
+export function VersionsModal({
+  relPath,
+  onClose,
+  onRestore,
+  notify,
+}: {
+  relPath: string;
+  onClose: () => void;
+  onRestore: (version: DocumentVersion) => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [versions, setVersions] = useState<DocumentVersion[] | null>(null);
+  const [preview, setPreview] = useState<{ id: number; text: string } | null>(null);
+  const [restoring, setRestoring] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listDocumentVersions(relPath)
+      .then((list) => {
+        if (active) setVersions(list);
+      })
+      .catch((error) => {
+        if (active) {
+          setVersions([]);
+          notify(errText(error), "error");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [relPath, notify]);
+
+  const openPreview = async (version: DocumentVersion) => {
+    if (preview?.id === version.id) {
+      setPreview(null);
+      return;
+    }
+    try {
+      const text = await api.readDocumentVersion(version.id);
+      setPreview({ id: version.id, text });
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
+  const restore = async (version: DocumentVersion) => {
+    if (!window.confirm(`确定恢复到 ${version.createdAt} 的版本吗？当前内容会先存为一份历史。`))
+      return;
+    setRestoring(version.id);
+    try {
+      await onRestore(version);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setRestoring(0);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="历史版本"
+      description="每次保存前都会留存一份快照，最多保留最近 20 份。恢复时当前内容同样会被留存，可随时回退。"
+      width="max-w-2xl"
+      footer={<SecondaryButton onClick={onClose}>关闭</SecondaryButton>}
+    >
+      {versions === null ? (
+        <div className="flex justify-center py-8 text-slate-400">
+          <Loader2 className="animate-spin" />
+        </div>
+      ) : versions.length === 0 ? (
+        <p className="py-8 text-center text-xs text-slate-400">
+          还没有历史版本。首次保存修改后才会产生快照。
+        </p>
+      ) : (
+        <div className="max-h-[50vh] space-y-2 overflow-y-auto">
+          {versions.map((version) => (
+            <div key={version.id} className="rounded-xl border border-slate-200 p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-slate-700">{version.createdAt}</p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    {version.size} 字符 · {version.preview || "（空文档）"}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <SecondaryButton onClick={() => void openPreview(version)}>
+                    {preview?.id === version.id ? "收起" : "预览"}
+                  </SecondaryButton>
+                  <SecondaryButton
+                    onClick={() => void restore(version)}
+                    disabled={restoring === version.id}
+                  >
+                    {restoring === version.id ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <RotateCcw size={13} />
+                    )}
+                    恢复
+                  </SecondaryButton>
+                </div>
+              </div>
+              {preview?.id === version.id ? (
+                <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-slate-50 p-3 font-mono text-[11px] leading-5 text-slate-600">
+                  {preview.text}
+                </pre>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </Modal>
+  );
+}

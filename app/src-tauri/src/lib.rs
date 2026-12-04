@@ -405,6 +405,18 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     app.manage(state);
 
     let state = app.state::<AppState>();
+    // 接管仍在桌面 AI / MCP 客户端里执行的任务：保持 running 并恢复产物监听，
+    // 不能按“上次异常退出”直接标失败。
+    let adopted = {
+        let sink: Arc<dyn EventSink> = Arc::new(AppSink { app: app.clone() });
+        runner::adopt_external_runs(&root, &state.db, &state.running, &sink)
+    };
+    if adopted > 0 {
+        append_app_log(
+            &root,
+            &format!("[startup] 已接管 {adopted} 个仍在外部执行的任务"),
+        );
+    }
     setup_tray(app)?;
     launch_mcp(app, &state);
     scheduler::start_scheduler(
@@ -1657,6 +1669,12 @@ async fn set_workspace(
     {
         let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
         *guard = bundle;
+    }
+
+    // 新工作区里可能还有上一条进程留在桌面 AI / MCP 客户端执行的任务，同样接管
+    {
+        let sink: Arc<dyn EventSink> = Arc::new(AppSink { app: app.clone() });
+        runner::adopt_external_runs(&new_root, &state.db, &state.running, &sink);
     }
 
     scheduler::start_meeting_watcher(

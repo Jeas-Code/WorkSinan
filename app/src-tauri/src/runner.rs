@@ -206,44 +206,12 @@ fn load_context_docs(
 
 fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) -> String {
     let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let desc = task
-        .description
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let work_dir_hint = task
-        .work_dir
-        .as_deref()
-        .map(|dir| {
-            format!(
-                "你当前的工作目录是 {dir}，请在该目录内检索资料并按任务要求修改项目文件，只改动与任务相关的内容。"
-            )
-        })
-        .unwrap_or_default();
-    // 附件数量直接写进 prompt：桌面 AI 客户端里用户先粘贴的就是这段文字，
-    // 让它知道上下文文件里还有哪些图片 / 文件可以读。
-    let attachment_hint = if task.attachments.is_empty() {
-        String::new()
-    } else {
-        let names = task
-            .attachments
-            .iter()
-            .take(6)
-            .map(|item| item.name.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
-        let more = if task.attachments.len() > 6 {
-            format!(" 等 {} 个附件", task.attachments.len())
-        } else {
-            String::new()
-        };
-        format!("本次任务附带 {names}{more}，文件路径见上下文文件的「任务附件」一节，可直接读取。")
-    };
+    // 描述、工作目录、附件清单、任务 ID 都已在上下文文件里，prompt 只保留
+    // 「做什么 + 读哪个文件 + 产物写到哪」，避免同一份内容重复计费。
     format!(
-        "你是 WorkSinan 派发的执行代理。任务：{title}。说明：{desc}。{work_dir_hint}{attachment_hint}完整上下文已写入 {}，请先阅读该文件。本次任务的交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
+        "你是 WorkSinan 派发的执行代理。本次任务：{title}。完整上下文（任务描述、本地工作目录、关联文档与附件清单）已写入 {}，请先阅读该文件并按其要求执行。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
         context_path.display(),
-        output_dir.display(),
-        task.id
+        output_dir.display()
     )
 }
 
@@ -1159,7 +1127,7 @@ fn launch_desktop(
     }
 
     // 本次执行记录的 run_id 就是 MCP 的 claimToken（verify_claim 只校验 latest_open_run）。
-    // 把它写进上下文文件并随 prompt 一起复制到剪贴板，桌面 AI 才有凭据回传真实进度。
+    // 把凭据写进上下文文件即可，prompt 里不再重复说明，避免同一段内容计费两次。
     let claim_hint = desktop_run_id.map(|run_id| {
         format!(
             "\n\n## 进度回传（MCP）\n\n\
@@ -1186,14 +1154,7 @@ fn launch_desktop(
             ),
         );
     }
-    let prompt_text = if claim_hint.is_some() {
-        format!(
-            "{}\n\n本次执行可通过 MCP 回传真实进度，凭据与调用示例见上下文文件末尾的「进度回传」一节。",
-            vars.prompt
-        )
-    } else {
-        vars.prompt.clone()
-    };
+    let prompt_text = vars.prompt.clone();
     sink.clipboard(&prompt_text);
 
     // 桌面客户端里 Prompt 落在输入框后，附件还需要用户自己找文件；这里把附件
@@ -1242,12 +1203,28 @@ fn launch_desktop(
         ),
     );
 
-    let watch_dir = out_dir.to_path_buf();
-    let watch_task = task.id.clone();
-    let watch_run_id = db_handle.clone();
-    let watch_running = running.clone();
-    let watch_sink = sink.clone();
-    let watch_token = slot_token.clone();
+    spawn_desktop_watcher(
+        out_dir.to_path_buf(),
+        task.id.clone(),
+        db_handle.clone(),
+        running.clone(),
+        sink.clone(),
+        slot_token,
+    );
+
+    Ok(())
+}
+
+/// 监听桌面产物目录：检测到产物即推进进度；超时只退出监听，不释放占位。
+/// 应用重启后由 [`adopt_external_runs`] 复用同一套监听继续跟踪。
+fn spawn_desktop_watcher(
+    watch_dir: PathBuf,
+    watch_task: String,
+    watch_run_id: Arc<Mutex<Connection>>,
+    watch_running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    watch_sink: Arc<dyn EventSink>,
+    watch_token: Arc<()>,
+) {
     std::thread::spawn(move || {
         use notify::{RecursiveMode, Watcher};
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1278,6 +1255,9 @@ fn launch_desktop(
             return;
         }
         let started = Instant::now();
+        // macOS 的 FSEvents 会把监听启动前刚发生的目录/文件变更补发过来，
+        // 用启动时刻过滤，避免把上下文文件当成“已有产物”直接推到 80%。
+        let watch_begin = std::time::SystemTime::now();
         let mut notified = false;
         let mut seen_artifacts = 0usize;
         // 一次写入通常会产生 create + modify 两条事件，按路径去重才能数清「第几份产物」
@@ -1286,17 +1266,7 @@ fn launch_desktop(
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(event)) => {
                     for path in event.paths {
-                        if path
-                            .file_name()
-                            .map(|n| {
-                                n == "run.log"
-                                    || n == "AGENTS.md"
-                                    || n == "CLAUDE.md"
-                                    || n == "GEMINI.md"
-                                    || n == "RESULT.md"
-                            })
-                            .unwrap_or(false)
-                        {
+                        if !is_new_artifact(&path, watch_begin) {
                             continue;
                         }
                         watch_sink.output_changed(&watch_task);
@@ -1341,8 +1311,103 @@ fn launch_desktop(
             }
         }
     });
+}
 
-    Ok(())
+/// 判断文件变更事件是否代表本次执行新产出的交付物：
+/// - 目录事件（macOS 会给监听目录本身发事件）和隐藏文件不算；
+/// - 脚手架文件（上下文、日志、结果摘要）不算；
+/// - 监听启动前就存在的历史文件不算（FSEvents 会补发启动前的变更）。
+fn is_new_artifact(path: &Path, started_at: std::time::SystemTime) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return false;
+    }
+    if matches!(
+        name.as_ref(),
+        "run.log" | "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" | "RESULT.md"
+    ) {
+        return false;
+    }
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|modified| modified.duration_since(started_at).is_ok())
+        .unwrap_or(false)
+}
+
+/// 应用重启后接管仍在外部执行的任务：恢复 running 占位并重新挂上产物监听。
+/// 外部执行在应用退出后仍会继续，不能按「中断」复位，否则 UI 会显示失败、
+/// MCP claimToken 也会失效，AI 无法回传进度或提交完成。
+/// 返回接管的任务数。
+pub fn adopt_external_runs(
+    workspace_root: &Path,
+    db_handle: &Arc<Mutex<Connection>>,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    sink: &Arc<dyn EventSink>,
+) -> usize {
+    let runs = match db_handle.lock() {
+        Ok(conn) => db::list_external_runs(&conn).unwrap_or_default(),
+        Err(_) => return 0,
+    };
+    let mut adopted = 0usize;
+    for run in runs {
+        let kind = if run.mode == "desktop" {
+            RunKind::Desktop
+        } else {
+            RunKind::Mcp
+        };
+        let token = Arc::new(());
+        // 同一任务可能残留多条未结束的外部执行记录：已占位就跳过，
+        // 避免覆盖正在跟踪的 token、重复挂监听。
+        let inserted = match running.lock() {
+            Ok(mut map) => {
+                if map.contains_key(&run.task_id) {
+                    false
+                } else {
+                    map.insert(
+                        run.task_id.clone(),
+                        RunningProc {
+                            pid: 0,
+                            tool_key: run.tool_key.clone(),
+                            aborted: false,
+                            kind,
+                            token: token.clone(),
+                        },
+                    );
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if !inserted {
+            continue;
+        }
+        adopted += 1;
+        if kind != RunKind::Desktop {
+            continue;
+        }
+        let out_dir = run
+            .output_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| output_dir_for(workspace_root, &run.task_id));
+        if fs::create_dir_all(&out_dir).is_err() {
+            continue;
+        }
+        spawn_desktop_watcher(
+            out_dir,
+            run.task_id.clone(),
+            db_handle.clone(),
+            running.clone(),
+            sink.clone(),
+            token,
+        );
+    }
+    adopted
 }
 
 /// 桌面任务派发后的占位进度：表示「已交付、等待桌面 AI 接手」，不代表真实执行量。
@@ -2034,5 +2099,50 @@ mod tests {
         let listing = list_artifacts(dir.path(), &sample_task(missing)).expect("列出产物");
         assert!(listing.items.is_empty());
         assert!(!listing.truncated);
+    }
+
+    /// 桌面产物监听只应把“监听开始后新写入的真实文件”算作产物；
+    /// 目录事件、脚手架文件、隐藏文件和启动前的历史文件都不能推进进度。
+    #[test]
+    fn artifact_detection_ignores_directory_scaffold_and_history() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let root = dir.path();
+        fs::write(root.join("old.md"), "old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let watch_begin = std::time::SystemTime::now();
+        fs::write(root.join("new.md"), "new").unwrap();
+        fs::write(root.join("AGENTS.md"), "x").unwrap();
+        fs::write(root.join("run.log"), "x").unwrap();
+        fs::write(root.join(".DS_Store"), "x").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+
+        assert!(
+            !super::is_new_artifact(root, watch_begin),
+            "监听目录本身不是产物"
+        );
+        assert!(
+            !super::is_new_artifact(&root.join("sub"), watch_begin),
+            "子目录不是产物"
+        );
+        assert!(
+            !super::is_new_artifact(&root.join("old.md"), watch_begin),
+            "启动前的历史文件不是产物"
+        );
+        assert!(
+            !super::is_new_artifact(&root.join("AGENTS.md"), watch_begin),
+            "上下文文件不是产物"
+        );
+        assert!(
+            !super::is_new_artifact(&root.join("run.log"), watch_begin),
+            "运行日志不是产物"
+        );
+        assert!(
+            !super::is_new_artifact(&root.join(".DS_Store"), watch_begin),
+            "隐藏文件不是产物"
+        );
+        assert!(
+            super::is_new_artifact(&root.join("new.md"), watch_begin),
+            "监听开始后写入的文件应算产物"
+        );
     }
 }

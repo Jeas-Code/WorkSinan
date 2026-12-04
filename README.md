@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="app/app-icon.svg" alt="WorkSinan" width="112" height="112" />
+</p>
+
 # WorkSinan · 司南
 
 > 本地优先的 AI 工作指南针：把知识沉淀、会议待办、AI 工具调度与产物管理收拢到同一个桌面工作区。

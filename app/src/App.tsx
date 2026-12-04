@@ -126,9 +126,11 @@ export default function App() {
     <div className="flex h-full bg-slate-50 text-slate-800">
       <aside className="flex w-60 shrink-0 flex-col bg-ink-950 text-slate-300">
         <div className="flex items-center gap-3 px-5 pb-5 pt-6">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-700 text-base font-bold text-white shadow-lg shadow-indigo-900/40">
-            W
-          </div>
+          <img
+            src="/app-icon.png"
+            alt="WorkSinan"
+            className="h-9 w-9 shrink-0 rounded-xl shadow-lg shadow-indigo-900/40"
+          />
           <div>
             <p className="text-sm font-semibold text-white">WorkSinan</p>
             <p className="text-[11px] text-slate-500">司南 · 本地 AI 工作指南针</p>

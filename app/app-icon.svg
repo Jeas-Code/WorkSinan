@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#050816"/>
+      <stop offset="0.52" stop-color="#151a3d"/>
+      <stop offset="1" stop-color="#4338ca"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.4" r="0.62">
+      <stop offset="0" stop-color="#818cf8" stop-opacity="0.5"/>
+      <stop offset="0.55" stop-color="#6366f1" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#050816" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fef3c7"/>
+      <stop offset="0.32" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="rose" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fecdd3"/>
+      <stop offset="0.45" stop-color="#fb7185"/>
+      <stop offset="1" stop-color="#e11d48"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e0e7ff" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#a5b4fc" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#6366f1" stop-opacity="0.06"/>
+    </linearGradient>
+    <pattern id="weave" width="72" height="72" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <path d="M0 0 H72 M0 36 H72" stroke="#c7d2fe" stroke-opacity="0.05" stroke-width="2"/>
+    </pattern>
+  </defs>
+
+  <!-- 深靛蓝底与中心辉光 -->
+  <rect width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <rect width="1024" height="1024" rx="232" fill="url(#weave)"/>
+  <rect width="1024" height="1024" rx="232" fill="url(#glow)"/>
+  <rect x="20" y="20" width="984" height="984" rx="214" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="4"/>
+
+  <!-- 罗盘盘面 -->
+  <g transform="translate(512 512)">
+    <circle r="352" fill="#020617" opacity="0.2"/>
+    <circle r="330" fill="none" stroke="url(#rim)" stroke-width="10"/>
+    <circle r="286" fill="none" stroke="#a5b4fc" stroke-opacity="0.22" stroke-width="6" stroke-dasharray="3 20" stroke-linecap="round"/>
+    <circle r="238" fill="none" stroke="#c7d2fe" stroke-opacity="0.1" stroke-width="4"/>
+
+    <!-- 方位刻度 -->
+    <g stroke="#e0e7ff" stroke-opacity="0.55" stroke-width="9" stroke-linecap="round">
+      <line x1="0" y1="-330" x2="0" y2="-388"/>
+      <line x1="330" y1="0" x2="388" y2="0"/>
+      <line x1="0" y1="330" x2="0" y2="388"/>
+      <line x1="-330" y1="0" x2="-388" y2="0"/>
+    </g>
+    <g stroke="#c7d2fe" stroke-opacity="0.28" stroke-width="6" stroke-linecap="round">
+      <g transform="rotate(45)"><line x1="0" y1="-330" x2="0" y2="-368"/></g>
+      <g transform="rotate(135)"><line x1="0" y1="-330" x2="0" y2="-368"/></g>
+      <g transform="rotate(225)"><line x1="0" y1="-330" x2="0" y2="-368"/></g>
+      <g transform="rotate(315)"><line x1="0" y1="-330" x2="0" y2="-368"/></g>
+    </g>
+
+    <!-- 指针：金色北针 + 玫红南针 -->
+    <g transform="rotate(38)">
+      <path d="M0 306 L56 0 L0 -24 L-56 0 Z" fill="url(#rose)"/>
+      <path d="M0 -306 L60 0 L0 28 L-60 0 Z" fill="url(#gold)"/>
+      <path d="M0 -284 L34 -16 L0 10 Z" fill="#ffffff" opacity="0.2"/>
+      <circle r="76" fill="none" stroke="#fbbf24" stroke-opacity="0.22" stroke-width="4"/>
+      <circle r="60" fill="#071022" stroke="#e0e7ff" stroke-opacity="0.92" stroke-width="10"/>
+      <circle r="26" fill="url(#gold)"/>
+      <circle r="9" fill="#fff7ed"/>
+    </g>
+
+    <!-- 东北向的 AI 信号星点 -->
+    <g transform="translate(203 -260)">
+      <circle r="54" fill="#22d3ee" opacity="0.12"/>
+      <path d="M0 -34 L9 -9 L34 0 L9 9 L0 34 L-9 9 L-34 0 L-9 -9 Z" fill="#67e8f9"/>
+      <path d="M0 -16 L5 -5 L16 0 L5 5 L0 16 L-5 5 L-16 0 L-5 -5 Z" fill="#ecfeff"/>
+    </g>
+  </g>
+</svg>

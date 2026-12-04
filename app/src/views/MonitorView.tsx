@@ -6,6 +6,7 @@ import {
   BarChart3,
   CheckCircle2,
   Loader2,
+  PenLine,
   RefreshCw,
   RotateCcw,
   ServerCog,
@@ -39,12 +40,27 @@ interface Props {
   notify: (message: string, tone?: ToastTone) => void;
 }
 
-export default function MonitorView({ bootstrap, notify }: Props) {
+function usageSourceLabel(source: string): string {
+  // 升级前的历史记录没有 usage_source 字段，落库为空串：
+  // 既不能当作 JSON 也不能当作「文本」解析结果，单独标为「历史」避免误读。
+  if (!source) return "历史";
+  if (source === "unavailable") return "未取到";
+  if (source === "not_applicable") return "不适用";
+  if (source === "manual") return "手动校准";
+  return source === "json" ? "JSON" : "文本";
+}
+
+export default function MonitorView({ notify }: Props) {
   const [probes, setProbes] = useState<ToolProbe[]>([]);
   const [quotas, setQuotas] = useState<ToolQuota[]>([]);
   const [logs, setLogs] = useState<QuotaLog[]>([]);
   const [probing, setProbing] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [calibrating, setCalibrating] = useState("");
+  const [calInput, setCalInput] = useState("");
+  const [calOutput, setCalOutput] = useState("");
+  const [calCost, setCalCost] = useState("");
+  const [savingCal, setSavingCal] = useState(false);
 
   const loadQuotas = useCallback(async () => {
     try {
@@ -95,6 +111,35 @@ export default function MonitorView({ bootstrap, notify }: Props) {
       notify(`${name} 的额度统计已重置`, "success");
     } catch (error) {
       notify(errText(error), "error");
+    }
+  };
+
+  const startCalibrate = (toolKey: string) => {
+    setCalibrating(toolKey);
+    setCalInput("");
+    setCalOutput("");
+    setCalCost("");
+  };
+
+  const submitCalibrate = async (quota: ToolQuota) => {
+    const input = Number(calInput) || 0;
+    const output = Number(calOutput) || 0;
+    const cost = Number(calCost) || 0;
+    if (input === 0 && output === 0 && cost === 0) {
+      notify("请至少填写一项校准数值", "error");
+      return;
+    }
+    setSavingCal(true);
+    try {
+      const data = await api.adjustQuotaUsage(quota.key, input, output, cost);
+      setQuotas(data);
+      await loadQuotas();
+      setCalibrating("");
+      notify(`已为「${quota.name}」写入人工校准流水`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setSavingCal(false);
     }
   };
 
@@ -237,6 +282,9 @@ export default function MonitorView({ bootstrap, notify }: Props) {
                           {quota.quotaType
                             ? QUOTA_TYPE_LABEL[quota.quotaType] ?? quota.quotaType
                             : "未配置额度规则"}
+                          <span className="ml-1.5 text-slate-400/80">
+                            · 用量{quota.usageAggregate === "sum" ? "逐条累加" : "取末尾累计值"}
+                          </span>
                         </p>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -253,6 +301,22 @@ export default function MonitorView({ bootstrap, notify }: Props) {
                             正常
                           </span>
                         )}
+                        <button
+                          onClick={() =>
+                            calibrating === quota.key
+                              ? setCalibrating("")
+                              : startCalibrate(quota.key)
+                          }
+                          title="人工校准用量"
+                          className={cn(
+                            "rounded-md p-1 transition hover:bg-slate-100 hover:text-slate-500",
+                            calibrating === quota.key
+                              ? "bg-indigo-50 text-indigo-500"
+                              : "text-slate-300",
+                          )}
+                        >
+                          <PenLine size={12} />
+                        </button>
                         <button
                           onClick={() => void resetOne(quota.key, quota.name)}
                           title="重置该工具统计"
@@ -274,6 +338,61 @@ export default function MonitorView({ bootstrap, notify }: Props) {
                       </span>
                     </div>
                     <p className="mt-1.5 text-[10.5px] text-slate-400">{quota.message}</p>
+                    {quota.unknownLogsMonth > 0 ? (
+                      <p className="mt-1.5 rounded-md bg-amber-50 px-2 py-1 text-[10.5px] leading-4 text-amber-700">
+                        本月有 {quota.unknownLogsMonth} 次执行未取到用量数据（该 CLI
+                        未输出结构化 token/cost），Token 与费用仅供参考。
+                      </p>
+                    ) : null}
+                    {calibrating === quota.key ? (
+                      <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/60 p-2.5">
+                        <p className="mb-2 text-[10.5px] text-slate-500">
+                          人工校准：将作为一条「手动校准」流水计入本月统计
+                        </p>
+                        <div className="grid grid-cols-3 gap-2">
+                          <input
+                            type="number"
+                            min={0}
+                            value={calInput}
+                            onChange={(event) => setCalInput(event.target.value)}
+                            placeholder="输入 Token"
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            value={calOutput}
+                            onChange={(event) => setCalOutput(event.target.value)}
+                            placeholder="输出 Token"
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            value={calCost}
+                            onChange={(event) => setCalCost(event.target.value)}
+                            placeholder="费用 USD"
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                          />
+                        </div>
+                        <div className="mt-2 flex justify-end gap-2">
+                          <button
+                            onClick={() => setCalibrating("")}
+                            className="rounded-md px-2 py-1 text-[10.5px] text-slate-500 hover:bg-white"
+                          >
+                            取消
+                          </button>
+                          <button
+                            onClick={() => void submitCalibrate(quota)}
+                            disabled={savingCal}
+                            className="rounded-md bg-indigo-600 px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+                          >
+                            {savingCal ? "写入中…" : "写入校准"}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
 
                     <div className="mt-3 grid grid-cols-4 gap-2 rounded-lg bg-slate-50 px-3 py-2 text-center">
                       <div>
@@ -327,7 +446,7 @@ export default function MonitorView({ bootstrap, notify }: Props) {
             />
           ) : (
             <div className="max-h-80 overflow-auto rounded-xl border border-slate-200">
-              <table className="w-full min-w-[720px] text-left text-xs">
+              <table className="w-full min-w-[820px] text-left text-xs">
                 <thead className="sticky top-0 bg-slate-50 text-[10.5px] uppercase tracking-wide text-slate-400">
                   <tr>
                     <th className="px-3 py-2 font-medium">时间</th>
@@ -336,6 +455,7 @@ export default function MonitorView({ bootstrap, notify }: Props) {
                     <th className="px-3 py-2 text-right font-medium">请求数</th>
                     <th className="px-3 py-2 text-right font-medium">输入 Token</th>
                     <th className="px-3 py-2 text-right font-medium">输出 Token</th>
+                    <th className="px-3 py-2 text-right font-medium">用量来源</th>
                     <th className="px-3 py-2 text-right font-medium">预估费用</th>
                   </tr>
                 </thead>
@@ -360,8 +480,30 @@ export default function MonitorView({ bootstrap, notify }: Props) {
                       <td className="px-3 py-2 text-right text-slate-600">
                         {formatNumber(log.outputTokens)}
                       </td>
+                      <td className="px-3 py-2 text-right">
+                        {log.usageSource === "unavailable" ? (
+                          <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-600 ring-1 ring-inset ring-amber-200">
+                            未取到
+                          </span>
+                        ) : log.usageSource === "manual" ? (
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-600 ring-1 ring-inset ring-indigo-200">
+                            手动校准
+                          </span>
+                        ) : log.usageSource === "not_applicable" ? (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-inset ring-slate-200">
+                            不适用
+                          </span>
+                        ) : (
+                          <span className="text-[10.5px] text-slate-400">
+                            {usageSourceLabel(log.usageSource)}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-3 py-2 text-right text-slate-600">
-                        {formatUsd(log.estimatedCostUsd)}
+                        {log.usageSource === "unavailable" ||
+                        log.usageSource === "not_applicable"
+                          ? "—"
+                          : formatUsd(log.estimatedCostUsd)}
                       </td>
                     </tr>
                   ))}

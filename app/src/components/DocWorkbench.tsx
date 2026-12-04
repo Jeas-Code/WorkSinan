@@ -5,19 +5,29 @@ import {
   CheckSquare,
   Eye,
   FileText,
+  History,
   ListChecks,
   Loader2,
   Columns2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   SquareArrowOutUpRight,
+  Tag,
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
-import type { Bootstrap, DocumentItem, ToastTone, TodoItem } from "../lib/types";
+import type {
+  Bootstrap,
+  DocumentHit,
+  DocumentItem,
+  DocumentVersion,
+  ToastTone,
+  TodoItem,
+} from "../lib/types";
 import { cn, errText, parseTags } from "../lib/utils";
 import { MarkdownView } from "../components/Markdown";
 import {
@@ -63,6 +73,8 @@ export default function DocWorkbench({
   const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  const [hits, setHits] = useState<DocumentHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
   const [mode, setMode] = useState<EditorMode>("split");
   const [showNew, setShowNew] = useState(false);
   const [newTitle, setNewTitle] = useState("");
@@ -79,6 +91,10 @@ export default function DocWorkbench({
   const [showTodos, setShowTodos] = useState(false);
   const [todoSubmitting, setTodoSubmitting] = useState(false);
   const [extracting, setExtracting] = useState(false);
+
+  const [showRename, setShowRename] = useState(false);
+  const [showTags, setShowTags] = useState(false);
+  const [showVersions, setShowVersions] = useState(false);
 
   const dirty = content !== original;
 
@@ -113,15 +129,17 @@ export default function DocWorkbench({
     };
   }, [refreshList]);
 
+  // 只依赖路径：保存后 selected 对象会换新，但正文不需要重新拉取
+  const selectedRelPath = selected?.relPath;
   useEffect(() => {
-    if (!selected) {
+    if (!selectedRelPath) {
       setContent("");
       setOriginal("");
       return;
     }
     let active = true;
     api
-      .readDocumentContent(selected.relPath)
+      .readDocumentContent(selectedRelPath)
       .then((text) => {
         if (!active) return;
         setContent(text);
@@ -131,7 +149,7 @@ export default function DocWorkbench({
     return () => {
       active = false;
     };
-  }, [selected?.relPath, notify]);
+  }, [selectedRelPath, notify]);
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
@@ -143,19 +161,41 @@ export default function DocWorkbench({
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
   }, [docs]);
 
+  useEffect(() => {
+    const keyword = query.trim();
+    if (!keyword) {
+      setHits(null);
+      setSearching(false);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      api
+        .searchDocuments(keyword, docType)
+        .then((list) => {
+          if (active) setHits(list);
+        })
+        .catch(() => {
+          if (active) setHits([]);
+        })
+        .finally(() => {
+          if (active) setSearching(false);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, docType]);
+
   const filtered = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    return docs.filter((doc) => {
+    const source: Array<DocumentItem & { snippet?: string }> = hits ?? docs;
+    return source.filter((doc) => {
       if (tagFilter && !parseTags(doc.tags).includes(tagFilter)) return false;
-      if (!keyword) return true;
-      return (
-        doc.title.toLowerCase().includes(keyword) ||
-        doc.relPath.toLowerCase().includes(keyword) ||
-        doc.summary.toLowerCase().includes(keyword) ||
-        doc.tags.toLowerCase().includes(keyword)
-      );
+      return true;
     });
-  }, [docs, query, tagFilter]);
+  }, [docs, hits, tagFilter]);
 
   const openDoc = (doc: DocumentItem) => {
     if (doc.relPath === selected?.relPath) return;
@@ -228,6 +268,62 @@ export default function DocWorkbench({
     } catch (error) {
       notify(errText(error), "error");
     }
+  };
+
+  const handleRename = async (nextTitle: string) => {
+    if (!selected) return;
+    const clean = nextTitle.trim();
+    if (!clean) {
+      notify("标题不能为空", "error");
+      throw new Error("标题不能为空");
+    }
+    if (clean === selected.title) {
+      setShowRename(false);
+      return;
+    }
+    // 重命名会重写文件并重新读取正文，未保存的编辑会被覆盖，必须先确认
+    if (dirty && !window.confirm("当前文档有未保存的修改，重命名后这些修改会丢失，确定继续吗？")) {
+      setShowRename(false);
+      return;
+    }
+    const updated = await api.renameDocument(selected.relPath, clean);
+    const list = await refreshList();
+    // 重命名后 relPath 会变，按新路径重新选中，避免编辑器继续指向旧文件
+    setSelected(list.find((doc) => doc.relPath === updated.relPath) ?? updated);
+    setShowRename(false);
+    notify("文档已重命名", "success");
+  };
+
+  const handleSaveTags = async (tags: string[]) => {
+    if (!selected) return;
+    // 标签写的是磁盘上的 frontmatter，未保存的正文修改不会被带上，先落盘再改标签
+    if (dirty) {
+      await save();
+    }
+    const updated = await api.updateDocumentTags(selected.relPath, tags);
+    setSelected(updated);
+    setDocs((prev) =>
+      prev.map((doc) => (doc.relPath === updated.relPath ? updated : doc)),
+    );
+    setShowTags(false);
+    notify("标签已更新", "success");
+  };
+
+  const handleRestore = async (version: DocumentVersion) => {
+    if (!selected) return;
+    if (
+      dirty &&
+      !window.confirm("当前文档有未保存的修改，恢复历史版本会覆盖编辑区内容，确定继续吗？")
+    ) {
+      return;
+    }
+    const updated = await api.restoreDocumentVersion(selected.relPath, version.id);
+    const text = await api.readDocumentContent(updated.relPath);
+    setContent(text);
+    setOriginal(text);
+    setSelected(updated);
+    setShowVersions(false);
+    notify(`已恢复到 ${version.createdAt} 的版本`, "success");
   };
 
   const extractTodos = async () => {
@@ -309,7 +405,7 @@ export default function DocWorkbench({
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索文档…"
+                placeholder="搜索标题、正文与标签…"
                 className={cn(inputClass, "pl-8 py-1.5 text-xs")}
               />
             </div>
@@ -379,7 +475,7 @@ export default function DocWorkbench({
                       </span>
                     </div>
                     <p className="mt-1 line-clamp-2 text-[10.5px] leading-4 text-slate-400">
-                      {doc.summary || doc.relPath}
+                      {("snippet" in doc && doc.snippet) || doc.summary || doc.relPath}
                     </p>
                     <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
                       <span className="truncate">
@@ -393,7 +489,11 @@ export default function DocWorkbench({
             )}
           </div>
           <div className="border-t border-slate-100 px-4 py-2 text-[10px] text-slate-400">
-            共 {docs.length} 篇 · {docType === "knowledge" ? "知识库" : "会议记录"}
+            {searching
+              ? "正在搜索正文…"
+              : hits
+                ? `命中 ${filtered.length} 篇 · 正文搜索`
+                : `共 ${docs.length} 篇 · ${docType === "knowledge" ? "知识库" : "会议记录"}`}
           </div>
         </aside>
 
@@ -452,6 +552,15 @@ export default function DocWorkbench({
                 <SecondaryButton onClick={() => void save()} disabled={!dirty || saving}>
                   {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
                   保存
+                </SecondaryButton>
+                <SecondaryButton onClick={() => setShowRename(true)} title="重命名文档">
+                  <Pencil size={13} />
+                </SecondaryButton>
+                <SecondaryButton onClick={() => setShowTags(true)} title="编辑标签">
+                  <Tag size={13} />
+                </SecondaryButton>
+                <SecondaryButton onClick={() => setShowVersions(true)} title="历史版本">
+                  <History size={13} />
                 </SecondaryButton>
                 <SecondaryButton
                   onClick={() =>
@@ -639,6 +748,265 @@ export default function DocWorkbench({
           </div>
         </div>
       </Modal>
+
+      {showRename ? (
+        <RenameModal
+          currentTitle={selected?.title ?? ""}
+          onClose={() => setShowRename(false)}
+          onSubmit={handleRename}
+          notify={notify}
+        />
+      ) : null}
+
+      {showTags && selected ? (
+        <TagsModal
+          current={parseTags(selected.tags)}
+          onClose={() => setShowTags(false)}
+          onSubmit={handleSaveTags}
+          notify={notify}
+        />
+      ) : null}
+
+      {showVersions && selected ? (
+        <VersionsModal
+          relPath={selected.relPath}
+          onClose={() => setShowVersions(false)}
+          onRestore={handleRestore}
+          notify={notify}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function RenameModal({
+  currentTitle,
+  onClose,
+  onSubmit,
+  notify,
+}: {
+  currentTitle: string;
+  onClose: () => void;
+  onSubmit: (title: string) => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [title, setTitle] = useState(currentTitle);
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setBusy(true);
+    try {
+      await onSubmit(title);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="重命名文档"
+      description="会同步修改文件名与正文 frontmatter 中的 title；标题重复时自动追加序号，不会覆盖已有文档。"
+      width="max-w-md"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <PrimaryButton onClick={() => void submit()} disabled={busy}>
+            {busy ? <Loader2 size={13} className="animate-spin" /> : null}
+            保存
+          </PrimaryButton>
+        </>
+      }
+    >
+      <Field label="新标题">
+        <input
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") void submit();
+          }}
+          className={inputClass}
+          autoFocus
+        />
+      </Field>
+    </Modal>
+  );
+}
+
+function TagsModal({
+  current,
+  onClose,
+  onSubmit,
+  notify,
+}: {
+  current: string[];
+  onClose: () => void;
+  onSubmit: (tags: string[]) => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [text, setText] = useState(current.join(", "));
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    const tags = text
+      .split(/[,，]/)
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    setBusy(true);
+    try {
+      await onSubmit(tags);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="编辑标签"
+      description="标签保存在文档的 YAML Frontmatter 中，可用于知识库筛选。"
+      width="max-w-md"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <PrimaryButton onClick={() => void submit()} disabled={busy}>
+            {busy ? <Loader2 size={13} className="animate-spin" /> : null}
+            保存
+          </PrimaryButton>
+        </>
+      }
+    >
+      <Field label="标签" hint="使用逗号分隔；留空表示移除全部标签">
+        <input
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") void submit();
+          }}
+          placeholder="例如：需求, 复盘, WorkSinan"
+          className={inputClass}
+          autoFocus
+        />
+      </Field>
+    </Modal>
+  );
+}
+
+function VersionsModal({
+  relPath,
+  onClose,
+  onRestore,
+  notify,
+}: {
+  relPath: string;
+  onClose: () => void;
+  onRestore: (version: DocumentVersion) => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [versions, setVersions] = useState<DocumentVersion[] | null>(null);
+  const [preview, setPreview] = useState<{ id: number; text: string } | null>(null);
+  const [restoring, setRestoring] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listDocumentVersions(relPath)
+      .then((list) => {
+        if (active) setVersions(list);
+      })
+      .catch((error) => {
+        if (active) {
+          setVersions([]);
+          notify(errText(error), "error");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [relPath, notify]);
+
+  const openPreview = async (version: DocumentVersion) => {
+    if (preview?.id === version.id) {
+      setPreview(null);
+      return;
+    }
+    try {
+      const text = await api.readDocumentVersion(version.id);
+      setPreview({ id: version.id, text });
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
+  const restore = async (version: DocumentVersion) => {
+    if (!window.confirm(`确定恢复到 ${version.createdAt} 的版本吗？当前内容会先存为一份历史。`))
+      return;
+    setRestoring(version.id);
+    try {
+      await onRestore(version);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setRestoring(0);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="历史版本"
+      description="每次保存前都会留存一份快照，最多保留最近 20 份。恢复时当前内容同样会被留存，可随时回退。"
+      width="max-w-2xl"
+      footer={<SecondaryButton onClick={onClose}>关闭</SecondaryButton>}
+    >
+      {versions === null ? (
+        <div className="flex justify-center py-8 text-slate-400">
+          <Loader2 className="animate-spin" />
+        </div>
+      ) : versions.length === 0 ? (
+        <p className="py-8 text-center text-xs text-slate-400">
+          还没有历史版本。首次保存修改后才会产生快照。
+        </p>
+      ) : (
+        <div className="max-h-[50vh] space-y-2 overflow-y-auto">
+          {versions.map((version) => (
+            <div key={version.id} className="rounded-xl border border-slate-200 p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-slate-700">{version.createdAt}</p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    {version.size} 字符 · {version.preview || "（空文档）"}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <SecondaryButton onClick={() => void openPreview(version)}>
+                    {preview?.id === version.id ? "收起" : "预览"}
+                  </SecondaryButton>
+                  <SecondaryButton
+                    onClick={() => void restore(version)}
+                    disabled={restoring === version.id}
+                  >
+                    {restoring === version.id ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <RotateCcw size={13} />
+                    )}
+                    恢复
+                  </SecondaryButton>
+                </div>
+              </div>
+              {preview?.id === version.id ? (
+                <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-slate-50 p-3 font-mono text-[11px] leading-5 text-slate-600">
+                  {preview.text}
+                </pre>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </Modal>
   );
 }

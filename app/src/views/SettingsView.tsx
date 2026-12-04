@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
@@ -12,6 +13,8 @@ import {
   Save,
   Server,
   Settings2,
+  Trash2,
+  Undo2,
   XCircle,
 } from "lucide-react";
 import { api } from "../lib/api";
@@ -19,7 +22,10 @@ import type {
   Bootstrap,
   McpClient,
   McpSnippet,
+  SchedulerStatus,
+  ThemeMode,
   ToastTone,
+  TrashItem,
 } from "../lib/types";
 import { cn, errText } from "../lib/utils";
 import {
@@ -36,12 +42,22 @@ interface Props {
   bootstrap: Bootstrap;
   refreshBootstrap: () => Promise<void>;
   notify: (message: string, tone?: ToastTone) => void;
+  theme: ThemeMode;
+  onThemeChange: (mode: ThemeMode) => void;
+}
+
+function formatTrashSize(size: number): string {
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${size} B`;
 }
 
 export default function SettingsView({
   bootstrap,
   refreshBootstrap,
   notify,
+  theme,
+  onThemeChange,
 }: Props) {
   const [schedulerEnabled, setSchedulerEnabled] = useState(
     bootstrap.scheduler.enabled,
@@ -59,9 +75,50 @@ export default function SettingsView({
 
   const [snippet, setSnippet] = useState<McpSnippet | null>(null);
   const [clients, setClients] = useState<McpClient[]>([]);
+  const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [writingClient, setWritingClient] = useState("");
+  const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
+  const [loadingTrash, setLoadingTrash] = useState(false);
+  const [busyTrash, setBusyTrash] = useState("");
+  const [autostart, setAutostart] = useState(false);
+  const [savingAutostart, setSavingAutostart] = useState(false);
+
+  useEffect(() => {
+    api
+      .getAutostart()
+      .then(setAutostart)
+      .catch(() => undefined);
+  }, []);
+
+  const changeAutostart = async (next: boolean) => {
+    setSavingAutostart(true);
+    try {
+      const value = await api.setAutostart(next);
+      setAutostart(value);
+      notify(value ? "已开启开机自动启动" : "已关闭开机自动启动", "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setSavingAutostart(false);
+    }
+  };
+
+  const loadTrash = useCallback(async () => {
+    setLoadingTrash(true);
+    try {
+      setTrashItems(await api.listTrash());
+    } catch (error) {
+      notify(`读取回收站失败：${errText(error)}`, "error");
+    } finally {
+      setLoadingTrash(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadTrash();
+  }, [loadTrash]);
 
   useEffect(() => {
     setSchedulerEnabled(bootstrap.scheduler.enabled);
@@ -87,6 +144,19 @@ export default function SettingsView({
       .then(setClients)
       .catch(() => setClients([]));
   }, [bootstrap.mcp.port, notify]);
+
+  useEffect(() => {
+    api
+      .getSchedulerStatus()
+      .then(setSchedulerStatus)
+      .catch(() => undefined);
+    const unlisten = listen<SchedulerStatus>("scheduler-status", (event) =>
+      setSchedulerStatus(event.payload),
+    );
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
 
   const chooseWorkspace = async () => {
     try {
@@ -186,6 +256,46 @@ export default function SettingsView({
     }
   };
 
+  const restoreTrash = async (item: TrashItem) => {
+    if (
+      !window.confirm(
+        `确定把「${item.name}」恢复到删除前的原始位置吗？\n如果原位置已存在同名文件，将不会覆盖。`,
+      )
+    ) {
+      return;
+    }
+    setBusyTrash(item.name);
+    try {
+      const restored = await api.restoreTrashItem(item.name);
+      await loadTrash();
+      notify(`已恢复到：${restored}`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusyTrash("");
+    }
+  };
+
+  const emptyAllTrash = async () => {
+    if (
+      !window.confirm(
+        "确定彻底清空回收站吗？其中的文件和任务产物将被永久删除，无法恢复。",
+      )
+    ) {
+      return;
+    }
+    setBusyTrash("*");
+    try {
+      const removed = await api.emptyTrash();
+      await loadTrash();
+      notify(`回收站已清空，共删除 ${removed} 项`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusyTrash("");
+    }
+  };
+
   const mcpRunning = bootstrap.mcpStatus.running;
 
   return (
@@ -234,6 +344,135 @@ export default function SettingsView({
               >
                 <FolderOpen size={14} /> 在文件管理器中打开
               </SecondaryButton>
+              <SecondaryButton
+                onClick={() =>
+                  api.openTrashDir().catch((error) => notify(errText(error), "error"))
+                }
+              >
+                <Trash2 size={14} /> 打开回收站
+              </SecondaryButton>
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="回收站"
+            description="删除的文档与任务产物会先移入回收站，可在这里恢复或彻底清空"
+            actions={
+              <SecondaryButton onClick={() => void loadTrash()} disabled={loadingTrash}>
+                {loadingTrash ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={13} />
+                )}
+                刷新
+              </SecondaryButton>
+            }
+          >
+            {trashItems.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-6 text-center text-[11.5px] text-slate-400">
+                {loadingTrash ? "正在读取回收站…" : "回收站为空"}
+              </p>
+            ) : (
+              <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200">
+                {trashItems.map((item) => (
+                  <div
+                    key={item.name}
+                    className="flex items-center justify-between gap-3 border-b border-slate-100 px-3 py-2 last:border-b-0"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-mono text-[11px] text-slate-700" title={item.name}>
+                        {item.isDir ? "📁 " : ""}
+                        {item.name}
+                      </p>
+                      <p className="mt-0.5 text-[10px] text-slate-400">
+                        {item.modifiedAt || "—"} · {formatTrashSize(item.size)}
+                      </p>
+                    </div>
+                    <SecondaryButton
+                      onClick={() => void restoreTrash(item)}
+                      disabled={busyTrash !== ""}
+                    >
+                      {busyTrash === item.name ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Undo2 size={12} />
+                      )}
+                      恢复
+                    </SecondaryButton>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="mt-3 flex items-center justify-between">
+              <p className="text-[10.5px] text-slate-400">
+                恢复依赖移入回收站时记录的原始路径；原位置已存在同名文件时不会覆盖。
+              </p>
+              <button
+                type="button"
+                onClick={() => void emptyAllTrash()}
+                disabled={trashItems.length === 0 || busyTrash !== ""}
+                className="flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-1.5 text-xs text-rose-600 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busyTrash === "*" ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Trash2 size={13} />
+                )}
+                清空回收站
+              </button>
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="外观"
+            description="跟随系统或手动切换浅色 / 深色主题，设置会保存在本机"
+          >
+            <div className="flex items-center gap-2">
+              {(
+                [
+                  ["system", "跟随系统"],
+                  ["light", "浅色"],
+                  ["dark", "深色"],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => onThemeChange(mode)}
+                  className={cn(
+                    "rounded-lg border px-3 py-1.5 text-xs transition",
+                    theme === mode
+                      ? "border-indigo-500 bg-indigo-50 text-indigo-600"
+                      : "border-slate-200 text-slate-500 hover:bg-slate-50",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="启动与窗口"
+            description="自动记忆窗口大小与位置，并控制是否随系统登录自动启动"
+          >
+            <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 px-4 py-3">
+              <div>
+                <p className="text-xs text-slate-700">开机自动启动</p>
+                <p className="mt-0.5 text-[10.5px] text-slate-400">
+                  开启后随系统登录启动并驻留系统托盘；关闭窗口不会退出程序。
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {savingAutostart ? (
+                  <Loader2 size={13} className="animate-spin text-slate-400" />
+                ) : null}
+                <Toggle
+                  checked={autostart}
+                  onChange={(value) => void changeAutostart(value)}
+                  label={autostart ? "已开启" : "已关闭"}
+                />
+              </div>
             </div>
           </SectionCard>
 
@@ -272,6 +511,44 @@ export default function SettingsView({
                   className={inputClass}
                 />
               </Field>
+            </div>
+            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3 text-[11px] text-slate-500">
+              {schedulerStatus && !schedulerStatus.enabled ? (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                    已暂停
+                  </span>
+                  <span>
+                    {schedulerStatus.lastPatrolAt
+                      ? `上次巡检：${schedulerStatus.lastPatrolAt}`
+                      : "尚未执行巡检"}
+                  </span>
+                  <span>启用并保存后按周期恢复巡检</span>
+                </div>
+              ) : schedulerStatus?.lastPatrolAt ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span>上次巡检：{schedulerStatus.lastPatrolAt}</span>
+                    <span>待办 {schedulerStatus.scanned}</span>
+                    <span>派发 {schedulerStatus.dispatched}</span>
+                    <span>跳过 {schedulerStatus.skipped.length}</span>
+                    {schedulerStatus.nextRunAt ? (
+                      <span>下次巡检：{schedulerStatus.nextRunAt}</span>
+                    ) : null}
+                  </div>
+                  {schedulerStatus.skipped.length > 0 ? (
+                    <ul className="mt-2 space-y-1 border-t border-slate-200/70 pt-2">
+                      {schedulerStatus.skipped.slice(0, 6).map((skip) => (
+                        <li key={skip.taskId} className="truncate">
+                          · {skip.title}：{skip.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </>
+              ) : (
+                <span>尚未执行巡检，启用后按周期运行并在此显示结果</span>
+              )}
             </div>
             <div className="mt-3 flex justify-end">
               <PrimaryButton onClick={() => void saveScheduler()} disabled={savingScheduler}>

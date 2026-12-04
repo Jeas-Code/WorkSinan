@@ -12,7 +12,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "./lib/api";
-import type { Bootstrap, McpStatus, ToastTone } from "./lib/types";
+import type { Bootstrap, McpStatus, ThemeMode, ToastTone } from "./lib/types";
 import { cn, errText } from "./lib/utils";
 import TasksView from "./views/TasksView";
 import KnowledgeView from "./views/KnowledgeView";
@@ -46,11 +46,33 @@ function ToastIcon({ tone }: { tone: ToastTone }) {
   return <Info size={16} className="text-indigo-500" />;
 }
 
+function applyTheme(mode: ThemeMode) {
+  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const dark = mode === "dark" || (mode === "system" && prefersDark);
+  document.documentElement.classList.toggle("dark", dark);
+}
+
+function readTheme(): ThemeMode {
+  const saved = localStorage.getItem("worksinan.theme");
+  return saved === "light" || saved === "dark" ? saved : "system";
+}
+
 export default function App() {
   const [view, setView] = useState<ViewKey>("tasks");
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [loadError, setLoadError] = useState("");
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [theme, setTheme] = useState<ThemeMode>(readTheme);
+
+  useEffect(() => {
+    applyTheme(theme);
+    localStorage.setItem("worksinan.theme", theme);
+    if (theme !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const handler = () => applyTheme("system");
+    media.addEventListener("change", handler);
+    return () => media.removeEventListener("change", handler);
+  }, [theme]);
 
   const notify = useCallback((message: string, tone: ToastTone = "info") => {
     const id = Date.now() + Math.random();
@@ -218,6 +240,8 @@ export default function App() {
             bootstrap={bootstrap}
             refreshBootstrap={refreshBootstrap}
             notify={notify}
+            theme={theme}
+            onThemeChange={setTheme}
           />
         )}
       </main>

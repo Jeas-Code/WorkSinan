@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -25,11 +25,36 @@ pub trait EventSink: Send + Sync {
     fn clipboard(&self, _text: &str) {}
 }
 
+/// 一次执行由谁发起。三种来源共享同一张占位表，但收尾路径完全不同：
+/// CLI 靠子进程退出码、桌面靠用户手动确认、MCP 靠客户端的 complete/fail 回调。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    Cli,
+    Desktop,
+    Mcp,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunningProc {
     pub pid: u32,
     pub tool_key: String,
     pub aborted: bool,
+    pub kind: RunKind,
+    /// 本次运行的唯一标识。桌面任务的监听线程只允许释放「自己那一轮」的占位，
+    /// 否则用户完成任务后又重新派发时，旧监听线程超时会把新占位误删。
+    pub token: Arc<()>,
+}
+
+impl RunningProc {
+    pub fn new(pid: u32, tool_key: String, kind: RunKind) -> Self {
+        Self {
+            pid,
+            tool_key,
+            aborted: false,
+            kind,
+            token: Arc::new(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -41,9 +66,27 @@ struct Usage {
 
 impl Usage {
     fn merge(&mut self, other: Usage) {
-        self.input_tokens = self.input_tokens.max(other.input_tokens);
-        self.output_tokens = self.output_tokens.max(other.output_tokens);
-        self.cost_usd = self.cost_usd.max(other.cost_usd);
+        // 优先采用最后一条结构化汇总值：Claude Code / Codex 的 JSON 输出会在末尾给出累计用量
+        if other.input_tokens > 0 {
+            self.input_tokens = other.input_tokens;
+        }
+        if other.output_tokens > 0 {
+            self.output_tokens = other.output_tokens;
+        }
+        if other.cost_usd > 0.0 {
+            self.cost_usd = other.cost_usd;
+        }
+    }
+
+    /// 逐条累加：适用于每轮只输出增量用量的 CLI（如 Codex 多轮事件流）
+    fn add(&mut self, other: Usage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cost_usd += other.cost_usd;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0 && self.cost_usd == 0.0
     }
 }
 
@@ -63,7 +106,10 @@ fn append_log(path: &Path, line: &str) {
 }
 
 fn context_file_name(tool: &ToolDef) -> String {
-    let configured = tool.context_file.clone().unwrap_or_else(|| "AGENTS.md".to_string());
+    let configured = tool
+        .context_file
+        .clone()
+        .unwrap_or_else(|| "AGENTS.md".to_string());
     Path::new(&configured)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -78,13 +124,25 @@ fn build_context_content(task: &Task, docs: &[(String, String, String)]) -> Stri
     out.push_str(&format!("- 任务 ID: {}\n", task.id));
     out.push_str(&format!("- 任务标题: {}\n", task.title));
     out.push_str(&format!("- 创建时间: {}\n", task.created_at));
-    out.push_str(&format!("- 自动执行: {}\n", if task.auto_run { "是" } else { "否" }));
+    out.push_str(&format!(
+        "- 自动执行: {}\n",
+        if task.auto_run { "是" } else { "否" }
+    ));
     out.push_str("\n## 任务描述\n\n");
     if task.description.trim().is_empty() {
         out.push_str("（未填写详细描述）\n");
     } else {
         out.push_str(task.description.trim());
         out.push('\n');
+    }
+    out.push_str("\n## 本地工作目录\n\n");
+    match task.work_dir.as_deref() {
+        Some(dir) => {
+            out.push_str(&format!("- 路径: {dir}\n"));
+            out.push_str("- 用途: 本次任务以该目录为 AI 工作目录，可检索资料并按任务要求修改其中的项目文件。\n");
+            out.push_str("- 约束: 只改动与任务相关的内容，不要删除或重写无关文件。\n");
+        }
+        None => out.push_str("（本次任务未指定本地工作目录）\n"),
     }
     out.push_str("\n## 关联知识库 / 会议文档\n\n");
     if docs.is_empty() {
@@ -117,16 +175,26 @@ fn load_context_docs(
     Ok(result)
 }
 
-fn build_prompt(task: &Task, context_file: &str, output_dir: &Path) -> String {
+fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) -> String {
     let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
     let desc = task
         .description
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let work_dir_hint = task
+        .work_dir
+        .as_deref()
+        .map(|dir| {
+            format!(
+                "你当前的工作目录是 {dir}，请在该目录内检索资料并按任务要求修改项目文件，只改动与任务相关的内容。"
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "你是 WorkSinan 派发的执行代理。任务：{title}。说明：{desc}。完整上下文已写入当前工作目录的 {context_file}，请先阅读该文件。所有产物请写入当前工作目录 {}，完成后在 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
-        output_dir.to_string_lossy(),
+        "你是 WorkSinan 派发的执行代理。任务：{title}。说明：{desc}。{work_dir_hint}完整上下文已写入 {}，请先阅读该文件。本次任务的交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
+        context_path.display(),
+        output_dir.display(),
         task.id
     )
 }
@@ -138,6 +206,7 @@ struct TemplateVars {
     context_file: String,
     task_id: String,
     title: String,
+    work_dir: String,
 }
 
 fn substitute(template: &str, vars: &TemplateVars) -> String {
@@ -148,6 +217,7 @@ fn substitute(template: &str, vars: &TemplateVars) -> String {
         .replace("{context_file}", &vars.context_file)
         .replace("{task_id}", &vars.task_id)
         .replace("{title}", &vars.title)
+        .replace("{work_dir}", &vars.work_dir)
 }
 
 #[allow(dead_code)]
@@ -250,29 +320,33 @@ fn usage_from_value(value: &Value) -> Usage {
     if let Some(n) = json_number(value, &["input_tokens", "inputTokens", "prompt_tokens"]) {
         usage.input_tokens = n as i64;
     }
-    if let Some(n) = json_number(value, &["output_tokens", "outputTokens", "completion_tokens"]) {
-        usage.output_tokens = n as i64;
-    }
     if let Some(n) = json_number(
         value,
-        &["estimated_cost_usd", "total_cost_usd", "cost_usd"],
+        &["output_tokens", "outputTokens", "completion_tokens"],
     ) {
+        usage.output_tokens = n as i64;
+    }
+    if let Some(n) = json_number(value, &["estimated_cost_usd", "total_cost_usd", "cost_usd"]) {
         usage.cost_usd = n;
     }
     usage
 }
 
-fn parse_usage(line: &str) -> Option<Usage> {
+fn parse_usage(line: &str, mode: Option<&str>) -> Option<(Usage, &'static str)> {
     let trimmed = line.trim();
     let trimmed = trimmed.strip_prefix("[stderr]").unwrap_or(trimmed).trim();
+    let mode = mode.unwrap_or("auto");
 
-    if trimmed.starts_with('{') {
+    if mode != "text" && trimmed.starts_with('{') {
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
             let usage = usage_from_value(&value);
-            if usage.input_tokens > 0 || usage.output_tokens > 0 || usage.cost_usd > 0.0 {
-                return Some(usage);
+            if !usage.is_empty() {
+                return Some((usage, "json"));
             }
         }
+    }
+    if mode == "json" {
+        return None;
     }
 
     let lower = trimmed.to_lowercase();
@@ -314,10 +388,10 @@ fn parse_usage(line: &str) -> Option<Usage> {
     if let Some(n) = number_after(&lower, "cost") {
         usage.cost_usd = n;
     }
-    if usage.input_tokens > 0 || usage.output_tokens > 0 || usage.cost_usd > 0.0 {
-        Some(usage)
-    } else {
+    if usage.is_empty() {
         None
+    } else {
+        Some((usage, "text"))
     }
 }
 
@@ -428,10 +502,16 @@ pub async fn dispatch(
             .ok_or_else(|| format!("工具配置不存在: {key}"))?;
         let check = db::evaluate_quota(&conn, &key, &tool)?;
         if check.level == "exceeded" {
-            return Err(format!("{} 额度已超限（{}），请更换工具或重置统计", tool.name, check.message));
+            return Err(format!(
+                "{} 额度已超限（{}），请更换工具或重置统计",
+                tool.name, check.message
+            ));
         }
         if tool.mode != "cli" && tool.mode != "desktop" {
-            return Err(format!("工具 {} 的 mode 配置无效: {}", tool.name, tool.mode));
+            return Err(format!(
+                "工具 {} 的 mode 配置无效: {}",
+                tool.name, tool.mode
+            ));
         }
         (task, key, tool)
     };
@@ -442,6 +522,17 @@ pub async fn dispatch(
         prepare_context(&workspace_root, &conn, &task, &context_file)?
     };
     let log_path = out_dir.join("run.log");
+    let run_dir = task
+        .work_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_dir.clone());
+    if !run_dir.is_dir() {
+        return Err(format!(
+            "本地工作目录不存在或不可访问：{}",
+            run_dir.display()
+        ));
+    }
 
     {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -458,7 +549,7 @@ pub async fn dispatch(
             tool.mode
         ),
     );
-    let prompt = build_prompt(&task, &context_file, &out_dir);
+    let prompt = build_prompt(&task, &context_path, &out_dir);
     let vars = TemplateVars {
         prompt: prompt.clone(),
         output_dir: out_dir.to_string_lossy().to_string(),
@@ -466,38 +557,44 @@ pub async fn dispatch(
         context_file: context_file.clone(),
         task_id: task.id.clone(),
         title: task.title.clone(),
+        // 未指定本地目录时回退到产物目录，保证模板里的 {work_dir} 永远指向有效路径
+        work_dir: run_dir.to_string_lossy().to_string(),
     };
 
     sink.log(
         &task_id,
         &format!(
-            "[WorkSinan] 已生成上下文 {}，产物目录 {}",
+            "[WorkSinan] 已生成上下文 {}，产物目录 {}，AI 工作目录 {}",
             context_path.display(),
-            out_dir.display()
+            out_dir.display(),
+            run_dir.display()
         ),
     );
     append_log(
         &log_path,
-        &format!("[WorkSinan] 上下文文件: {}", context_path.display()),
+        &format!(
+            "[WorkSinan] 上下文文件: {} | AI 工作目录: {}",
+            context_path.display(),
+            run_dir.display()
+        ),
     );
     sink.status(&task_id, "running", 5);
 
     if tool.mode == "desktop" {
         return launch_desktop(
-            &task,
-            &tool,
-            &tool_key,
-            &vars,
-            &out_dir,
-            &log_path,
-            &db_handle,
-            &sink,
+            &task, &tool, &tool_key, &vars, &out_dir, &log_path, &db_handle, &running, &sink,
         );
     }
 
     let run_id = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::insert_run(&conn, &task_id, &tool_key, "cli", &log_path.to_string_lossy())?
+        db::insert_run(
+            &conn,
+            &task_id,
+            &tool_key,
+            "cli",
+            &log_path.to_string_lossy(),
+        )?
     };
 
     let args: Vec<String> = tool
@@ -506,7 +603,8 @@ pub async fn dispatch(
         .map(|a| substitute(a, &vars))
         .collect();
     let mut cmd = build_cli_command(&tool, &args);
-    cmd.current_dir(&out_dir)
+    // 指定了本地工作目录时，让 AI 工具直接以该项目为工作根目录，才能按任务读写代码
+    cmd.current_dir(&run_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -529,11 +627,7 @@ pub async fn dispatch(
     if let Ok(mut map) = running.lock() {
         map.insert(
             task_id.clone(),
-            RunningProc {
-                pid,
-                tool_key: tool_key.clone(),
-                aborted: false,
-            },
+            RunningProc::new(pid, tool_key.clone(), RunKind::Cli),
         );
     }
 
@@ -544,6 +638,8 @@ pub async fn dispatch(
     let monitor_sink = sink.clone();
     let monitor_task_id = task_id.clone();
     let monitor_tool_key = tool_key.clone();
+    let monitor_tool = tool.clone();
+    let monitor_usage_mode = tool.usage_format.clone();
     let monitor_title = task.title.clone();
     let monitor_log = log_path.clone();
 
@@ -553,6 +649,8 @@ pub async fn dispatch(
             monitor_task_id,
             monitor_title,
             monitor_tool_key,
+            monitor_usage_mode,
+            monitor_tool,
             run_id,
             monitor_log,
             monitor_db,
@@ -571,6 +669,8 @@ async fn monitor_cli(
     task_id: String,
     title: String,
     tool_key: String,
+    usage_mode: Option<String>,
+    tool: ToolDef,
     run_id: i64,
     log_path: PathBuf,
     db_handle: Arc<Mutex<Connection>>,
@@ -589,6 +689,11 @@ async fn monitor_cli(
     drop(tx);
 
     let mut usage = Usage::default();
+    let mut usage_source = "unavailable";
+    let usage_aggregate = tool
+        .usage_aggregate
+        .clone()
+        .unwrap_or_else(|| "last".to_string());
     let mut last_progress: i64 = 5;
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -606,8 +711,13 @@ async fn monitor_cli(
                 append_log(&log_path, &line);
                 sink.log(&task_id, &line);
 
-                if let Some(u) = parse_usage(&line) {
-                    usage.merge(u);
+                if let Some((u, source)) = parse_usage(&line, usage_mode.as_deref()) {
+                    if usage_aggregate == "sum" {
+                        usage.add(u);
+                    } else {
+                        usage.merge(u);
+                    }
+                    usage_source = source;
                 }
                 // 工具自身输出百分比时优先采用（只前进、不到 100）
                 if let Some(progress) = parse_progress(&line) {
@@ -652,7 +762,12 @@ async fn monitor_cli(
         ("failed", last_progress)
     };
 
-    if let Ok(conn) = db_handle.lock() {
+    let final_usage_source = if usage.is_empty() {
+        "unavailable"
+    } else {
+        usage_source
+    };
+    let quota_check = if let Ok(conn) = db_handle.lock() {
         let _ = db::finish_run(&conn, run_id, exit_code);
         let _ = db::add_quota_log(
             &conn,
@@ -662,8 +777,15 @@ async fn monitor_cli(
             usage.output_tokens,
             usage.cost_usd,
             1,
+            final_usage_source,
         );
         let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
+        db::evaluate_quota(&conn, &tool_key, &tool).ok()
+    } else {
+        None
+    };
+    if let Some(check) = quota_check.as_ref() {
+        notify_quota_threshold(&sink, &tool_key, &tool.name, check);
     }
 
     let summary = format!(
@@ -695,6 +817,7 @@ fn launch_desktop(
     out_dir: &Path,
     log_path: &Path,
     db_handle: &Arc<Mutex<Connection>>,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
     sink: &Arc<dyn EventSink>,
 ) -> Result<(), String> {
     let args: Vec<String> = tool
@@ -704,9 +827,14 @@ fn launch_desktop(
         .collect();
 
     let mut command = std::process::Command::new(&tool.executable);
+    let run_dir = task
+        .work_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_dir.to_path_buf());
     command
         .args(&args)
-        .current_dir(out_dir)
+        .current_dir(&run_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -733,8 +861,19 @@ fn launch_desktop(
 
     if let Ok(conn) = db_handle.lock() {
         let _ = db::set_task_output_dir(&conn, &task.id, &out_dir.to_string_lossy());
-        let _ = db::set_task_status(&conn, &task.id, "waiting_review", Some(50));
-        let _ = db::add_quota_log(&conn, tool_key, Some(&task.id), 0, 0, 0.0, 1);
+        // 外部工具还在生成产物，保持「执行中」，等用户点「标记桌面执行完成」再转待审核
+        let _ = db::set_task_status(&conn, &task.id, "running", Some(50));
+        // 桌面工具无法采集用量，标记为“不适用”，不再计入“未取到用量”告警
+        let _ = db::add_quota_log(
+            &conn,
+            tool_key,
+            Some(&task.id),
+            0,
+            0,
+            0.0,
+            1,
+            "not_applicable",
+        );
         if let Ok(run_id) = db::insert_run(
             &conn,
             &task.id,
@@ -743,8 +882,24 @@ fn launch_desktop(
             &log_path.to_string_lossy(),
         ) {
             let _ = db::set_run_pid(&conn, run_id, pid);
-            let _ = db::finish_run(&conn, run_id, 0);
         }
+    }
+
+    // 桌面工具同样要占住 running 位：否则并发上限统计不到它，
+    // 中止/删除守卫也会把正在被外部 AI 处理的任务当成空闲任务。
+    // 登记为 pid=0 的“外部进程”，不参与 kill，仅用于占位与状态判断。
+    let slot_token = Arc::new(());
+    if let Ok(mut map) = running.lock() {
+        map.insert(
+            task.id.clone(),
+            RunningProc {
+                pid: 0,
+                tool_key: tool_key.to_string(),
+                aborted: false,
+                kind: RunKind::Desktop,
+                token: slot_token.clone(),
+            },
+        );
     }
 
     sink.clipboard(&vars.prompt);
@@ -762,7 +917,7 @@ fn launch_desktop(
             tool.name
         ),
     );
-    sink.status(&task.id, "waiting_review", 50);
+    sink.status(&task.id, "running", 50);
     sink.notify(
         "已唤起桌面 AI 工具",
         &format!(
@@ -773,7 +928,10 @@ fn launch_desktop(
 
     let watch_dir = out_dir.to_path_buf();
     let watch_task = task.id.clone();
+    let watch_run_id = db_handle.clone();
+    let watch_running = running.clone();
     let watch_sink = sink.clone();
+    let watch_token = slot_token.clone();
     std::thread::spawn(move || {
         use notify::{RecursiveMode, Watcher};
         let (tx, rx) = std::sync::mpsc::channel();
@@ -781,9 +939,26 @@ fn launch_desktop(
             let _ = tx.send(res);
         }) {
             Ok(w) => w,
-            Err(_) => return,
+            Err(_) => {
+                release_desktop_slot(
+                    &watch_run_id,
+                    &watch_task,
+                    &watch_running,
+                    Some(&watch_token),
+                );
+                return;
+            }
         };
-        if watcher.watch(&watch_dir, RecursiveMode::NonRecursive).is_err() {
+        if watcher
+            .watch(&watch_dir, RecursiveMode::NonRecursive)
+            .is_err()
+        {
+            release_desktop_slot(
+                &watch_run_id,
+                &watch_task,
+                &watch_running,
+                Some(&watch_token),
+            );
             return;
         }
         let started = Instant::now();
@@ -794,7 +969,12 @@ fn launch_desktop(
                     for path in event.paths {
                         if path
                             .file_name()
-                            .map(|n| n == "run.log" || n == "AGENTS.md" || n == "CLAUDE.md" || n == "GEMINI.md")
+                            .map(|n| {
+                                n == "run.log"
+                                    || n == "AGENTS.md"
+                                    || n == "CLAUDE.md"
+                                    || n == "GEMINI.md"
+                            })
                             .unwrap_or(false)
                         {
                             continue;
@@ -808,15 +988,130 @@ fn launch_desktop(
                 }
                 Ok(Err(_)) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if started.elapsed() > Duration::from_secs(1800) {
+                    // 超过监听窗口仍未收到「完成任务」指令时，认为外部 AI 已结束；
+                    // 但用户如果已经手动完成并重新派发，新一轮的占位不能被这里清掉，
+                    // 所以超时只退出监听，不释放占位（用户仍可点击「标记完成」收尾）。
+                    if started.elapsed() > Duration::from_secs(DESKTOP_WATCH_SECONDS) {
                         break;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    release_desktop_slot(
+                        &watch_run_id,
+                        &watch_task,
+                        &watch_running,
+                        Some(&watch_token),
+                    );
+                    break;
+                }
             }
         }
     });
 
+    Ok(())
+}
+
+/// 桌面工具外部执行的监听时长：超过后自动释放占位
+const DESKTOP_WATCH_SECONDS: u64 = 1800;
+
+/// 释放外部执行（桌面 / MCP）的 running 占位。
+/// 传入 `expected` 时只释放「同一轮」占位：任务完成后被重新派发，旧监听线程
+/// 不应把新一轮的占位一起删掉；`None` 表示用户主动操作（中止、人工完成）无条件释放。
+fn release_desktop_slot(
+    db_handle: &Arc<Mutex<Connection>>,
+    task_id: &str,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    expected: Option<&Arc<()>>,
+) {
+    if let Ok(mut map) = running.lock() {
+        let owns_slot = match map.get(task_id) {
+            Some(proc) => match expected {
+                Some(token) => Arc::ptr_eq(&proc.token, token),
+                None => true,
+            },
+            None => false,
+        };
+        if owns_slot {
+            map.remove(task_id);
+        }
+    }
+    if let Ok(conn) = db_handle.lock() {
+        if let Ok(Some(run_id)) = db::latest_open_run(&conn, task_id) {
+            let _ = db::finish_run(&conn, run_id, 0);
+        }
+    }
+}
+
+/// 桌面工具执行完毕：用户点击「完成任务」后落 RESULT.md、结束执行记录并转为待审核。
+/// 返回产物目录，便于前端立刻刷新。
+pub fn complete_desktop_task(
+    db_handle: &Arc<Mutex<Connection>>,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    root: &Path,
+    task_id: &str,
+    summary: &str,
+) -> Result<(), String> {
+    let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+    let task = db::get_task(&conn, task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+    // 桌面任务在外部执行期间保持 running；已有一次人工完成的记录仍是 running（进度 100），
+    // 所以这里只排斥「不是 running」的状态。
+    if task.status != "running" {
+        return Err(format!(
+            "任务状态为 {}，只有执行中的桌面任务可以手动完成",
+            task.status
+        ));
+    }
+    let tool_key = task
+        .assigned_tool
+        .clone()
+        .unwrap_or_else(|| "mcp".to_string());
+    // 必须由桌面工具占位：pid=0 的 MCP 领取同样在表里，但那条路径有自己的 complete_task
+    let tracked = running
+        .lock()
+        .map(|map| {
+            map.get(task_id)
+                .map(|proc| proc.kind == RunKind::Desktop && proc.tool_key == tool_key)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !tracked {
+        return Err("该任务不是由桌面工具发起的执行，请使用审核按钮".to_string());
+    }
+
+    let out_dir: PathBuf = task
+        .output_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir_for(root, &task.id));
+    fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
+    let summary_text = summary.trim();
+    let content = format!(
+        "# 桌面工具执行完成\n\n- 完成时间：{}\n- 摘要：{}\n",
+        db::now_string(),
+        if summary_text.is_empty() {
+            "（未填写摘要，以产物目录中的文件为准）"
+        } else {
+            summary_text
+        }
+    );
+    fs::write(out_dir.join("RESULT.md"), content)
+        .map_err(|e| format!("写入 RESULT.md 失败: {e}"))?;
+
+    let log_path = out_dir.join("run.log");
+    append_log(
+        &log_path,
+        &format!("[WorkSinan] 桌面工具任务已由用户标记完成：{summary_text}"),
+    );
+
+    db::set_task_status(&conn, task_id, "waiting_review", Some(100))?;
+    if let Ok(Some(run_id)) = db::latest_open_run(&conn, task_id) {
+        let _ = db::finish_run(&conn, run_id, 0);
+    }
+    drop(conn);
+
+    if let Ok(mut map) = running.lock() {
+        map.remove(task_id);
+    }
     Ok(())
 }
 
@@ -852,20 +1147,31 @@ fn kill_pid(pid: u32) -> Result<(), String> {
     }
 }
 
+/// 中止任务。CLI 子进程走 kill；桌面 / MCP 是无本地进程的外部执行（pid = 0），
+/// 无法 kill，只能释放占位并把任务标记为失败，让用户重新派发。
 pub fn abort_task(
+    db_handle: &Arc<Mutex<Connection>>,
     running: &Arc<Mutex<HashMap<String, RunningProc>>>,
     task_id: &str,
 ) -> Result<(), String> {
-    let pid = {
+    let (pid, kind) = {
         let mut map = running.lock().map_err(|_| "运行状态不可用".to_string())?;
         match map.get_mut(task_id) {
             Some(proc) => {
                 proc.aborted = true;
-                proc.pid
+                (proc.pid, proc.kind)
             }
             None => return Err("该任务当前没有正在运行的子进程".to_string()),
         }
     };
+
+    if kind != RunKind::Cli || pid == 0 {
+        release_desktop_slot(db_handle, task_id, running, None);
+        if let Ok(conn) = db_handle.lock() {
+            let _ = db::set_task_status(&conn, task_id, "failed", Some(0));
+        }
+        return Ok(());
+    }
     kill_pid(pid)
 }
 
@@ -883,6 +1189,321 @@ pub fn read_task_log(workspace_root: &Path, task: &Task) -> String {
         }
         Err(_) => String::new(),
     }
+}
+
+// ------------------------------------------------------------------ 额度提醒
+
+static QUOTA_ALERT_STATE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// 额度级别跨过阈值时发送系统通知，同一工具同一自然日同级别只提醒一次
+fn notify_quota_threshold(
+    sink: &Arc<dyn EventSink>,
+    tool_key: &str,
+    tool_name: &str,
+    check: &db::QuotaCheck,
+) {
+    let state = QUOTA_ALERT_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = state.lock() else { return };
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let key = format!("{tool_key}:{day}");
+    if check.level == "ok" {
+        map.remove(&key);
+        return;
+    }
+    if map.get(&key).map(|v| v == &check.level).unwrap_or(false) {
+        return;
+    }
+    map.insert(key, check.level.clone());
+    if check.level == "exceeded" {
+        sink.notify(
+            "额度已超限",
+            &format!(
+                "{} 已超出额度（{}），后续派发将被拒绝",
+                tool_name, check.message
+            ),
+        );
+    } else {
+        sink.notify(
+            "额度接近上限",
+            &format!(
+                "{} 使用量已达到 {}%：{}",
+                tool_name,
+                (check.ratio * 100.0).round(),
+                check.message
+            ),
+        );
+    }
+}
+
+// ------------------------------------------------------------------ 产物
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactInfo {
+    pub name: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub modified_at: String,
+    pub kind: String,
+}
+
+/// 产物清单。`truncated` 表示因为层数/数量上限有文件没被列出，
+/// 界面必须据此提示「还有更多」，否则用户会以为是全部产物。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactListing {
+    pub items: Vec<ArtifactInfo>,
+    pub truncated: bool,
+    pub max_files: usize,
+    pub max_depth: usize,
+}
+
+impl Default for ArtifactListing {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            truncated: false,
+            max_files: ARTIFACT_MAX_FILES,
+            max_depth: ARTIFACT_MAX_DEPTH,
+        }
+    }
+}
+
+fn artifact_kind(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "md" | "markdown" => "markdown",
+        "txt" | "log" | "json" | "jsonl" | "csv" | "tsv" | "yaml" | "yml" | "toml" | "xml"
+        | "html" | "css" | "js" | "ts" | "tsx" | "jsx" | "rs" | "py" | "sh" | "ps1" => "text",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => "image",
+        _ => "binary",
+    }
+}
+
+fn is_hidden_artifact(name: &str) -> bool {
+    matches!(name, "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" | "run.log")
+}
+
+pub fn artifact_dir(workspace_root: &Path, task: &Task) -> PathBuf {
+    task.output_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir_for(workspace_root, &task.id))
+}
+
+const ARTIFACT_MAX_DEPTH: usize = 3;
+const ARTIFACT_MAX_FILES: usize = 500;
+const IMAGE_PREVIEW_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const TEXT_PREVIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 递归（有限深度）判断目录下是否存在会被列出的文件，用来区分
+/// 「层数超限但里面确实还有内容」和「只是一串空目录」。
+fn dir_has_visible_file(dir: &Path, depth: usize) -> bool {
+    if depth > 8 {
+        // 深到这个程度，保守认为还有内容，宁可多提示一次
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || is_hidden_artifact(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_has_visible_file(&path, depth + 1) {
+                return true;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn collect_artifacts(
+    dir: &Path,
+    base: &Path,
+    depth: usize,
+    items: &mut Vec<ArtifactInfo>,
+    truncated: &mut bool,
+) {
+    if items.len() >= ARTIFACT_MAX_FILES {
+        *truncated = true;
+        return;
+    }
+    if depth > ARTIFACT_MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if items.len() >= ARTIFACT_MAX_FILES {
+            *truncated = true;
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if depth >= ARTIFACT_MAX_DEPTH {
+                // 到了层数上限就不再下钻；只有里面确实还有可见文件时才标记「列表不全」，
+                // 空目录不该让界面误报截断
+                if dir_has_visible_file(&path, 0) {
+                    *truncated = true;
+                }
+                continue;
+            }
+            collect_artifacts(&path, base, depth + 1, items, truncated);
+            continue;
+        }
+        if !path.is_file() || is_hidden_artifact(&name) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_at = meta
+            .and_then(|m| m.modified().ok())
+            .map(|t| {
+                let dt: chrono::DateTime<chrono::Local> = t.into();
+                dt.format("%Y-%m-%d %H:%M:%S").to_string()
+            })
+            .unwrap_or_default();
+        let rel_path = path
+            .strip_prefix(base)
+            .unwrap_or(&path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        items.push(ArtifactInfo {
+            name,
+            rel_path: rel_path.clone(),
+            size,
+            modified_at,
+            kind: artifact_kind(&rel_path).to_string(),
+        });
+    }
+}
+
+/// 递归列出产物目录中的交付文件（最多 3 层、500 个，RESULT.md 置顶）
+pub fn list_artifacts(workspace_root: &Path, task: &Task) -> Result<ArtifactListing, String> {
+    let dir = artifact_dir(workspace_root, task);
+    if !dir.exists() {
+        return Ok(ArtifactListing::default());
+    }
+    let mut items = Vec::new();
+    let mut truncated = false;
+    collect_artifacts(&dir, &dir, 0, &mut items, &mut truncated);
+    items.sort_by(|a, b| {
+        let a_top = a.rel_path != "RESULT.md";
+        let b_top = b.rel_path != "RESULT.md";
+        a_top
+            .cmp(&b_top)
+            .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
+    });
+    Ok(ArtifactListing {
+        items,
+        truncated,
+        ..ArtifactListing::default()
+    })
+}
+
+/// 将字节编码为 base64，用于图片产物的内联预览
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) as usize & 0x3f] as char);
+        out.push(TABLE[(triple >> 12) as usize & 0x3f] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(triple >> 6) as usize & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[triple as usize & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn image_mime(rel_path: &str) -> &'static str {
+    match Path::new(rel_path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => "image/png",
+    }
+}
+
+/// 读取产物：文本返回原文，图片返回 data URL；二进制或超大文件返回明确错误
+pub fn read_artifact(workspace_root: &Path, task: &Task, rel_path: &str) -> Result<String, String> {
+    let rel = rel_path.trim().replace('\\', "/");
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("非法产物路径".to_string());
+    }
+    let dir = artifact_dir(workspace_root, task);
+    let path = dir.join(&rel);
+    let canon_dir = dir
+        .canonicalize()
+        .map_err(|_| format!("产物目录不可用: {}", dir.display()))?;
+    let canon = path
+        .canonicalize()
+        .map_err(|_| format!("产物不存在: {rel}"))?;
+    if !canon.starts_with(&canon_dir) {
+        return Err("检测到越权路径访问，已拒绝".to_string());
+    }
+    let meta = fs::metadata(&canon).map_err(|e| format!("读取产物信息失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("只支持预览文件".to_string());
+    }
+    let kind = artifact_kind(&rel);
+    if kind == "binary" {
+        return Err("二进制产物不支持内联预览，请打开产物目录".to_string());
+    }
+    if kind == "image" {
+        if meta.len() > IMAGE_PREVIEW_MAX_BYTES {
+            return Err("图片超过 5MB，请打开产物目录查看".to_string());
+        }
+        let bytes = fs::read(&canon).map_err(|e| format!("读取产物失败: {e}"))?;
+        return Ok(format!(
+            "data:{};base64,{}",
+            image_mime(&rel),
+            base64_encode(&bytes)
+        ));
+    }
+    if meta.len() > TEXT_PREVIEW_MAX_BYTES {
+        return Err("文件超过 2MB，请打开产物目录查看".to_string());
+    }
+    let bytes = fs::read(&canon).map_err(|e| format!("读取产物失败: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
 /// 探测单个命令是否可执行（供工具状态监控使用）
@@ -904,5 +1525,110 @@ pub fn shell_command(line: &str) -> TokioCommand {
         let mut cmd = TokioCommand::new(shell);
         cmd.arg("-l").arg("-c").arg(line);
         cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base64_encode, list_artifacts, ARTIFACT_MAX_DEPTH};
+    use crate::db::Task;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn sample_task(output_dir: PathBuf) -> Task {
+        Task {
+            id: "task-1".to_string(),
+            title: "测试任务".to_string(),
+            description: String::new(),
+            status: "done".to_string(),
+            assigned_tool: None,
+            auto_run: false,
+            context_doc_ids: Vec::new(),
+            work_dir: None,
+            tags: Vec::new(),
+            output_dir: Some(output_dir.to_string_lossy().to_string()),
+            progress: 100,
+            review_note: None,
+            reviewed_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn base64_encoding_matches_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    #[test]
+    fn artifact_listing_sorts_result_first_and_skips_internal_files() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        fs::create_dir_all(out.join("sub")).expect("创建子目录");
+        fs::write(out.join("a.md"), "a").unwrap();
+        fs::write(out.join("RESULT.md"), "r").unwrap();
+        fs::write(out.join("sub").join("b.md"), "b").unwrap();
+        // AGENTS.md / run.log 属于内部文件，不应出现在产物列表里
+        fs::write(out.join("AGENTS.md"), "ctx").unwrap();
+        fs::write(out.join("run.log"), "log").unwrap();
+
+        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
+        let rel_paths: Vec<_> = listing
+            .items
+            .iter()
+            .map(|item| item.rel_path.clone())
+            .collect();
+        assert_eq!(rel_paths, vec!["RESULT.md", "a.md", "sub/b.md"]);
+        assert!(!listing.truncated, "目录很浅时不应误报截断");
+    }
+
+    #[test]
+    fn artifact_listing_flags_depth_truncation() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut deep = out.clone();
+        for level in 0..(ARTIFACT_MAX_DEPTH + 2) {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).expect("创建深层目录");
+        fs::write(deep.join("hidden.md"), "x").unwrap();
+        fs::write(out.join("RESULT.md"), "r").unwrap();
+
+        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
+        assert_eq!(listing.items.len(), 1, "超过层数上限的文件不列出");
+        assert!(listing.truncated, "超过层数上限必须标记截断，界面才能提示");
+        assert_eq!(listing.max_depth, ARTIFACT_MAX_DEPTH);
+    }
+
+    #[test]
+    fn artifact_listing_ignores_empty_deep_dirs() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut deep = out.clone();
+        for level in 0..(ARTIFACT_MAX_DEPTH + 2) {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).expect("创建深层空目录");
+        fs::write(out.join("RESULT.md"), "r").unwrap();
+
+        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
+        assert!(
+            !listing.truncated,
+            "超过层数的空目录里没有文件，不应误报截断"
+        );
+    }
+
+    #[test]
+    fn artifact_listing_is_empty_when_output_dir_missing() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let missing = dir.path().join("nope");
+        let listing = list_artifacts(dir.path(), &sample_task(missing)).expect("列出产物");
+        assert!(listing.items.is_empty());
+        assert!(!listing.truncated);
     }
 }

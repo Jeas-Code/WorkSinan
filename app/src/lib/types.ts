@@ -1,5 +1,7 @@
 export type ToastTone = "success" | "error" | "info";
 
+export type ThemeMode = "system" | "light" | "dark";
+
 export interface McpStatus {
   running: boolean;
   url: string;
@@ -51,7 +53,6 @@ export interface DocumentItem {
 
 export type TaskStatus =
   | "todo"
-  | "queued"
   | "running"
   | "waiting_review"
   | "done"
@@ -65,10 +66,97 @@ export interface TaskItem {
   assignedTool?: string | null;
   autoRun: boolean;
   contextDocIds: string[];
+  /** 用户指定的本地工作目录，AI 可在其中检索资料 */
+  workDir?: string | null;
+  /** 任务分类标签，用于「按标签」分组展示 */
+  tags: string[];
   outputDir?: string | null;
   progress: number;
+  reviewNote?: string | null;
+  reviewedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TaskStatusCounts {
+  all: number;
+  todo: number;
+  running: number;
+  waiting_review: number;
+  closed: number;
+}
+
+/** 按本地工作目录统计的任务数；path 为 null 表示未指定目录 */
+export interface WorkDirCount {
+  path: string | null;
+  count: number;
+}
+
+export interface TaskPage {
+  items: TaskItem[];
+  /** 过滤后的总数，用于提示「还有 N 条未加载」 */
+  total: number;
+  limit: number;
+  offset: number;
+  /** 全量状态计数，不受关键词影响 */
+  statusCounts: TaskStatusCounts;
+  /** 全量工作目录分布，供按目录分类筛选 */
+  workDirs: WorkDirCount[];
+}
+
+export interface TaskRun {
+  id: number;
+  taskId: string;
+  toolKey?: string | null;
+  mode?: string | null;
+  pid?: number | null;
+  exitCode?: number | null;
+  logPath?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+}
+
+export interface ArtifactInfo {
+  name: string;
+  relPath: string;
+  size: number;
+  modifiedAt: string;
+  kind: "markdown" | "text" | "image" | "binary" | string;
+}
+
+export interface ArtifactListing {
+  items: ArtifactInfo[];
+  /** 因层数/数量上限，目录里还有文件没被列出 */
+  truncated: boolean;
+  maxFiles: number;
+  maxDepth: number;
+}
+
+export interface SchedulerSkip {
+  taskId: string;
+  title: string;
+  reason: string;
+}
+
+export interface SchedulerStatus {
+  enabled: boolean;
+  lastPatrolAt?: string | null;
+  scanned: number;
+  dispatched: number;
+  skipped: SchedulerSkip[];
+  nextRunAt?: string | null;
+}
+
+export interface DocumentHit extends DocumentItem {
+  snippet: string;
+}
+
+export interface DocumentVersion {
+  id: number;
+  relPath: string;
+  createdAt: string;
+  size: number;
+  preview: string;
 }
 
 export interface NewTaskInput {
@@ -77,6 +165,14 @@ export interface NewTaskInput {
   contextDocIds?: string[];
   assignedTool?: string | null;
   autoRun?: boolean;
+  tags?: string[];
+  workDir?: string | null;
+}
+
+export interface TagInfo {
+  name: string;
+  /** 挂在当前标签下的任务数 */
+  taskCount: number;
 }
 
 export interface TodoItem {
@@ -98,7 +194,16 @@ export interface ToolQuota {
   inputTokensMonth: number;
   outputTokensMonth: number;
   costMonth: number;
+  unknownLogsMonth: number;
   warnThreshold: number;
+  usageAggregate: "last" | "sum" | string;
+}
+
+export interface TrashItem {
+  name: string;
+  size: number;
+  modifiedAt: string;
+  isDir: boolean;
 }
 
 export interface ToolProbe {
@@ -119,6 +224,7 @@ export interface QuotaLog {
   outputTokens: number;
   estimatedCostUsd: number;
   requestCount: number;
+  usageSource: string;
   recordedAt: string;
 }
 

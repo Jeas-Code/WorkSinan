@@ -84,7 +84,7 @@ async fn main() -> Result<(), String> {
         loop {
             let current = db::get_task(&conn, &task_id)?;
             if let Some(task) = current {
-                if task.status != "todo" && task.status != "queued" && task.status != "running" {
+                if task.status != "todo" && task.status != "running" {
                     println!("FINAL_STATUS={} PROGRESS={}", task.status, task.progress);
                     let dir = task.output_dir.clone().unwrap_or_else(|| {
                         runner::output_dir_for(&workspace_root, &task_id)
@@ -92,26 +92,30 @@ async fn main() -> Result<(), String> {
                             .to_string()
                     });
                     let product = std::path::Path::new(&dir).join("PRODUCT.md");
+                    let result = std::path::Path::new(&dir).join("RESULT.md");
                     println!("OUTPUT_DIR={dir}");
                     println!(
                         "PRODUCT_EXISTS={} PATH={}",
                         product.exists(),
                         product.display()
                     );
+                    println!(
+                        "RESULT_EXISTS={} PATH={}",
+                        result.exists(),
+                        result.display()
+                    );
                     if task.status != "waiting_review" {
                         return Err(format!("调度器任务未成功: {}", task.status));
                     }
-                    if !product.exists() {
-                        return Err("调度器任务未生成 PRODUCT.md".to_string());
+                    if !product.exists() || !result.exists() {
+                        return Err("调度器任务未生成 PRODUCT.md / RESULT.md".to_string());
                     }
                     println!("SCHEDULER_OK");
                     return Ok(());
                 }
             }
             if Instant::now() > deadline {
-                return Err(
-                    "等待调度器派发超时（150s），请确认 scheduler.enabled=true".to_string()
-                );
+                return Err("等待调度器派发超时（150s），请确认 scheduler.enabled=true".to_string());
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -151,7 +155,7 @@ async fn main() -> Result<(), String> {
             db::get_task(&conn, &task_id)?
         };
         if let Some(task) = current {
-            if task.status != "running" && task.status != "queued" {
+            if task.status != "running" {
                 break task;
             }
         }
@@ -165,16 +169,23 @@ async fn main() -> Result<(), String> {
         "FINAL_STATUS={} PROGRESS={}",
         final_task.status, final_task.progress
     );
-    let output_dir = final_task
-        .output_dir
-        .clone()
-        .unwrap_or_else(|| runner::output_dir_for(&workspace_root, &task_id).display().to_string());
+    let output_dir = final_task.output_dir.clone().unwrap_or_else(|| {
+        runner::output_dir_for(&workspace_root, &task_id)
+            .display()
+            .to_string()
+    });
     println!("OUTPUT_DIR={output_dir}");
     let product = std::path::Path::new(&output_dir).join("PRODUCT.md");
+    let result = std::path::Path::new(&output_dir).join("RESULT.md");
     println!(
         "PRODUCT_EXISTS={} PATH={}",
         product.exists(),
         product.display()
+    );
+    println!(
+        "RESULT_EXISTS={} PATH={}",
+        result.exists(),
+        result.display()
     );
     println!("--- run.log tail ---");
     let log = runner::read_task_log(&workspace_root, &final_task);
@@ -199,8 +210,8 @@ async fn main() -> Result<(), String> {
     if final_task.status != "waiting_review" {
         return Err(format!("任务未进入待审核状态: {}", final_task.status));
     }
-    if !product.exists() {
-        return Err("未生成 PRODUCT.md".to_string());
+    if !product.exists() || !result.exists() {
+        return Err("未生成 PRODUCT.md / RESULT.md".to_string());
     }
     println!("SELFTEST_OK");
     Ok(())

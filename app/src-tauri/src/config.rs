@@ -35,6 +35,12 @@ pub struct ToolDef {
     pub quota: Option<QuotaRule>,
     #[serde(default)]
     pub mcp_enabled: bool,
+    /// 用量输出格式：json（仅结构化 JSON）/ text（仅文本正则）；留空表示自动识别
+    #[serde(default)]
+    pub usage_format: Option<String>,
+    /// 多轮输出的用量聚合方式：last（取最后一条累计值，默认）/ sum（逐条累加）
+    #[serde(default)]
+    pub usage_aggregate: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +97,7 @@ impl Default for McpServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsConfig {
     #[serde(default)]
     pub workspace_root: String,
@@ -101,17 +107,6 @@ pub struct ToolsConfig {
     pub mcp_server: McpServerConfig,
     #[serde(default)]
     pub tools: HashMap<String, ToolDef>,
-}
-
-impl Default for ToolsConfig {
-    fn default() -> Self {
-        Self {
-            workspace_root: String::new(),
-            scheduler: SchedulerConfig::default(),
-            mcp_server: McpServerConfig::default(),
-            tools: HashMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,28 +120,25 @@ pub struct ConfigBundle {
 pub const WINDOWS_DEFAULT_WORKSPACE: &str = r"C:\Programs\WorkSinan";
 pub const LEGACY_WINDOWS_DEFAULT_WORKSPACE: &str = r"C:\Programs\WorkAssistant";
 
+/// 新安装默认使用用户目录，避免安装包写入 Program Files 时无权限；
+/// 已有数据的老路径（含旧版品牌目录）会被自动沿用。
 pub fn default_workspace_root() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        let current = PathBuf::from(WINDOWS_DEFAULT_WORKSPACE);
-        let legacy = PathBuf::from(LEGACY_WINDOWS_DEFAULT_WORKSPACE);
-        // 品牌升级后沿用旧工作区，确保已有任务与文档无需迁移
-        if !current.exists() && legacy.exists() {
-            return legacy;
-        }
-        current
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let default_home = home.join("WorkSinan");
+    if default_home.exists() {
+        return default_home;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let current = home.join("WorkSinan");
-        let legacy = home.join("WorkAssistant");
-        // 品牌升级后沿用旧工作区，确保已有任务与文档无需迁移
-        if !current.exists() && legacy.exists() {
-            return legacy;
-        }
-        current
+    let mut legacy_candidates = vec![home.join("WorkAssistant")];
+    if cfg!(target_os = "windows") {
+        legacy_candidates.push(PathBuf::from(WINDOWS_DEFAULT_WORKSPACE));
+        legacy_candidates.push(PathBuf::from(LEGACY_WINDOWS_DEFAULT_WORKSPACE));
     }
+    for candidate in legacy_candidates {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    default_home
 }
 
 fn client_config_path() -> PathBuf {
@@ -225,8 +217,9 @@ tools:
     name: "Codex CLI"
     mode: "cli"
     executable: "codex"
-    args_template: ["exec", "--full-auto", "{{prompt}}"]
+    args_template: ["exec", "--full-auto", "--add-dir", "{{output_dir}}", "{{prompt}}"]
     context_file: "AGENTS.md"
+    usage_aggregate: "sum"
     quota:
       type: "window_limit"
       max_requests_per_5h: 50
@@ -235,8 +228,10 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{{prompt}}", "--output-format", "stream-json"]
+    args_template: ["-p", "{{prompt}}", "--output-format", "stream-json", "--add-dir", "{{output_dir}}"]
     context_file: "CLAUDE.md"
+    usage_format: "json"
+    usage_aggregate: "last"
     quota:
       type: "token_billing"
       monthly_budget_usd: 100.0
@@ -255,7 +250,7 @@ tools:
     name: "Antigravity IDE"
     mode: "desktop"
     executable: "antigravity"
-    args_template: ["{{output_dir}}"]
+    args_template: ["{{work_dir}}"]
     context_file: "GEMINI.md"
     mcp_enabled: true
   claude_desktop:
@@ -276,7 +271,7 @@ tools:
     name: "TRAE CN"
     mode: "desktop"
     executable: "trae-cn"
-    args_template: ["{{output_dir}}"]
+    args_template: ["{{work_dir}}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
   builtin_test:
@@ -301,6 +296,7 @@ pub fn ensure_layout(root: &Path) -> Result<(), String> {
         "outputs",
         "config",
         "logs",
+        "trash",
     ];
     for d in dirs {
         fs::create_dir_all(root.join(d)).map_err(|e| format!("创建目录 {d} 失败: {e}"))?;
@@ -328,6 +324,144 @@ pub fn load_config(root: &Path) -> Result<ConfigBundle, String> {
     })
 }
 
+const VALID_PLACEHOLDERS: [&str; 7] = [
+    "{prompt}",
+    "{output_dir}",
+    "{workspace_root}",
+    "{context_file}",
+    "{task_id}",
+    "{title}",
+    "{work_dir}",
+];
+
+/// 保存前做字段级校验，所有错误一次性汇总返回，错误信息带字段路径
+pub fn validate_tools_config(cfg: &ToolsConfig) -> Result<(), String> {
+    let mut errors: Vec<String> = Vec::new();
+
+    if cfg.tools.is_empty() {
+        errors.push("tools: 至少需要配置一个 AI 工具".to_string());
+    }
+    if cfg.scheduler.interval_seconds < 10 {
+        errors.push("scheduler.interval_seconds: 不能小于 10".to_string());
+    }
+    if cfg.scheduler.max_concurrency == 0 || cfg.scheduler.max_concurrency > 16 {
+        errors.push("scheduler.max_concurrency: 必须在 1 到 16 之间".to_string());
+    }
+    if cfg.mcp_server.port < 1024 {
+        errors.push("mcp_server.port: 必须大于等于 1024".to_string());
+    }
+
+    for (key, tool) in &cfg.tools {
+        let path = format!("tools.{key}");
+        if !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            errors.push(format!("{path}: 键名只能包含字母、数字、下划线和连字符"));
+        }
+        if tool.name.trim().is_empty() {
+            errors.push(format!("{path}.name: 不能为空"));
+        }
+        if !matches!(tool.mode.as_str(), "cli" | "desktop") {
+            errors.push(format!(
+                "{path}.mode: 必须是 cli 或 desktop，当前为 {}",
+                tool.mode
+            ));
+        }
+        if tool.executable.trim().is_empty() {
+            errors.push(format!("{path}.executable: 不能为空"));
+        }
+        if let Some(fmt) = tool.usage_format.as_deref() {
+            if !matches!(fmt, "json" | "text" | "auto") {
+                errors.push(format!(
+                    "{path}.usage_format: 可选 json / text / auto，当前为 {fmt}"
+                ));
+            }
+        }
+        if let Some(agg) = tool.usage_aggregate.as_deref() {
+            if !matches!(agg, "last" | "sum") {
+                errors.push(format!(
+                    "{path}.usage_aggregate: 可选 last / sum，当前为 {agg}"
+                ));
+            }
+        }
+        if let Some(ctx) = tool.context_file.as_deref() {
+            if ctx.trim().is_empty()
+                || ctx.contains('/')
+                || ctx.contains('\\')
+                || ctx.contains("..")
+            {
+                errors.push(format!(
+                    "{path}.context_file: 只能填写产物目录内的文件名，例如 AGENTS.md"
+                ));
+            }
+        }
+        for (index, arg) in tool.args_template.iter().enumerate() {
+            let mut rest = arg.as_str();
+            while let Some(start) = rest.find('{') {
+                match rest[start..].find('}') {
+                    Some(offset) => {
+                        let token = &rest[start..=start + offset];
+                        if !VALID_PLACEHOLDERS.contains(&token) {
+                            errors.push(format!(
+                                "{path}.args_template[{index}]: 未知占位符 {token}，可用占位符为 {}",
+                                VALID_PLACEHOLDERS.join(" ")
+                            ));
+                        }
+                        rest = &rest[start + offset + 1..];
+                    }
+                    None => {
+                        errors.push(format!("{path}.args_template[{index}]: 存在未闭合的占位符"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(quota) = &tool.quota {
+            match quota.quota_type.as_str() {
+                "window_limit" => {
+                    if quota.max_requests_per_5h.unwrap_or(0) == 0 {
+                        errors.push(format!(
+                            "{path}.quota.max_requests_per_5h: window_limit 必须配置大于 0 的上限"
+                        ));
+                    }
+                }
+                "daily_limit" => {
+                    if quota.max_requests_per_day.unwrap_or(0) == 0 {
+                        errors.push(format!(
+                            "{path}.quota.max_requests_per_day: daily_limit 必须配置大于 0 的上限"
+                        ));
+                    }
+                }
+                "token_billing" => {
+                    if quota.monthly_budget_usd.unwrap_or(0.0) <= 0.0 {
+                        errors.push(format!(
+                            "{path}.quota.monthly_budget_usd: token_billing 必须配置大于 0 的预算"
+                        ));
+                    }
+                }
+                other => errors.push(format!(
+                    "{path}.quota.type: 不支持的类型 {other}，可选 window_limit / daily_limit / token_billing"
+                )),
+            }
+            if quota.warn_threshold <= 0.0 || quota.warn_threshold > 1.0 {
+                errors.push(format!(
+                    "{path}.quota.warn_threshold: 必须在 0 到 1 之间（例如 0.8）"
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "tools.yaml 校验未通过：\n- {}",
+            errors.join("\n- ")
+        ))
+    }
+}
+
 pub fn save_tools_yaml(root: &Path, text: &str) -> Result<ConfigBundle, String> {
     let parsed: ToolsConfig =
         serde_yaml::from_str(text).map_err(|e| format!("YAML 语法错误: {e}"))?;
@@ -337,6 +471,7 @@ pub fn save_tools_yaml(root: &Path, text: &str) -> Result<ConfigBundle, String> 
             "workspace_root 与当前工作区不一致，请使用设置页的「切换工作区」功能修改".to_string(),
         );
     }
+    validate_tools_config(&parsed)?;
     let config_path = root.join("config").join("tools.yaml");
     fs::write(&config_path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;
     load_config(root)

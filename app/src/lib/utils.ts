@@ -54,11 +54,6 @@ export const TASK_STATUS_META: Record<
     badge: "bg-slate-100 text-slate-600 ring-slate-200",
     dot: "bg-slate-400",
   },
-  queued: {
-    label: "排队中",
-    badge: "bg-amber-50 text-amber-700 ring-amber-200",
-    dot: "bg-amber-500",
-  },
   running: {
     label: "执行中",
     badge: "bg-blue-50 text-blue-700 ring-blue-200",

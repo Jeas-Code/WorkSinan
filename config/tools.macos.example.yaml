@@ -9,6 +9,9 @@
 #   {prompt}          任务提示词
 #   {output_dir}      本次任务的产物目录 outputs/<task_id>/
 #   {workspace_root}  当前工作区根目录
+#   {work_dir}        任务关联的本地工作目录（未指定时回退为产物目录）
+# 指定本地工作目录后，CLI 工具会以该目录为工作根目录运行，可直接修改项目文件；
+# 产物仍写入 {output_dir}，因此 CLI 参数里通常需要把产物目录加入可写范围（如 --add-dir）。
 #
 # 路径提示：
 #   - GUI 程序的可执行文件位于 /Applications/<名称>.app/Contents/MacOS/<二进制名>
@@ -31,9 +34,10 @@ tools:
     name: "Codex CLI"
     mode: "cli"
     executable: "codex"
-    args_template: ["exec", "--full-auto", "{prompt}"]
+    args_template: ["exec", "--full-auto", "--add-dir", "{output_dir}", "{prompt}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
+    usage_aggregate: "sum"
     quota:
       type: "window_limit"
       max_requests_per_5h: 50
@@ -43,9 +47,10 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{prompt}", "--output-format", "stream-json"]
+    args_template: ["-p", "{prompt}", "--output-format", "stream-json", "--add-dir", "{output_dir}"]
     context_file: "CLAUDE.md"
     mcp_enabled: true
+    usage_format: "json"
     quota:
       type: "token_billing"
       monthly_budget_usd: 100.0
@@ -69,7 +74,7 @@ tools:
     mode: "desktop"
     # 安装到其他位置时请同步修改
     executable: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
-    args_template: ["{output_dir}"]
+    args_template: ["{work_dir}"]
     context_file: "GEMINI.md"
     mcp_enabled: true
 
@@ -95,7 +100,7 @@ tools:
     mode: "desktop"
     # 国际版通常为 /Applications/Trae.app/Contents/MacOS/Trae
     executable: "/Applications/Trae CN.app/Contents/MacOS/Trae CN"
-    args_template: ["{output_dir}"]
+    args_template: ["{work_dir}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
 

@@ -22,6 +22,7 @@ use crate::config::ConfigBundle;
 use crate::db::{Document, QuotaLog, Task};
 use crate::mcp::{McpShared, McpStatus};
 use crate::runner::{EventSink, RunningProc};
+use crate::scheduler::SchedulerStatus;
 
 // ------------------------------------------------------------------ 事件出口
 
@@ -55,9 +56,7 @@ impl EventSink for AppSink {
     }
 
     fn output_changed(&self, task_id: &str) {
-        let _ = self
-            .app
-            .emit("task-output", json!({ "taskId": task_id }));
+        let _ = self.app.emit("task-output", json!({ "taskId": task_id }));
     }
 
     fn clipboard(&self, text: &str) {
@@ -75,6 +74,7 @@ pub struct AppState {
     watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
     mcp_status: Arc<Mutex<McpStatus>>,
     mcp_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    scheduler_status: Arc<Mutex<SchedulerStatus>>,
 }
 
 // ------------------------------------------------------------------ DTO
@@ -135,7 +135,9 @@ struct ToolQuotaDto {
     input_tokens_month: i64,
     output_tokens_month: i64,
     cost_month: f64,
+    unknown_logs_month: i64,
     warn_threshold: f64,
+    usage_aggregate: String,
 }
 
 #[derive(Serialize)]
@@ -175,6 +177,8 @@ struct NewTaskDto {
     context_doc_ids: Option<Vec<String>>,
     assigned_tool: Option<String>,
     auto_run: Option<bool>,
+    tags: Option<Vec<String>>,
+    work_dir: Option<String>,
 }
 
 // ------------------------------------------------------------------ 辅助
@@ -233,11 +237,13 @@ fn append_app_log(root: &Path, message: &str) {
     let dir = root.join("logs");
     let _ = fs::create_dir_all(&dir);
     let line = format!("[{}] {}\n", db::now_string(), message);
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("app.log"))
-    {
+    let path = dir.join("app.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let _ = fs::rename(&path, dir.join("app.log.1"));
+        }
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         use std::io::Write;
         let _ = file.write_all(line.as_bytes());
     }
@@ -248,8 +254,8 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let quit = MenuItem::with_id(app, "quit", "退出 WorkSinan", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let menu = Menu::with_items(app, &[&show, &quit])
-        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let menu =
+        Menu::with_items(app, &[&show, &quit]).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
         .map_err(|e| format!("加载托盘图标失败: {e}"))?;
 
@@ -333,8 +339,32 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     let port = bundle.tools.mcp_server.port;
 
     let db_path = root.join("data").join("work_assistant.db");
-    let conn = db::init(&db_path)?;
+    let conn = match db::init(&db_path) {
+        Ok(conn) => conn,
+        Err(e) => {
+            append_app_log(&root, &format!("[startup] 数据库初始化失败: {e}"));
+            // 启动阶段失败时用原生对话框提示，避免用户只看到闪退
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+            app.dialog()
+                .message(format!(
+                    "数据库初始化失败，工作区数据未被修改。\n\n{e}\n\n数据库位置：\n{}\n\n如需恢复，可使用同目录下的 .bak-时间戳 备份文件。",
+                    db_path.display()
+                ))
+                .title("WorkSinan 启动失败")
+                .kind(MessageDialogKind::Error)
+                .blocking_show();
+            return Err(e);
+        }
+    };
     workspace::sync_documents(&conn, &root)?;
+    if let Ok(count) = db::reset_interrupted_tasks(&conn) {
+        if count > 0 {
+            append_app_log(
+                &root,
+                &format!("[startup] 已复位 {count} 个上次异常退出遗留的执行中任务"),
+            );
+        }
+    }
 
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
@@ -348,6 +378,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
             started_at: None,
         })),
         mcp_shutdown: Arc::new(Mutex::new(None)),
+        scheduler_status: Arc::new(Mutex::new(SchedulerStatus::default())),
     };
     app.manage(state);
 
@@ -359,6 +390,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         state.db.clone(),
         state.config.clone(),
         state.running.clone(),
+        state.scheduler_status.clone(),
         Arc::new(AppSink { app: app.clone() }),
     );
     if let Err(e) = scheduler::start_meeting_watcher(
@@ -398,10 +430,16 @@ fn open_workspace_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 #[tauri::command]
 fn open_output_dir(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let target = PathBuf::from(path.trim());
-    if target.as_os_str().is_empty() {
+    let raw = PathBuf::from(path.trim());
+    if raw.as_os_str().is_empty() {
         return Err("产物目录为空".to_string());
     }
+    // 品牌升级前的产物目录自动映射到新工作区
+    let target = if raw.exists() {
+        raw
+    } else {
+        legacy_output_fallback(&raw)
+    };
     if !target.exists() {
         return Err(format!("产物目录不存在: {}", target.display()));
     }
@@ -410,8 +448,42 @@ fn open_output_dir(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| format!("打开产物目录失败: {e}"))
 }
 
+fn legacy_output_fallback(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    for (from, to) in [
+        ("\\WorkAssistant\\", "\\WorkSinan\\"),
+        ("/WorkAssistant/", "/WorkSinan/"),
+    ] {
+        if text.contains(from) {
+            let candidate = PathBuf::from(text.replace(from, to));
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 品牌升级后数据库里的旧产物路径可能已失效，读取前做一次映射
+fn resolve_task_output(mut task: Task) -> Task {
+    if let Some(dir) = task.output_dir.clone() {
+        let path = PathBuf::from(&dir);
+        if !path.exists() {
+            let fallback = legacy_output_fallback(&path);
+            if fallback.exists() {
+                task.output_dir = Some(fallback.to_string_lossy().to_string());
+            }
+        }
+    }
+    task
+}
+
 #[tauri::command]
-fn open_document(app: AppHandle, state: State<'_, AppState>, rel_path: String) -> Result<(), String> {
+fn open_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let root = state
         .config
@@ -437,10 +509,7 @@ fn list_documents(
 }
 
 #[tauri::command]
-fn read_document_content(
-    state: State<'_, AppState>,
-    rel_path: String,
-) -> Result<String, String> {
+fn read_document_content(state: State<'_, AppState>, rel_path: String) -> Result<String, String> {
     let root = state
         .config
         .read()
@@ -464,12 +533,11 @@ fn create_document(
         .map_err(|_| "读取配置失败".to_string())?
         .workspace_root
         .clone();
-    let rel_path =
-        workspace::create_document(&root, &doc_type, &title, &tags.unwrap_or_default())?;
+    let rel_path = workspace::create_document(&root, &doc_type, &title, &tags.unwrap_or_default())?;
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     workspace::sync_documents(&conn, &root)?;
-    let doc = db::get_document_by_rel(&conn, &rel_path)?
-        .ok_or_else(|| "文档索引创建失败".to_string())?;
+    let doc =
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引创建失败".to_string())?;
     let _ = app.emit("documents-changed", json!({}));
     Ok(doc)
 }
@@ -487,11 +555,119 @@ fn save_document(
         .map_err(|_| "读取配置失败".to_string())?
         .workspace_root
         .clone();
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        // 覆盖前把旧内容存成历史版本，列表页才能回滚到上一版
+        if let Some(doc) = db::get_document_by_rel(&conn, &rel_path)? {
+            if let Ok(previous) = workspace::read_document(&root, &rel_path) {
+                if previous != content {
+                    let _ = db::record_document_version(&conn, &doc.id, &rel_path, &previous);
+                }
+            }
+        }
+    }
     workspace::save_document(&root, &rel_path, &content)?;
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     workspace::sync_documents(&conn, &root)?;
-    let doc = db::get_document_by_rel(&conn, &rel_path)?
-        .ok_or_else(|| "文档索引更新失败".to_string())?;
+    let doc =
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?;
+    let _ = app.emit("documents-changed", json!({}));
+    Ok(doc)
+}
+
+#[tauri::command]
+fn rename_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+    title: String,
+) -> Result<Document, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let new_rel = workspace::rename_document(&root, &rel_path, &title)?;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    workspace::sync_documents(&conn, &root)?;
+    let doc = db::get_document_by_rel(&conn, &new_rel)
+        .or_else(|_| db::get_document_by_rel(&conn, &rel_path))?
+        .ok_or_else(|| "重命名后文档索引更新失败".to_string())?;
+    let _ = app.emit("documents-changed", json!({}));
+    Ok(doc)
+}
+
+#[tauri::command]
+fn update_document_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+    tags: Vec<String>,
+) -> Result<Document, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    workspace::update_document_tags(&root, &rel_path, &tags)?;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    workspace::sync_documents(&conn, &root)?;
+    let doc =
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?;
+    let _ = app.emit("documents-changed", json!({}));
+    Ok(doc)
+}
+
+#[tauri::command]
+fn list_document_versions(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<Vec<db::DocumentVersion>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::list_document_versions(&conn, &rel_path)
+}
+
+#[tauri::command]
+fn read_document_version(state: State<'_, AppState>, version_id: i64) -> Result<String, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::read_document_version(&conn, version_id)?
+        .ok_or_else(|| "历史版本不存在（可能已被清理）".to_string())
+}
+
+#[tauri::command]
+fn restore_document_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+    version_id: i64,
+) -> Result<Document, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let content = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::read_document_version(&conn, version_id)?
+            .ok_or_else(|| "历史版本不存在（可能已被清理）".to_string())?
+    };
+    // 回滚前同样把当前内容存为历史，误点是可撤销的
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if let Some(doc) = db::get_document_by_rel(&conn, &rel_path)? {
+            if let Ok(current) = workspace::read_document(&root, &rel_path) {
+                let _ = db::record_document_version(&conn, &doc.id, &rel_path, &current);
+            }
+        }
+    }
+    workspace::save_document(&root, &rel_path, &content)?;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    workspace::sync_documents(&conn, &root)?;
+    let doc =
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?;
     let _ = app.emit("documents-changed", json!({}));
     Ok(doc)
 }
@@ -516,10 +692,7 @@ fn delete_document(
 }
 
 #[tauri::command]
-fn rescan_documents(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<Document>, String> {
+fn rescan_documents(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<Document>, String> {
     let root = state
         .config
         .read()
@@ -556,6 +729,36 @@ fn extract_todos(
 
 // ------------------------------------------------------------------ 命令：任务
 
+/// 任务可选的本地工作目录。落库前做存在性校验并统一成规范路径，
+/// 否则同一个目录会因为 `C:\a` / `C:\a\` / 大小写不同而分成多个分类。
+fn normalize_work_dir(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(trimmed);
+    let meta = fs::metadata(&path).map_err(|_| format!("本地工作目录不存在：{trimmed}"))?;
+    if !meta.is_dir() {
+        return Err(format!("本地工作目录不是文件夹：{trimmed}"));
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("读取本地工作目录失败：{e}"))?;
+    // Windows 的 canonicalize 会带 \\?\ 前缀，直接展示给用户很别扭
+    let text = canon.to_string_lossy().to_string();
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    Ok(Some(text))
+}
+
 fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
     let title = input.title.trim().to_string();
     if title.is_empty() {
@@ -575,19 +778,38 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
     doc_ids.retain(|id| !id.trim().is_empty());
     doc_ids.sort();
     doc_ids.dedup();
-    Ok(Task::new(
+    let tags = db::normalize_tags(&input.tags.unwrap_or_default())?;
+    let mut task = Task::new(
         title,
         input.description.unwrap_or_default().trim().to_string(),
         assigned_tool,
         input.auto_run.unwrap_or(false),
         doc_ids,
-    ))
+    );
+    task.tags = tags;
+    task.work_dir = normalize_work_dir(input.work_dir)?;
+    Ok(task)
 }
 
 #[tauri::command]
-fn list_tasks(state: State<'_, AppState>, limit: Option<i64>) -> Result<Vec<Task>, String> {
+fn list_tasks(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    keyword: Option<String>,
+    status: Option<String>,
+    work_dir: Option<String>,
+) -> Result<db::TaskPage, String> {
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    db::list_tasks(&conn, limit.unwrap_or(300).clamp(1, 1000))
+    let status = status.filter(|s| !s.trim().is_empty() && s != "all");
+    db::search_tasks(
+        &conn,
+        keyword.as_deref(),
+        status.as_deref(),
+        work_dir.as_deref(),
+        limit.unwrap_or(100),
+        offset.unwrap_or(0),
+    )
 }
 
 #[tauri::command]
@@ -601,7 +823,10 @@ fn create_task(
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         db::insert_task(&conn, &task)?;
     }
-    let _ = app.emit("tasks-changed", json!({ "reason": "created", "taskId": task.id }));
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "created", "taskId": task.id }),
+    );
     Ok(task)
 }
 
@@ -632,39 +857,269 @@ fn create_tasks_from_todos(
 }
 
 #[tauri::command]
-fn update_task_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    status: String,
-) -> Result<(), String> {
-    const ALLOWED: [&str; 6] = ["todo", "queued", "running", "waiting_review", "done", "failed"];
-    if !ALLOWED.contains(&status.as_str()) {
-        return Err(format!("非法任务状态: {status}"));
-    }
+fn delete_task(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let progress = if status == "done" {
-            Some(100)
-        } else if status == "todo" {
-            Some(0)
-        } else {
-            None
-        };
-        db::set_task_status(&conn, &id, &status, progress)?;
+        let task = db::get_task(&conn, &id)?
+            .ok_or_else(|| "任务不存在".to_string())
+            .map(resolve_task_output)?;
+        if state
+            .running
+            .lock()
+            .map(|m| m.contains_key(&id))
+            .unwrap_or(false)
+        {
+            return Err("任务正在执行，请先中止再删除".to_string());
+        }
+        let dir = runner::artifact_dir(&root, &task);
+        if dir.exists() {
+            let label = format!("task-{}", &task.id[..task.id.len().min(8)]);
+            if let Err(e) = workspace::move_to_trash(&root, &dir, &label) {
+                append_app_log(&root, &format!("任务 {} 产物移入回收站失败: {e}", task.id));
+            }
+        }
+        db::delete_task(&conn, &id)?;
     }
-    let _ = app.emit("tasks-changed", json!({ "reason": "status", "taskId": id }));
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "deleted", "taskId": id }),
+    );
     Ok(())
 }
 
 #[tauri::command]
-fn delete_task(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+fn update_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    input: NewTaskDto,
+) -> Result<Task, String> {
+    let existing = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?
+    };
+    if existing.status == "running" {
+        return Err("任务正在执行，无法编辑".to_string());
+    }
+    let mut updated = make_task(&state, input)?;
+    updated.id = existing.id.clone();
+    updated.status = existing.status.clone();
+    updated.output_dir = existing.output_dir.clone();
+    updated.progress = existing.progress;
+    // 审核结论只对「当时那一版任务内容」有效：被驳回的任务（review_note 记录驳回原因）
+    // 一旦被用户改写，旧原因已经过时，必须清空，否则列表会一直挂着上一轮的驳回提示。
+    updated.review_note = None;
+    updated.reviewed_at = None;
+    updated.created_at = existing.created_at.clone();
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::delete_task(&conn, &id)?;
+        db::update_task(&conn, &updated)?;
     }
-    let _ = app.emit("tasks-changed", json!({ "reason": "deleted", "taskId": id }));
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "updated", "taskId": updated.id }),
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+fn list_tags(state: State<'_, AppState>) -> Result<Vec<db::TagInfo>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::list_tags(&conn)
+}
+
+#[tauri::command]
+fn create_tag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<db::TagInfo, String> {
+    let tag = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::create_tag(&conn, &name)?
+    };
+    let _ = app.emit("tags-changed", json!({ "reason": "created" }));
+    Ok(tag)
+}
+
+/// 删除标签会同时把它从所有任务上摘掉，返回受影响的任务数
+#[tauri::command]
+fn delete_tag(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<i64, String> {
+    let touched = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::delete_tag(&conn, &name)?
+    };
+    let _ = app.emit("tags-changed", json!({ "reason": "deleted" }));
+    if touched > 0 {
+        let _ = app.emit("tasks-changed", json!({ "reason": "tags-deleted" }));
+    }
+    Ok(touched)
+}
+
+#[tauri::command]
+fn list_task_runs(state: State<'_, AppState>, id: String) -> Result<Vec<db::TaskRun>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::list_task_runs(&conn, &id)
+}
+
+#[tauri::command]
+fn list_task_artifacts(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<runner::ArtifactListing, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+    runner::list_artifacts(&root, &resolve_task_output(task))
+}
+
+#[tauri::command]
+fn read_task_artifact(
+    state: State<'_, AppState>,
+    id: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+    runner::read_artifact(&root, &resolve_task_output(task), &rel_path)
+}
+
+#[tauri::command]
+fn review_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    approved: bool,
+    note: Option<String>,
+) -> Result<(), String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let note = note.unwrap_or_default().trim().to_string();
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        if task.status != "waiting_review" {
+            return Err(format!("任务状态为 {}，当前不可审核", task.status));
+        }
+        db::apply_review(&conn, &id, approved, &note)?;
+        let task = resolve_task_output(task);
+        let dir = runner::artifact_dir(&root, &task);
+        let _ = fs::create_dir_all(&dir);
+        let content = format!(
+            "# 任务审核\n\n- 结论：{}\n- 审核时间：{}\n- 备注：{}\n",
+            if approved { "通过" } else { "打回" },
+            db::now_string(),
+            if note.is_empty() {
+                "（无）"
+            } else {
+                note.as_str()
+            }
+        );
+        let _ = fs::write(dir.join("REVIEW.md"), content);
+    }
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": if approved { "approved" } else { "rejected" }, "taskId": id }),
+    );
     Ok(())
+}
+
+#[tauri::command]
+fn search_documents(
+    state: State<'_, AppState>,
+    keyword: String,
+    doc_type: Option<String>,
+) -> Result<Vec<db::DocumentHit>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::search_documents(&conn, &keyword, doc_type.as_deref())
+}
+
+#[tauri::command]
+fn get_scheduler_status(state: State<'_, AppState>) -> SchedulerStatus {
+    state
+        .scheduler_status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn list_trash(state: State<'_, AppState>) -> Result<Vec<workspace::TrashItem>, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    workspace::list_trash(&root)
+}
+
+#[tauri::command]
+fn restore_trash_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<String, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let dest = workspace::restore_trash_item(&root, &name)?;
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let _ = workspace::sync_documents(&conn, &root);
+    }
+    let _ = app.emit("documents-changed", json!({}));
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn empty_trash(state: State<'_, AppState>) -> Result<usize, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    workspace::empty_trash(&root)
+}
+
+#[tauri::command]
+fn open_trash_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .join("trash");
+    fs::create_dir_all(&root).map_err(|e| format!("创建回收站目录失败: {e}"))?;
+    app.opener()
+        .open_path(root.to_string_lossy().to_string(), None::<String>)
+        .map_err(|e| format!("打开回收站失败: {e}"))
 }
 
 #[tauri::command]
@@ -690,8 +1145,35 @@ async fn dispatch_task(
 
 #[tauri::command]
 fn abort_task(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    runner::abort_task(&state.running, &id)?;
+    runner::abort_task(&state.db, &state.running, &id)?;
     let _ = app.emit("tasks-changed", json!({ "reason": "abort", "taskId": id }));
+    Ok(())
+}
+
+#[tauri::command]
+fn complete_desktop_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    summary: Option<String>,
+) -> Result<(), String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    runner::complete_desktop_task(
+        &state.db,
+        &state.running,
+        &root,
+        &id,
+        &summary.unwrap_or_default(),
+    )?;
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "desktop-complete", "taskId": id }),
+    );
     Ok(())
 }
 
@@ -705,7 +1187,7 @@ fn get_task_log(state: State<'_, AppState>, id: String) -> Result<String, String
         .clone();
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
-    Ok(runner::read_task_log(&root, &task))
+    Ok(runner::read_task_log(&root, &resolve_task_output(task)))
 }
 
 // ------------------------------------------------------------------ 命令：额度与监控
@@ -723,6 +1205,14 @@ fn quota_overview(state: &AppState) -> Result<Vec<ToolQuotaDto>, String> {
         };
         let summary = db::quota_summary(&conn, &key)?;
         let check = db::evaluate_quota(&conn, &key, tool)?;
+        let message = if summary.unknown_logs_month > 0 {
+            format!(
+                "{}（本月 {} 次执行未取到用量）",
+                check.message, summary.unknown_logs_month
+            )
+        } else {
+            check.message
+        };
         result.push(ToolQuotaDto {
             key: key.clone(),
             name: tool.name.clone(),
@@ -730,18 +1220,19 @@ fn quota_overview(state: &AppState) -> Result<Vec<ToolQuotaDto>, String> {
             quota_type: tool.quota.as_ref().map(|q| q.quota_type.clone()),
             level: check.level,
             ratio: check.ratio,
-            message: check.message,
+            message,
             calls_5h: summary.calls_5h,
             calls_today: summary.calls_today,
             calls_month: summary.calls_month,
             input_tokens_month: summary.input_tokens_month,
             output_tokens_month: summary.output_tokens_month,
             cost_month: summary.cost_month,
-            warn_threshold: tool
-                .quota
-                .as_ref()
-                .map(|q| q.warn_threshold)
-                .unwrap_or(0.8),
+            unknown_logs_month: summary.unknown_logs_month,
+            warn_threshold: tool.quota.as_ref().map(|q| q.warn_threshold).unwrap_or(0.8),
+            usage_aggregate: tool
+                .usage_aggregate
+                .clone()
+                .unwrap_or_else(|| "last".to_string()),
         });
     }
     Ok(result)
@@ -771,6 +1262,46 @@ fn list_quota_logs(
 ) -> Result<Vec<QuotaLog>, String> {
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     db::list_quota_logs(&conn, limit.unwrap_or(100).clamp(1, 1000))
+}
+
+/// 人工校准额度流水：写入一条 request_count=0、usage_source=manual 的记录
+#[tauri::command]
+fn adjust_quota_usage(
+    state: State<'_, AppState>,
+    tool_key: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_usd: f64,
+) -> Result<Vec<ToolQuotaDto>, String> {
+    if input_tokens < 0 || output_tokens < 0 || cost_usd < 0.0 {
+        return Err("校准数值不能为负数".to_string());
+    }
+    if input_tokens == 0 && output_tokens == 0 && cost_usd == 0.0 {
+        return Err("请至少填写一项校准数值".to_string());
+    }
+    {
+        let bundle = state
+            .config
+            .read()
+            .map_err(|_| "读取配置失败".to_string())?;
+        if !bundle.tools.tools.contains_key(&tool_key) {
+            return Err(format!("工具配置不存在: {tool_key}"));
+        }
+    }
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::add_quota_log(
+            &conn,
+            &tool_key,
+            None,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            0,
+            "manual",
+        )?;
+    }
+    quota_overview(&state)
 }
 
 async fn resolve_executable_path(executable: &str) -> Option<String> {
@@ -898,10 +1429,7 @@ async fn save_tools_yaml_text(
     let new_host = config::sanitize_mcp_host(&bundle.tools.mcp_server.host);
     let new_port = bundle.tools.mcp_server.port;
     {
-        let mut guard = state
-            .config
-            .write()
-            .map_err(|_| "配置不可用".to_string())?;
+        let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
         *guard = bundle;
     }
     if old_host != new_host || old_port != new_port {
@@ -923,13 +1451,9 @@ fn update_scheduler_settings(
         .map_err(|_| "读取配置失败".to_string())?
         .workspace_root
         .clone();
-    let bundle =
-        config::update_scheduler(&root, enabled, interval_seconds, max_concurrency)?;
+    let bundle = config::update_scheduler(&root, enabled, interval_seconds, max_concurrency)?;
     {
-        let mut guard = state
-            .config
-            .write()
-            .map_err(|_| "配置不可用".to_string())?;
+        let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
         *guard = bundle;
     }
     build_bootstrap(&state)
@@ -959,6 +1483,7 @@ async fn set_workspace(
     let db_path = new_root.join("data").join("work_assistant.db");
     let new_conn = db::init(&db_path)?;
     workspace::sync_documents(&new_conn, &new_root)?;
+    let _ = db::reset_interrupted_tasks(&new_conn);
     config::save_client_workspace(&new_root)?;
 
     {
@@ -966,10 +1491,7 @@ async fn set_workspace(
         *guard = new_conn;
     }
     {
-        let mut guard = state
-            .config
-            .write()
-            .map_err(|_| "配置不可用".to_string())?;
+        let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
         *guard = bundle;
     }
 
@@ -985,6 +1507,34 @@ async fn set_workspace(
         json!({ "workspaceRoot": new_root.to_string_lossy() }),
     );
     build_bootstrap(&state)
+}
+
+// ------------------------------------------------------------------ 命令：启动行为
+
+#[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| format!("读取开机自启状态失败: {e}"))
+}
+
+#[tauri::command]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let manager = app.autolaunch();
+    if enabled {
+        manager
+            .enable()
+            .map_err(|e| format!("启用开机自启失败: {e}"))?;
+    } else {
+        manager
+            .disable()
+            .map_err(|e| format!("关闭开机自启失败: {e}"))?;
+    }
+    manager
+        .is_enabled()
+        .map_err(|e| format!("读取开机自启状态失败: {e}"))
 }
 
 // ------------------------------------------------------------------ 命令：MCP
@@ -1067,9 +1617,7 @@ fn mcp_client_candidates() -> Vec<(String, String, PathBuf)> {
         list.push((
             "claude_desktop".to_string(),
             "Claude Desktop".to_string(),
-            config_dir
-                .join("Claude")
-                .join("claude_desktop_config.json"),
+            config_dir.join("Claude").join("claude_desktop_config.json"),
         ));
     }
     if let Some(local_dir) = dirs::data_local_dir() {
@@ -1131,27 +1679,26 @@ fn write_mcp_config_file(state: State<'_, AppState>, path: String) -> Result<Str
     }
 
     let lower = target.to_string_lossy().to_lowercase();
-    let entry = if lower.contains("antigravity")
-        || lower.contains("windsurf")
-        || lower.contains(".gemini")
-    {
-        json!({ "serverUrl": url })
-    } else if lower.ends_with("claude_desktop_config.json") {
-        // Claude Desktop 的该配置文件只接受本机 stdio 命令，远端 HTTP 需经本地桥接
-        let root = state
-            .config
-            .read()
-            .map_err(|_| "读取配置失败".to_string())?
-            .workspace_root
-            .clone();
-        let bridge = root.join("config").join("mcp_stdio_bridge.js");
-        json!({
-            "command": node_executable(),
-            "args": [bridge.to_string_lossy().to_string(), url]
-        })
-    } else {
-        json!({ "url": url })
-    };
+    let entry =
+        if lower.contains("antigravity") || lower.contains("windsurf") || lower.contains(".gemini")
+        {
+            json!({ "serverUrl": url })
+        } else if lower.ends_with("claude_desktop_config.json") {
+            // Claude Desktop 的该配置文件只接受本机 stdio 命令，远端 HTTP 需经本地桥接
+            let root = state
+                .config
+                .read()
+                .map_err(|_| "读取配置失败".to_string())?
+                .workspace_root
+                .clone();
+            let bridge = root.join("config").join("mcp_stdio_bridge.js");
+            json!({
+                "command": node_executable(),
+                "args": [bridge.to_string_lossy().to_string(), url]
+            })
+        } else {
+            json!({ "url": url })
+        };
 
     {
         let obj = root.as_object_mut().expect("object checked");
@@ -1178,10 +1725,23 @@ fn write_mcp_config_file(state: State<'_, AppState>, path: String) -> Result<Str
 
 pub fn run() {
     tauri::Builder::default()
+        // 单实例：重复启动时聚焦已有窗口，避免两个调度器争抢同一个数据库和 MCP 端口
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             init_app(app.handle())?;
             Ok(())
@@ -1207,19 +1767,41 @@ pub fn run() {
             list_tasks,
             create_task,
             create_tasks_from_todos,
-            update_task_status,
+            update_task,
             delete_task,
+            list_tags,
+            create_tag,
+            delete_tag,
             dispatch_task,
             abort_task,
+            complete_desktop_task,
             get_task_log,
+            list_task_runs,
+            list_task_artifacts,
+            read_task_artifact,
+            review_task,
+            search_documents,
+            rename_document,
+            update_document_tags,
+            list_document_versions,
+            read_document_version,
+            restore_document_version,
+            get_scheduler_status,
+            list_trash,
+            restore_trash_item,
+            empty_trash,
+            open_trash_dir,
             get_quota_overview,
             reset_quota,
             list_quota_logs,
+            adjust_quota_usage,
             probe_tools,
             get_tools_yaml,
             save_tools_yaml_text,
             update_scheduler_settings,
             set_workspace,
+            get_autostart_enabled,
+            set_autostart_enabled,
             get_mcp_status,
             restart_mcp_server,
             mcp_config_snippet,

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
 use rusqlite::Connection;
+use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
@@ -13,12 +14,53 @@ use crate::db;
 use crate::runner::{self, EventSink, RunningProc};
 use crate::workspace;
 
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerSkip {
+    pub task_id: String,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerStatus {
+    pub enabled: bool,
+    pub last_patrol_at: Option<String>,
+    pub scanned: usize,
+    pub dispatched: usize,
+    pub skipped: Vec<SchedulerSkip>,
+    pub next_run_at: Option<String>,
+}
+
+fn append_patrol_log(cfg: &Arc<RwLock<ConfigBundle>>, message: &str) {
+    let Ok(bundle) = cfg.read() else { return };
+    let dir = bundle.workspace_root.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let line = format!("[{}] {}\n", db::now_string(), message);
+    let path = dir.join("app.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("app.log.1"));
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 /// 主动工作引擎：定时巡检待办任务，在额度与并发允许时自动派发
 pub fn start_scheduler(
     app: AppHandle,
     db: Arc<Mutex<Connection>>,
     cfg: Arc<RwLock<ConfigBundle>>,
     running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    status: Arc<Mutex<SchedulerStatus>>,
     sink: Arc<dyn EventSink>,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -44,59 +86,115 @@ pub fn start_scheduler(
             };
 
             if enabled {
-                let candidates = {
-                    match db.lock() {
-                        Ok(conn) => match db::pending_tasks(&conn, 100) {
-                            Ok(tasks) => tasks
-                                .into_iter()
-                                .filter(|t| {
-                                    t.auto_run
-                                        && t.status == "todo"
-                                        && t.assigned_tool
-                                            .as_ref()
-                                            .map(|k| cli_tools.contains(k))
-                                            .unwrap_or(false)
-                                })
-                                .collect::<Vec<_>>(),
-                            Err(e) => {
-                                eprintln!("[scheduler] 读取待办失败: {e}");
-                                Vec::new()
-                            }
-                        },
-                        Err(_) => Vec::new(),
-                    }
+                let pending = match db.lock() {
+                    Ok(conn) => db::pending_tasks(&conn, 100).unwrap_or_default(),
+                    Err(_) => Vec::new(),
                 };
-
-                if !candidates.is_empty() {
-                    let active = running.lock().map(|m| m.len()).unwrap_or(max_concurrency);
-                    let mut started = 0usize;
-                    for task in candidates {
-                        if active + started >= max_concurrency {
-                            break;
-                        }
-                        let tool_key = task.assigned_tool.clone();
-                        match runner::dispatch(
-                            db.clone(),
-                            cfg.clone(),
-                            running.clone(),
-                            task.id.clone(),
-                            tool_key,
-                            sink.clone(),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                started += 1;
-                                let _ = app.emit(
-                                    "tasks-changed",
-                                    json!({ "reason": "auto-dispatch", "taskId": task.id }),
-                                );
-                            }
-                            Err(e) => {
-                                eprintln!("[scheduler] 任务 {} 自动派发跳过: {}", task.id, e);
-                            }
-                        }
+                let scanned = pending.len();
+                let mut skipped: Vec<SchedulerSkip> = Vec::new();
+                let mut candidates = Vec::new();
+                for task in pending {
+                    if !task.auto_run {
+                        continue;
                     }
+                    match task.assigned_tool.clone() {
+                        None => skipped.push(SchedulerSkip {
+                            task_id: task.id.clone(),
+                            title: task.title.clone(),
+                            reason: "未分配 AI 工具".to_string(),
+                        }),
+                        Some(key) if !cli_tools.contains(&key) => skipped.push(SchedulerSkip {
+                            task_id: task.id.clone(),
+                            title: task.title.clone(),
+                            reason: format!("工具 {key} 不是 CLI 模式或未在配置中启用"),
+                        }),
+                        Some(_) => candidates.push(task),
+                    }
+                }
+
+                let active = running.lock().map(|m| m.len()).unwrap_or(max_concurrency);
+                let mut slots = max_concurrency.saturating_sub(active);
+                let mut dispatched = 0usize;
+                for task in candidates {
+                    if slots == 0 {
+                        skipped.push(SchedulerSkip {
+                            task_id: task.id.clone(),
+                            title: task.title.clone(),
+                            reason: format!("并发已满（{}）", max_concurrency),
+                        });
+                        continue;
+                    }
+                    let tool_key = task.assigned_tool.clone();
+                    match runner::dispatch(
+                        db.clone(),
+                        cfg.clone(),
+                        running.clone(),
+                        task.id.clone(),
+                        tool_key,
+                        sink.clone(),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            dispatched += 1;
+                            slots -= 1;
+                            let _ = app.emit(
+                                "tasks-changed",
+                                json!({ "reason": "auto-dispatch", "taskId": task.id }),
+                            );
+                        }
+                        Err(e) => skipped.push(SchedulerSkip {
+                            task_id: task.id.clone(),
+                            title: task.title.clone(),
+                            reason: e,
+                        }),
+                    }
+                }
+
+                let next_run_at = (chrono::Local::now()
+                    + chrono::Duration::seconds(interval_seconds as i64))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+                if let Ok(mut guard) = status.lock() {
+                    // 只在有意义的状态变化时通知前端，避免每轮巡检无条件 emit
+                    let changed = !guard.enabled
+                        || guard.scanned != scanned
+                        || guard.dispatched != dispatched
+                        || guard.skipped != skipped;
+                    *guard = SchedulerStatus {
+                        enabled: true,
+                        last_patrol_at: Some(db::now_string()),
+                        scanned,
+                        dispatched,
+                        skipped: skipped.clone(),
+                        next_run_at: Some(next_run_at),
+                    };
+                    if changed {
+                        let _ = app.emit("scheduler-status", guard.clone());
+                    }
+                }
+                append_patrol_log(
+                    &cfg,
+                    &format!(
+                        "[scheduler] 巡检完成：待办 {scanned}，派发 {dispatched}，跳过 {}",
+                        skipped.len()
+                    ),
+                );
+                for skip in &skipped {
+                    append_patrol_log(
+                        &cfg,
+                        &format!(
+                            "[scheduler] 跳过任务 {}（{}）：{}",
+                            skip.task_id, skip.title, skip.reason
+                        ),
+                    );
+                }
+            } else if let Ok(mut guard) = status.lock() {
+                let changed = guard.enabled || guard.last_patrol_at.is_none();
+                guard.enabled = false;
+                guard.next_run_at = None;
+                if changed {
+                    let _ = app.emit("scheduler-status", guard.clone());
                 }
             }
 
@@ -161,7 +259,22 @@ pub fn start_meeting_watcher(
                     }
                     let _ = app.emit("documents-changed", json!({}));
                 }
-                Err(e) => eprintln!("[watcher] 同步会议文档失败: {e}"),
+                Err(e) => {
+                    let dir = root.join("logs");
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("app.log"))
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            file,
+                            "[{}] [watcher] 同步会议文档失败: {e}",
+                            db::now_string()
+                        );
+                    }
+                }
             }
         }
     });

@@ -52,11 +52,24 @@ async function main() {
     "- 读取派发上下文（AGENTS.md）",
     "- 模拟四步执行流程并输出实时日志",
     "- 写入产物文件 PRODUCT.md",
+    "- 写入完成摘要 RESULT.md",
     "- 汇报 token 用量与预估费用",
     "",
   ].join("\n");
   fs.writeFileSync(path.join(outputDir, "PRODUCT.md"), product, "utf8");
   log("产物已写入 PRODUCT.md");
+
+  const result = [
+    "# 任务完成摘要",
+    "",
+    "本任务由内置链路测试 Agent 执行，已完成上下文读取、过程日志输出与产物落盘，",
+    "用于验证任务派发、日志流、产物审核与额度统计的完整链路。",
+    "",
+    `完成时间：${now}`,
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(outputDir, "RESULT.md"), result, "utf8");
+  log("完成摘要已写入 RESULT.md");
 
   const usage = {
     event: "usage",

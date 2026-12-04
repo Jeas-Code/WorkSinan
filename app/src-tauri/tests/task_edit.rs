@@ -1,0 +1,84 @@
+use std::path::Path;
+
+use worksinan_lib::db::{self, Task};
+
+fn sample_task() -> Task {
+    Task {
+        id: "task-edit-1".to_string(),
+        title: "原始需求".to_string(),
+        description: "描述".to_string(),
+        status: "todo".to_string(),
+        assigned_tool: Some("claude".to_string()),
+        auto_run: false,
+        context_doc_ids: Vec::new(),
+        tags: Vec::new(),
+        work_dir: None,
+        output_dir: None,
+        progress: 0,
+        review_note: None,
+        reviewed_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+/// 被驳回的任务改写后，旧的驳回原因必须清空，否则列表会一直显示上一轮的审核结论。
+#[test]
+fn editing_rejected_task_clears_review_state() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let conn = db::init(&dir.path().join("work_assistant.db")).expect("初始化数据库");
+
+    db::insert_task(&conn, &sample_task()).expect("写入任务");
+    db::apply_review(&conn, "task-edit-1", false, "缺少数据来源").expect("写入驳回结论");
+
+    let rejected = db::get_task(&conn, "task-edit-1")
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(rejected.status, "todo");
+    assert_eq!(rejected.review_note.as_deref(), Some("缺少数据来源"));
+
+    let mut edited = rejected.clone();
+    edited.title = "补充数据来源后的需求".to_string();
+    db::update_task(&conn, &edited).expect("更新任务");
+
+    let stored = db::get_task(&conn, "task-edit-1")
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(stored.title, "补充数据来源后的需求");
+    assert!(stored.review_note.is_none(), "编辑后不应保留旧的驳回原因");
+    assert!(stored.reviewed_at.is_none(), "编辑后审核时间也应清空");
+    // 编辑不改变生命周期状态，任务仍留在待执行队列里
+    assert_eq!(stored.status, "todo");
+}
+
+/// 编辑只应影响内容与审核字段，创建时间、产物目录等身份信息保持原样。
+#[test]
+fn editing_task_preserves_identity_fields() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let conn = db::init(&dir.path().join("work_assistant.db")).expect("初始化数据库");
+
+    let mut task = sample_task();
+    task.output_dir = Some(
+        Path::new("outputs")
+            .join("task-edit-1")
+            .to_string_lossy()
+            .to_string(),
+    );
+    db::insert_task(&conn, &task).expect("写入任务");
+    let original = db::get_task(&conn, "task-edit-1")
+        .unwrap()
+        .expect("任务存在");
+
+    let mut edited = original.clone();
+    edited.title = "新标题".to_string();
+    edited.assigned_tool = Some("codex".to_string());
+    db::update_task(&conn, &edited).expect("更新任务");
+
+    let stored = db::get_task(&conn, "task-edit-1")
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(stored.id, original.id);
+    assert_eq!(stored.created_at, original.created_at);
+    assert_eq!(stored.output_dir, original.output_dir);
+    assert_eq!(stored.assigned_tool.as_deref(), Some("codex"));
+}

@@ -11,6 +11,7 @@ app/src-tauri/gen/
 data/
 logs/
 outputs/
+trash/
 .screenshots/
 config/tools.yaml
 
@@ -24,3 +25,7 @@ config/tools.yaml
 .idea/
 .DS_Store
 Thumbs.db
+
+# ---- 本地 Agent 记忆与临时日志 ----
+.workbuddy/
+*.log

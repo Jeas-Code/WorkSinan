@@ -7,6 +7,18 @@
 #   {prompt}          任务提示词
 #   {output_dir}      本次任务的产物目录 outputs/<task_id>/
 #   {workspace_root}  当前工作区根目录
+#   {work_dir}        任务关联的本地工作目录（未指定时回退为产物目录）
+# 指定本地工作目录后，CLI 工具会以该目录为工作根目录运行，可直接修改项目文件；
+# 产物仍写入 {output_dir}，因此 CLI 参数里通常需要把产物目录加入可写范围（如 --add-dir）。
+#
+# usage_format（可选）声明该工具 token/费用输出的格式：
+#   json  —— 只解析结构化 JSON 事件（如 Claude Code 的 --output-format stream-json）
+#   text  —— 只解析文本中的 input/output token、cost 等关键字
+#   留空  —— 自动识别（先 JSON 后文本）
+# usage_aggregate（可选）多轮输出的用量聚合方式：
+#   last —— 取最后一条累计值（默认，适用于 Claude Code 等输出累计量的工具）
+#   sum  —— 逐条累加（适用于 Codex 等每轮只输出增量的工具）
+# 无法解析时系统会在额度流水标记「未取到」，不会伪造 0 用量。
 
 # 当前工作区路径；留空或与客户端所选工作区一致。
 workspace_root: ""
@@ -28,8 +40,9 @@ tools:
     name: "Codex CLI"
     mode: "cli"
     executable: "codex"
-    args_template: ["exec", "--full-auto", "{prompt}"]
+    args_template: ["exec", "--full-auto", "--add-dir", "{output_dir}", "{prompt}"]
     context_file: "AGENTS.md"
+    usage_aggregate: "sum"
     quota:
       type: "window_limit"
       max_requests_per_5h: 50
@@ -39,8 +52,10 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{prompt}", "--output-format", "stream-json"]
+    args_template: ["-p", "{prompt}", "--output-format", "stream-json", "--add-dir", "{output_dir}"]
     context_file: "CLAUDE.md"
+    usage_format: "json"
+    usage_aggregate: "last"
     quota:
       type: "token_billing"
       monthly_budget_usd: 100.0
@@ -62,7 +77,7 @@ tools:
     name: "Antigravity IDE"
     mode: "desktop"
     executable: "antigravity"
-    args_template: ["{output_dir}"]
+    args_template: ["{work_dir}"]
     context_file: "GEMINI.md"
     mcp_enabled: true
 
@@ -92,7 +107,7 @@ tools:
     # Windows 示例: C:\Users\<用户名>\AppData\Local\Programs\Trae CN\Trae CN.exe
     # macOS 示例: /Applications/Trae CN.app/Contents/MacOS/Trae CN
     executable: "trae-cn"
-    args_template: ["{output_dir}"]
+    args_template: ["{work_dir}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
 

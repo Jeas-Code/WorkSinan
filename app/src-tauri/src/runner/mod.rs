@@ -972,8 +972,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let root = dir.path();
         fs::write(root.join("old.md"), "old").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Windows NTFS 文件时间戳按 ~15.6ms 系统时钟滴答更新，可能略滞后于 SystemTime::now()，
+        // 在 watch_begin 前后各留出大于一个时钟周期的间隔，避免边界偶发失败。
+        std::thread::sleep(std::time::Duration::from_millis(40));
         let watch_begin = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(40));
         fs::write(root.join("new.md"), "new").unwrap();
         fs::write(root.join("AGENTS.md"), "x").unwrap();
         fs::write(root.join("run.log"), "x").unwrap();

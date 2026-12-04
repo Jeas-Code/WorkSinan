@@ -5,13 +5,14 @@ REM ============================================================
 REM WorkSinan launcher
 REM
 REM WorkSinan is a Tauri v2 desktop app. You MUST use "tauri build"
-REM to package it. That runs beforeBuildCommand (builds the
-REM frontend) and embeds dist/ into the exe.
-REM Running "cargo build --release" alone compiles only Rust, the
-REM exe has no frontend, and the window shows ERR_CONNECTION_REFUSED.
+REM to package it: that runs beforeBuildCommand (builds frontend)
+REM and embeds dist/ into the exe.
+REM "cargo build --release" alone compiles only Rust, the exe has
+REM no frontend, and the window shows ERR_CONNECTION_REFUSED.
 REM
-REM This script: decide if rebuild needed -> tauri build ->
-REM verify embedded -> launch
+REM Usage:
+REM   start.bat           launch only (fast). Aborts if exe has no frontend.
+REM   start.bat /rebuild  rebuild via tauri build first, then launch.
 REM ============================================================
 
 cd /d "%~dp0"
@@ -19,17 +20,42 @@ set "APP_DIR=%~dp0app"
 set "EXE=%APP_DIR%\src-tauri\target\release\worksinan.exe"
 set "DIST=%APP_DIR%\dist\index.html"
 
-echo [1/4] Check build artifacts...
+if /i "%~1"=="/rebuild" goto do_build
 
-powershell -NoProfile -Command "$exe='%EXE%'; $dist='%DIST%'; $nm='%APP_DIR%\node_modules'; if(-not (Test-Path $exe)){ Write-Host '    exe missing'; exit 1 }; if(-not (Test-Path $dist)){ Write-Host '    dist missing'; exit 1 }; if(-not (Test-Path $nm)){ Write-Host '    node_modules missing'; exit 1 }; if((Get-Item $dist).LastWriteTime -gt (Get-Item $exe).LastWriteTime){ Write-Host '    dist newer than exe'; exit 1 }; Write-Host '    up to date'; exit 0"
-set "NEED_BUILD=%errorlevel%"
+REM ---------- launch only ----------
+if not exist "%EXE%" (
+    echo [ERROR] exe not found: %EXE%
+    echo         First run: start.bat /rebuild
+    pause
+    exit /b 1
+)
 
-if "%NEED_BUILD%"=="1" goto do_build
-echo [2/4] Skip build
-goto verify
+echo [1/2] Verify frontend is embedded...
+powershell -NoProfile -Command "$s=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('%EXE%')); if($s -match 'assets/index-[A-Za-z0-9_-]+\.js'){ Write-Host '    OK'; exit 0 } else { Write-Host '    FAIL: exe has no frontend'; exit 1 }"
+if not "%errorlevel%"=="0" (
+    echo.
+    echo   This exe was built without the frontend ^(cargo build^).
+    echo   Run:  start.bat /rebuild
+    echo.
+    pause
+    exit /b 1
+)
 
+echo [2/2] Launching...
+start "" "%EXE%"
+exit /b 0
+
+REM ---------- rebuild ----------
 :do_build
-echo [2/4] Running tauri build (frontend + exe)...
+echo [1/4] Stopping running instances...
+REM Windows locks the exe while it runs; linking then fails with
+REM "failed to remove file ... os error 5 (access denied)".
+powershell -NoProfile -Command "$p=Get-Process -Name worksinan -EA SilentlyContinue; if($p){ $p | Stop-Process -Force; Start-Sleep -Seconds 2; Write-Host '    stopped ' + ($p.Id -join ',') } else { Write-Host '    none running' }"
+
+echo [2/4] Frontend newer than exe? ^(informational^)
+if exist "%DIST%" if exist "%EXE%" powershell -NoProfile -Command "$d=(Get-Item '%DIST%').LastWriteTime; $e=(Get-Item '%EXE%').LastWriteTime; if($d -gt $e){ Write-Host '    yes - rebuilding' } else { Write-Host '    no - /rebuild forces a rebuild anyway' }"
+
+echo [3/4] Running tauri build...
 pushd "%APP_DIR%"
 call npx tauri build --no-bundle
 set "RC=%errorlevel%"
@@ -37,24 +63,18 @@ popd
 if not "%RC%"=="0" (
     echo.
     echo [ERROR] Build failed. See output above.
+    echo   If it says "failed to remove file ... os error 5",
+    echo   a worksinan.exe is still running - close it and retry.
     pause
     exit /b 1
 )
 
-:verify
-echo [3/4] Verify frontend is embedded...
-powershell -NoProfile -Command "if(-not (Test-Path '%EXE%')){ exit 1 }; $s=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('%EXE%')); if($s -match 'assets/index-[A-Za-z0-9_-]+\.js'){ Write-Host '    OK: frontend embedded'; exit 0 } else { Write-Host '    FAIL: no frontend in exe'; exit 1 }"
+echo [4/4] Verify and launch...
+powershell -NoProfile -Command "$s=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('%EXE%')); if($s -match 'assets/index-[A-Za-z0-9_-]+\.js'){ Write-Host '    OK'; exit 0 } else { Write-Host '    FAIL'; exit 1 }"
 if not "%errorlevel%"=="0" (
-    echo.
-    echo   The exe has no frontend resources.
-    echo   Do NOT use cargo build. Use: npx tauri build
-    echo.
+    echo [ERROR] Build produced an exe without frontend.
     pause
     exit /b 1
 )
-
-echo [4/4] Launching WorkSinan...
 start "" "%EXE%"
-echo Launched.
-
-endlocal
+exit /b 0

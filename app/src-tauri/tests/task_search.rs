@@ -76,7 +76,7 @@ fn keyword_with_wildcards_is_treated_literally() {
 }
 
 #[test]
-fn closed_filter_groups_done_and_failed() {
+fn closed_filter_only_matches_done_not_failed() {
     let dir = tempfile::tempdir().unwrap();
     let conn = db::init(&dir.path().join("data/t.sqlite")).unwrap();
     insert(&conn, "完成", "done", None);
@@ -85,7 +85,13 @@ fn closed_filter_groups_done_and_failed() {
     insert(&conn, "审核中", "waiting_review", None);
 
     let closed = db::search_tasks(&conn, None, Some("closed"), None, 50, 0).unwrap();
-    assert_eq!(closed.total, 2);
+    assert_eq!(closed.total, 1, "已结束只含已完成，失败不能混进来");
+    assert_eq!(closed.items[0].title, "完成");
+
+    let failed = db::search_tasks(&conn, None, Some("failed"), None, 50, 0).unwrap();
+    assert_eq!(failed.total, 1, "失败要能单独筛出来");
+    assert_eq!(failed.items[0].title, "失败");
+
     let review = db::search_tasks(&conn, None, Some("waiting_review"), None, 50, 0).unwrap();
     assert_eq!(review.total, 1);
     let all = db::search_tasks(&conn, None, None, None, 50, 0).unwrap();
@@ -136,7 +142,17 @@ fn status_counts_are_global_not_page_limited() {
     assert_eq!(page.items.len(), 5);
     assert_eq!(page.status_counts.all, 32);
     assert_eq!(page.status_counts.todo, 30);
-    assert_eq!(page.status_counts.closed, 2);
+    assert_eq!(page.status_counts.closed, 1, "已结束只数已完成");
+    assert_eq!(page.status_counts.failed, 1, "失败单独计数");
+    assert_eq!(
+        page.status_counts.todo
+            + page.status_counts.running
+            + page.status_counts.waiting_review
+            + page.status_counts.closed
+            + page.status_counts.failed,
+        page.status_counts.all,
+        "各状态之和必须等于全部"
+    );
 
     // 关键词过滤不应影响状态计数
     let filtered = db::search_tasks(&conn, Some("完成"), None, None, 5, 0).unwrap();

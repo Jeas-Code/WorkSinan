@@ -83,7 +83,10 @@ export interface TaskStatusCounts {
   todo: number;
   running: number;
   waiting_review: number;
+  /** 已完成（done），不含失败 */
   closed: number;
+  /** 执行失败（failed），独立计数 */
+  failed: number;
 }
 
 /** 按本地工作目录统计的任务数；path 为 null 表示未指定目录 */

@@ -1152,7 +1152,10 @@ pub struct StatusCounts {
     pub todo: i64,
     pub running: i64,
     pub waiting_review: i64,
+    /// 仅统计 `done`。失败是独立结局，不能并进已完成，否则用户会以为失败的活干完了。
     pub closed: i64,
+    /// 仅统计 `failed`，单独一个标签，便于快速捞出需要重跑的任务。
+    pub failed: i64,
 }
 
 /// 全量状态计数：标签上的数字必须是全库真实值，
@@ -1170,10 +1173,14 @@ pub fn task_status_counts(conn: &Connection) -> Result<StatusCounts, String> {
     for row in rows {
         let (status, count) = row.map_err(|e| e.to_string())?;
         counts.all += count;
+        // 逐个状态显式匹配：新增状态时不会被兜底分支悄悄算进「已完成」
         match status.as_str() {
             "todo" => counts.todo += count,
             "running" => counts.running += count,
             "waiting_review" => counts.waiting_review += count,
+            "failed" => counts.failed += count,
+            "done" => counts.closed += count,
+            // 历史库里可能残留未知状态，归入已结束以保证 all == 各项之和
             _ => counts.closed += count,
         }
     }
@@ -1225,7 +1232,8 @@ pub fn task_work_dir_counts(conn: &Connection) -> Result<Vec<WorkDirCount>, Stri
 }
 
 /// 分页 + 关键词 + 状态 + 工作目录过滤的任务列表。
-/// 关键词命中标题、描述、工具 key；`status = "closed"` 表示已完成或失败；
+/// 关键词命中标题、描述、工具 key；`status = "closed"` 只表示已完成（`done`），
+/// 失败的任务用 `status = "failed"` 单独筛选；
 /// `work_dir = "__none__"` 表示只看未指定目录的任务。
 pub fn search_tasks(
     conn: &Connection,
@@ -1251,7 +1259,7 @@ pub fn search_tasks(
 
     const WHERE_CLAUSE: &str = "
         WHERE (?1 IS NULL
-               OR (?1 = 'closed' AND status IN ('done','failed'))
+               OR (?1 = 'closed' AND status = 'done')
                OR status = ?1)
           AND (?2 IS NULL
                OR title LIKE ?2 ESCAPE '\\'

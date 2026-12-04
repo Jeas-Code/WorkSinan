@@ -3,6 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -250,16 +252,77 @@ fn quote_arg_unix(arg: &str) -> String {
     }
 }
 
+/// Windows 上把工具名解析为真实可执行文件路径。
+///
+/// Rust 的 `Command::new("codex")` 在 Windows 上不会按 PATHEXT 展开到 `codex.cmd`，
+/// 会直接报 "program not found"。这里用 `where` 解析出真实路径，
+/// 优先取 .exe，其次 .cmd/.bat。
+#[cfg(target_os = "windows")]
+fn resolve_executable(exe: &str) -> String {
+    let trimmed = exe.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    // 已是完整路径（含盘符或分隔符）就直接用
+    let p = Path::new(trimmed);
+    if p.is_file() || trimmed.contains('\\') || trimmed.contains('/') {
+        return trimmed.to_string();
+    }
+    let out = match std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(format!("where {trimmed}"))
+        .creation_flags(0x0800_0000)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return trimmed.to_string(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let candidates: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    // 优先 .exe，其次 .cmd/.bat，最后原样
+    for want in [".exe", ".cmd", ".bat"] {
+        if let Some(found) = candidates
+            .iter()
+            .find(|c| c.to_ascii_lowercase().ends_with(want))
+        {
+            return found.clone();
+        }
+    }
+    candidates.first().cloned().unwrap_or_else(|| trimmed.to_string())
+}
+
 fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand {
     #[cfg(target_os = "windows")]
     {
-        let mut line = quote_arg_windows(&tool.executable);
-        for arg in args {
-            line.push(' ');
-            line.push_str(&quote_arg_windows(arg));
+        // 背景：不要拼成一行交给 cmd /C 解析。
+        // 中文 Windows 的 cmd 默认代码页是 936(GBK)，而 Rust 传出的命令行是
+        // UTF-8 字节。经 cmd 解析时中文会先被按 GBK 解码成乱码，引号随之失效，
+        // prompt「你是 WorkSinan 派发的执行代理…」被按空格拆成多个参数，
+        // CLI 报 error: unexpected argument 'WorkSinan' found。
+        //
+        // 修法：先解析真实路径，再以参数数组直接传（不经 shell 重新解析）。
+        // 只有 npm 的 .cmd/.bat 包装脚本必须经 cmd，但同样逐参数传入、
+        // 不拼整行字符串。
+        let exe = resolve_executable(&tool.executable);
+        let lower = exe.to_ascii_lowercase();
+        let is_batch = lower.ends_with(".cmd") || lower.ends_with(".bat");
+
+        if is_batch {
+            let mut cmd = TokioCommand::new("cmd");
+            cmd.arg("/C").arg(&exe);
+            cmd.args(args);
+            cmd.creation_flags(0x0800_0000);
+            return cmd;
         }
-        let mut cmd = TokioCommand::new("cmd");
-        cmd.arg("/C").arg(line);
+
+        let mut cmd = TokioCommand::new(&exe);
+        cmd.args(args);
         cmd.creation_flags(0x0800_0000);
         cmd
     }
@@ -826,7 +889,16 @@ fn launch_desktop(
         .map(|a| substitute(a, vars))
         .collect();
 
-    let mut command = std::process::Command::new(&tool.executable);
+    let mut command = std::process::Command::new({
+        #[cfg(target_os = "windows")]
+        {
+            resolve_executable(&tool.executable)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            tool.executable.clone()
+        }
+    });
     let run_dir = task
         .work_dir
         .as_deref()
@@ -1510,8 +1582,9 @@ pub fn read_artifact(workspace_root: &Path, task: &Task, rel_path: &str) -> Resu
 pub fn shell_command(line: &str) -> TokioCommand {
     #[cfg(target_os = "windows")]
     {
+        // 同 build_cli_command：先切 UTF-8 代码页，避免中文参数被按 GBK 解码成乱码。
         let mut cmd = TokioCommand::new("cmd");
-        cmd.arg("/C").arg(line);
+        cmd.arg("/C").arg(format!("chcp 65001 >nul & {line}"));
         cmd.creation_flags(0x0800_0000);
         cmd
     }
@@ -1530,10 +1603,49 @@ pub fn shell_command(line: &str) -> TokioCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, list_artifacts, ARTIFACT_MAX_DEPTH};
+    use super::{base64_encode, list_artifacts, quote_arg_windows, ARTIFACT_MAX_DEPTH};
     use crate::db::Task;
     use std::fs;
     use std::path::PathBuf;
+
+    /// 中文和空格必须被整体加引号，否则会被命令行按空格拆成多个参数
+    #[test]
+    fn windows_quotes_args_containing_cjk_and_spaces() {
+        let prompt = "你是 WorkSinan 派发的执行代理。任务：测试";
+        let quoted = quote_arg_windows(prompt);
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'), "应整体加引号");
+        assert_eq!(&quoted[1..quoted.len() - 1], prompt, "引号内内容不应被改动");
+    }
+
+    /// 简单参数不应被加引号，避免 cmd 里多余引号干扰
+    #[test]
+    fn windows_leaves_plain_args_unquoted() {
+        assert_eq!(quote_arg_windows("--json"), "--json");
+        assert_eq!(quote_arg_windows("C:/a/b"), "C:/a/b");
+    }
+
+    /// 包含 cmd 特殊字符时必须加引号，防止命令注入或解析错乱
+    #[test]
+    fn windows_quotes_shell_special_chars() {
+        for s in ["a&b", "a|b", "a<b", "a>b", "a^b", "a(b)c"] {
+            let q = quote_arg_windows(s);
+            assert!(q.starts_with('"') && q.ends_with('"'), "{s} 应被加引号");
+        }
+    }
+
+    /// 工具名应能解析到真实可执行文件（npm 的 .cmd 包装脚本）
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_resolves_npm_wrapper_to_real_path() {
+        // 只验证"解析结果是一个真实存在的文件"，不依赖具体装了什么工具
+        for name in ["codex", "node"] {
+            let resolved = super::resolve_executable(name);
+            assert!(
+                std::path::Path::new(&resolved).is_file(),
+                "{name} 应解析为真实文件，实际得到 {resolved}"
+            );
+        }
+    }
 
     fn sample_task(output_dir: PathBuf) -> Task {
         Task {

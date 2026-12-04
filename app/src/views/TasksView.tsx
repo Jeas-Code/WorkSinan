@@ -65,14 +65,16 @@ interface Props {
   notify: (message: string, tone?: ToastTone) => void;
 }
 
-type FilterKey = "all" | "todo" | "running" | "waiting_review" | "closed";
+type FilterKey = "all" | "todo" | "running" | "waiting_review" | "closed" | "failed";
 
 const FILTERS: Array<{ key: FilterKey; label: string }> = [
   { key: "all", label: "全部" },
   { key: "todo", label: "待办" },
   { key: "running", label: "执行中" },
   { key: "waiting_review", label: "待审核" },
-  { key: "closed", label: "已结束" },
+  { key: "closed", label: "已完成" },
+  // 失败是独立结局，不能并进已完成，否则用户会以为这些任务已经干完了
+  { key: "failed", label: "失败" },
 ];
 
 type GroupKey = "date" | "tag" | "workdir" | "none";
@@ -221,6 +223,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
     running: 0,
     waiting_review: 0,
     closed: 0,
+    failed: 0,
   });
   // 每页条数固定：调大只会拖慢首屏，需要更多时用「加载更多」按页追加
   const pageSize = 50;
@@ -682,7 +685,12 @@ export default function TasksView({ bootstrap, notify }: Props) {
                 <span
                   className={cn(
                     "rounded-full px-1.5 py-0.5 text-[10px]",
-                    filter === item.key ? "bg-white/20" : "bg-slate-200/70 text-slate-500",
+                    filter === item.key
+                      ? "bg-white/20"
+                      : // 有失败时把角标染红，避免用户漏掉待重跑的任务
+                        item.key === "failed" && counts.failed > 0
+                        ? "bg-rose-100 text-rose-600"
+                        : "bg-slate-200/70 text-slate-500",
                   )}
                 >
                   {counts[item.key]}

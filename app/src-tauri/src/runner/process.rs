@@ -329,3 +329,53 @@ pub fn shell_command(line: &str) -> TokioCommand {
         cmd
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::quote_arg_windows;
+
+    /// 中文和空格必须被整体加引号，否则会被命令行按空格拆成多个参数
+    #[test]
+    fn windows_quotes_args_containing_cjk_and_spaces() {
+        let prompt = "你是 WorkSinan 派发的执行代理。任务：测试";
+        let quoted = quote_arg_windows(prompt);
+        assert!(
+            quoted.starts_with('"') && quoted.ends_with('"'),
+            "应整体加引号"
+        );
+        assert_eq!(&quoted[1..quoted.len() - 1], prompt, "引号内内容不应被改动");
+    }
+
+    /// 简单参数不应被加引号，避免 cmd 里多余引号干扰
+    #[test]
+    fn windows_leaves_plain_args_unquoted() {
+        assert_eq!(quote_arg_windows("--json"), "--json");
+        assert_eq!(quote_arg_windows("C:/a/b"), "C:/a/b");
+    }
+
+    /// 包含 cmd 特殊字符时必须加引号，防止命令注入或解析错乱
+    #[test]
+    fn windows_quotes_shell_special_chars() {
+        for s in ["a&b", "a|b", "a<b", "a>b", "a^b", "a(b)c"] {
+            let q = quote_arg_windows(s);
+            assert!(q.starts_with('"') && q.ends_with('"'), "{s} 应被加引号");
+        }
+    }
+
+    /// 工具名应能解析到真实可执行文件（npm 的 .cmd 包装脚本）
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_resolves_npm_wrapper_to_real_path() {
+        // node 是本项目（Tauri + npm）的构建前提，CI 与开发机都必然存在；
+        // codex 等 AI CLI 并非必装，不能作为测试前提（CI 上就因此失败过）。
+        let resolved = super::resolve_executable("node");
+        assert!(
+            std::path::Path::new(&resolved).is_file(),
+            "node 应解析为真实文件，实际得到 {resolved}"
+        );
+
+        // 找不到的命令原样返回，由系统在启动时报错，解析阶段不做兜底猜测
+        let missing = "worksinan-definitely-missing-tool";
+        assert_eq!(super::resolve_executable(missing), missing);
+    }
+}

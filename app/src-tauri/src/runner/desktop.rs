@@ -17,50 +17,56 @@ use super::process::find_macos_app;
 use super::process::resolve_executable;
 use super::{EventSink, RunKind, RunningProc};
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn launch_desktop(
-    task: &Task,
-    tool: &ToolDef,
-    tool_key: &str,
-    vars: &TemplateVars,
-    workspace_root: &Path,
-    out_dir: &Path,
-    log_path: &Path,
-    db_handle: &Arc<Mutex<Connection>>,
-    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
-    sink: &Arc<dyn EventSink>,
-) -> Result<(), String> {
+pub(crate) struct DesktopLaunchCtx<'a> {
+    pub(crate) task: &'a Task,
+    pub(crate) tool: &'a ToolDef,
+    pub(crate) tool_key: &'a str,
+    pub(crate) vars: &'a TemplateVars,
+    pub(crate) workspace_root: &'a Path,
+    pub(crate) out_dir: &'a Path,
+    pub(crate) log_path: &'a Path,
+    pub(crate) db_handle: &'a Arc<Mutex<Connection>>,
+    pub(crate) running: &'a Arc<Mutex<HashMap<String, RunningProc>>>,
+    pub(crate) sink: &'a Arc<dyn EventSink>,
+}
+
+fn build_desktop_command(tool: &ToolDef, args: &[String]) -> std::process::Command {
+    // macOS 的桌面应用通常只能通过 .app 包启动：按名字直接 spawn 会因找不到
+    // 可执行文件而报 os error 2，所以先匹配 .app，再用 open -a 唤起。
+    // 其余平台仍按可执行文件/命令名启动，并把名字解析成真实路径。
+    #[cfg(target_os = "macos")]
+    if let Some(app) = find_macos_app(&tool.executable) {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        cmd.arg("-a").arg(&app);
+        if !args.is_empty() {
+            cmd.arg("--args").args(args);
+        }
+        return cmd;
+    }
+    let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
+    cmd.args(args);
+    cmd
+}
+
+pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
+    let DesktopLaunchCtx {
+        task,
+        tool,
+        tool_key,
+        vars,
+        workspace_root,
+        out_dir,
+        log_path,
+        db_handle,
+        running,
+        sink,
+    } = ctx;
     let args: Vec<String> = tool
         .args_template
         .iter()
         .map(|a| substitute(a, vars))
         .collect();
-
-    // macOS 的桌面应用通常只能通过 .app 包启动：按名字直接 spawn 会因找不到
-    // 可执行文件而报 os error 2，所以先匹配 .app，再用 open -a 唤起。
-    // 其余平台仍按可执行文件/命令名启动，并把名字解析成真实路径。
-    #[cfg(target_os = "macos")]
-    let mut command = match find_macos_app(&tool.executable) {
-        Some(app) => {
-            let mut cmd = std::process::Command::new("/usr/bin/open");
-            cmd.arg("-a").arg(&app);
-            if !args.is_empty() {
-                cmd.arg("--args").args(&args);
-            }
-            cmd
-        }
-        None => {
-            let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
-            cmd.args(&args);
-            cmd
-        }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let mut command = {
-        let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
-        cmd.args(&args);
-        cmd
-    };
+    let mut command = build_desktop_command(tool, &args);
     let run_dir = task
         .work_dir
         .as_deref()
@@ -549,4 +555,55 @@ pub fn complete_desktop_task(
         map.remove(task_id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_new_artifact;
+    use std::fs;
+
+    /// 桌面产物监听只应把“监听开始后新写入的真实文件”算作产物；
+    /// 目录事件、脚手架文件、隐藏文件和启动前的历史文件都不能推进进度。
+    #[test]
+    fn artifact_detection_ignores_directory_scaffold_and_history() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let root = dir.path();
+        fs::write(root.join("old.md"), "old").unwrap();
+        // Windows NTFS 文件时间戳按 ~15.6ms 系统时钟滴答更新，可能略滞后于 SystemTime::now()，
+        // 在 watch_begin 前后各留出大于一个时钟周期的间隔，避免边界偶发失败。
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let watch_begin = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        fs::write(root.join("new.md"), "new").unwrap();
+        fs::write(root.join("AGENTS.md"), "x").unwrap();
+        fs::write(root.join("run.log"), "x").unwrap();
+        fs::write(root.join(".DS_Store"), "x").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+
+        assert!(!is_new_artifact(root, watch_begin), "监听目录本身不是产物");
+        assert!(
+            !is_new_artifact(&root.join("sub"), watch_begin),
+            "子目录不是产物"
+        );
+        assert!(
+            !is_new_artifact(&root.join("old.md"), watch_begin),
+            "启动前的历史文件不是产物"
+        );
+        assert!(
+            !is_new_artifact(&root.join("AGENTS.md"), watch_begin),
+            "上下文文件不是产物"
+        );
+        assert!(
+            !is_new_artifact(&root.join("run.log"), watch_begin),
+            "运行日志不是产物"
+        );
+        assert!(
+            !is_new_artifact(&root.join(".DS_Store"), watch_begin),
+            "隐藏文件不是产物"
+        );
+        assert!(
+            is_new_artifact(&root.join("new.md"), watch_begin),
+            "监听开始后写入的文件应算产物"
+        );
+    }
 }

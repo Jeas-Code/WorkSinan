@@ -16,6 +16,7 @@ import {
   SecondaryButton,
   Toggle,
 } from "../ui";
+import { useConfirm } from "../../lib/confirm";
 
 export function CreateDocModal({
   open,
@@ -318,6 +319,7 @@ export function VersionsModal({
   onRestore: (version: DocumentVersion) => Promise<void>;
   notify: (message: string, tone?: ToastTone) => void;
 }) {
+  const confirm = useConfirm();
   const [versions, setVersions] = useState<DocumentVersion[] | null>(null);
   const [preview, setPreview] = useState<{ id: number; text: string } | null>(null);
   const [restoring, setRestoring] = useState(0);
@@ -354,7 +356,12 @@ export function VersionsModal({
   };
 
   const restore = async (version: DocumentVersion) => {
-    if (!window.confirm(`确定恢复到 ${version.createdAt} 的版本吗？当前内容会先存为一份历史。`))
+    if (
+      !(await confirm({
+        title: "恢复历史版本",
+        message: `确定恢复到 ${version.createdAt} 的版本吗？当前内容会先存为一份历史。`,
+      }))
+    )
       return;
     setRestoring(version.id);
     try {

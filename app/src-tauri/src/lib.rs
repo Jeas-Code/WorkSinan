@@ -3,14 +3,14 @@ pub mod commands;
 pub mod config;
 pub mod db;
 pub mod import;
+pub mod logging;
 pub mod mcp;
 pub mod runner;
 pub mod scheduler;
 pub mod workspace;
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -94,23 +94,8 @@ pub struct AppState {
     pub(crate) watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
     pub(crate) mcp_status: Arc<Mutex<McpStatus>>,
     pub(crate) mcp_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub(crate) mcp_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub(crate) scheduler_status: Arc<Mutex<SchedulerStatus>>,
-}
-
-pub(crate) fn append_app_log(root: &Path, message: &str) {
-    let dir = root.join("logs");
-    let _ = fs::create_dir_all(&dir);
-    let line = format!("[{}] {}\n", db::now_string(), message);
-    let path = dir.join("app.log");
-    if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > 5 * 1024 * 1024 {
-            let _ = fs::rename(&path, dir.join("app.log.1"));
-        }
-    }
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        use std::io::Write;
-        let _ = file.write_all(line.as_bytes());
-    }
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), String> {
@@ -157,11 +142,12 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn launch_mcp(app: &AppHandle, state: &AppState) {
+fn launch_mcp(app: &AppHandle, state: &AppState) -> tokio::sync::oneshot::Receiver<()> {
     let (tx, mut rx) = tokio::sync::watch::channel(false);
     if let Ok(mut guard) = state.mcp_shutdown.lock() {
         *guard = Some(tx);
     }
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let shared = Arc::new(McpShared {
         db: state.db.clone(),
         cfg: state.config.clone(),
@@ -170,14 +156,23 @@ fn launch_mcp(app: &AppHandle, state: &AppState) {
     });
     let status = state.mcp_status.clone();
     let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        mcp::serve(shared, status.clone(), async move {
-            let _ = rx.changed().await;
-        })
+    let handle = tauri::async_runtime::spawn(async move {
+        mcp::serve_with_ready(
+            shared,
+            status.clone(),
+            async move {
+                let _ = rx.changed().await;
+            },
+            Some(ready_tx),
+        )
         .await;
         let snapshot = status.lock().map(|s| s.clone()).unwrap_or_default();
         let _ = app_handle.emit("mcp-status-changed", snapshot);
     });
+    if let Ok(mut guard) = state.mcp_task.lock() {
+        *guard = Some(handle);
+    }
+    ready_rx
 }
 
 pub(crate) async fn restart_mcp(app: &AppHandle, state: &AppState) -> Result<(), String> {
@@ -186,9 +181,16 @@ pub(crate) async fn restart_mcp(app: &AppHandle, state: &AppState) -> Result<(),
             let _ = tx.send(true);
         }
     }
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    launch_mcp(app, state);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let old_handle = state
+        .mcp_task
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(handle) = old_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+    let ready_rx = launch_mcp(app, state);
+    let _ = tokio::time::timeout(Duration::from_secs(5), ready_rx).await;
     Ok(())
 }
 
@@ -206,7 +208,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     let conn = match db::init(&db_path) {
         Ok(conn) => conn,
         Err(e) => {
-            append_app_log(&root, &format!("[startup] 数据库初始化失败: {e}"));
+            logging::append_app_log(&root, &format!("[startup] 数据库初始化失败: {e}"));
             // 启动阶段失败时用原生对话框提示，避免用户只看到闪退
             use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
             app.dialog()
@@ -223,7 +225,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     workspace::sync_documents(&conn, &root)?;
     if let Ok(count) = db::reset_interrupted_tasks(&conn) {
         if count > 0 {
-            append_app_log(
+            logging::append_app_log(
                 &root,
                 &format!("[startup] 已复位 {count} 个上次异常退出遗留的执行中任务"),
             );
@@ -242,6 +244,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
             started_at: None,
         })),
         mcp_shutdown: Arc::new(Mutex::new(None)),
+        mcp_task: Arc::new(Mutex::new(None)),
         scheduler_status: Arc::new(Mutex::new(SchedulerStatus::default())),
     };
     app.manage(state);
@@ -254,13 +257,13 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         runner::adopt_external_runs(&root, &state.db, &state.running, &sink)
     };
     if adopted > 0 {
-        append_app_log(
+        logging::append_app_log(
             &root,
             &format!("[startup] 已接管 {adopted} 个仍在外部执行的任务"),
         );
     }
     setup_tray(app)?;
-    launch_mcp(app, &state);
+    drop(launch_mcp(app, &state));
     scheduler::start_scheduler(
         app.clone(),
         state.db.clone(),
@@ -275,9 +278,9 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         state.config.clone(),
         state.watcher.clone(),
     ) {
-        append_app_log(&root, &format!("[watcher] 启动会议目录监听失败: {e}"));
+        logging::append_app_log(&root, &format!("[watcher] 启动会议目录监听失败: {e}"));
     }
-    append_app_log(&root, "WorkSinan 启动完成");
+    logging::append_app_log(&root, "WorkSinan 启动完成");
     Ok(())
 }
 

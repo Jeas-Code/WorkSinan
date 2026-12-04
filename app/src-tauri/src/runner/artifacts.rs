@@ -187,31 +187,6 @@ pub fn list_artifacts(workspace_root: &Path, task: &Task) -> Result<ArtifactList
     })
 }
 
-/// 将字节编码为 base64，用于图片产物的内联预览
-pub(crate) fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[(triple >> 18) as usize & 0x3f] as char);
-        out.push(TABLE[(triple >> 12) as usize & 0x3f] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(triple >> 6) as usize & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[triple as usize & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn image_mime(rel_path: &str) -> &'static str {
     match Path::new(rel_path)
         .extension()
@@ -266,7 +241,7 @@ pub fn read_artifact(workspace_root: &Path, task: &Task, rel_path: &str) -> Resu
         return Ok(format!(
             "data:{};base64,{}",
             image_mime(&rel),
-            base64_encode(&bytes)
+            crate::attachments::base64_encode(&bytes)
         ));
     }
     if meta.len() > TEXT_PREVIEW_MAX_BYTES {
@@ -274,4 +249,111 @@ pub fn read_artifact(workspace_root: &Path, task: &Task, rel_path: &str) -> Resu
     }
     let bytes = fs::read(&canon).map_err(|e| format!("读取产物失败: {e}"))?;
     Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{list_artifacts, ARTIFACT_MAX_DEPTH};
+    use crate::attachments::base64_encode;
+    use crate::db::Task;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn sample_task(output_dir: PathBuf) -> Task {
+        Task {
+            id: "task-1".to_string(),
+            title: "测试任务".to_string(),
+            description: String::new(),
+            status: "done".to_string(),
+            assigned_tool: None,
+            auto_run: false,
+            context_doc_ids: Vec::new(),
+            attachments: Vec::new(),
+            work_dir: None,
+            tags: Vec::new(),
+            output_dir: Some(output_dir.to_string_lossy().to_string()),
+            progress: 100,
+            review_note: None,
+            reviewed_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn base64_encoding_matches_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    #[test]
+    fn artifact_listing_sorts_result_first_and_skips_internal_files() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        fs::create_dir_all(out.join("sub")).expect("创建子目录");
+        fs::write(out.join("a.md"), "a").unwrap();
+        fs::write(out.join("RESULT.md"), "r").unwrap();
+        fs::write(out.join("sub").join("b.md"), "b").unwrap();
+        // AGENTS.md / run.log 属于内部文件，不应出现在产物列表里
+        fs::write(out.join("AGENTS.md"), "ctx").unwrap();
+        fs::write(out.join("run.log"), "log").unwrap();
+
+        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
+        let rel_paths: Vec<_> = listing
+            .items
+            .iter()
+            .map(|item| item.rel_path.clone())
+            .collect();
+        assert_eq!(rel_paths, vec!["RESULT.md", "a.md", "sub/b.md"]);
+        assert!(!listing.truncated, "目录很浅时不应误报截断");
+    }
+
+    #[test]
+    fn artifact_listing_flags_depth_truncation() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut deep = out.clone();
+        for level in 0..(ARTIFACT_MAX_DEPTH + 2) {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).expect("创建深层目录");
+        fs::write(deep.join("hidden.md"), "x").unwrap();
+        fs::write(out.join("RESULT.md"), "r").unwrap();
+
+        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
+        assert_eq!(listing.items.len(), 1, "超过层数上限的文件不列出");
+        assert!(listing.truncated, "超过层数上限必须标记截断，界面才能提示");
+        assert_eq!(listing.max_depth, ARTIFACT_MAX_DEPTH);
+    }
+
+    #[test]
+    fn artifact_listing_ignores_empty_deep_dirs() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut deep = out.clone();
+        for level in 0..(ARTIFACT_MAX_DEPTH + 2) {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).expect("创建深层空目录");
+        fs::write(out.join("RESULT.md"), "r").unwrap();
+
+        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
+        assert!(
+            !listing.truncated,
+            "超过层数的空目录里没有文件，不应误报截断"
+        );
+    }
+
+    #[test]
+    fn artifact_listing_is_empty_when_output_dir_missing() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let missing = dir.path().join("nope");
+        let listing = list_artifacts(dir.path(), &sample_task(missing)).expect("列出产物");
+        assert!(listing.items.is_empty());
+        assert!(!listing.truncated);
+    }
 }

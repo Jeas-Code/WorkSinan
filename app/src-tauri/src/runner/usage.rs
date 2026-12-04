@@ -8,7 +8,7 @@ use crate::db;
 
 use super::EventSink;
 
-/// 用量解析器抽象：新增工具输出格式时只需实现该 Trait 并注册到解析链。
+/// 用量解析器抽象：新增工具输出格式时只需实现该 Trait 并通过 `parser_for_mode` 注册。
 pub trait UsageParser: Send + Sync {
     fn parse_line(&self, line: &str) -> Option<ParsedUsage>;
 }
@@ -16,21 +16,35 @@ pub trait UsageParser: Send + Sync {
 pub struct JsonUsageParser;
 impl UsageParser for JsonUsageParser {
     fn parse_line(&self, line: &str) -> Option<ParsedUsage> {
-        parse_usage(line, Some("json"))
+        parse_json_usage(strip_stderr_prefix(line))
     }
 }
 
 pub struct TextUsageParser;
 impl UsageParser for TextUsageParser {
     fn parse_line(&self, line: &str) -> Option<ParsedUsage> {
-        parse_usage(line, Some("text"))
+        parse_text_usage(strip_stderr_prefix(line))
     }
 }
 
 pub struct AutoUsageParser;
 impl UsageParser for AutoUsageParser {
     fn parse_line(&self, line: &str) -> Option<ParsedUsage> {
-        parse_usage(line, Some("auto"))
+        let trimmed = strip_stderr_prefix(line);
+        parse_json_usage(trimmed).or_else(|| parse_text_usage(trimmed))
+    }
+}
+
+static JSON_PARSER: JsonUsageParser = JsonUsageParser;
+static TEXT_PARSER: TextUsageParser = TextUsageParser;
+static AUTO_PARSER: AutoUsageParser = AutoUsageParser;
+
+/// 根据工具配置的 `usage_format` 选择具体的 `UsageParser` 实现
+pub fn parser_for_mode(mode: Option<&str>) -> &'static dyn UsageParser {
+    match mode.unwrap_or("auto") {
+        "json" => &JSON_PARSER,
+        "text" => &TEXT_PARSER,
+        _ => &AUTO_PARSER,
     }
 }
 
@@ -230,26 +244,27 @@ fn usage_from_event(value: &Value) -> ParsedUsage {
     parsed
 }
 
-pub(crate) fn parse_usage(line: &str, mode: Option<&str>) -> Option<ParsedUsage> {
+fn strip_stderr_prefix(line: &str) -> &str {
     let trimmed = line.trim();
-    let trimmed = trimmed.strip_prefix("[stderr]").unwrap_or(trimmed).trim();
-    let mode = mode.unwrap_or("auto");
+    trimmed.strip_prefix("[stderr]").unwrap_or(trimmed).trim()
+}
 
-    if mode != "text" && trimmed.starts_with('{') {
-        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-            let parsed = usage_from_event(&value);
-            if !parsed.is_empty() {
-                return Some(ParsedUsage {
-                    source: "json",
-                    ..parsed
-                });
-            }
-        }
-    }
-    if mode == "json" {
+fn parse_json_usage(trimmed: &str) -> Option<ParsedUsage> {
+    if !trimmed.starts_with('{') {
         return None;
     }
+    let value = serde_json::from_str::<Value>(trimmed).ok()?;
+    let parsed = usage_from_event(&value);
+    if parsed.is_empty() {
+        return None;
+    }
+    Some(ParsedUsage {
+        source: "json",
+        ..parsed
+    })
+}
 
+fn parse_text_usage(trimmed: &str) -> Option<ParsedUsage> {
     let lower = trimmed.to_lowercase();
     if !(lower.contains("token") || lower.contains("cost")) {
         return None;
@@ -300,6 +315,11 @@ pub(crate) fn parse_usage(line: &str, mode: Option<&str>) -> Option<ParsedUsage>
     }
 }
 
+#[cfg(test)]
+pub(crate) fn parse_usage(line: &str, mode: Option<&str>) -> Option<ParsedUsage> {
+    parser_for_mode(mode).parse_line(line)
+}
+
 /// 工具不输出百分比时的进度估算：随时间向 92% 渐近，避免进度条长时间停在 5%
 pub(crate) fn estimate_progress(elapsed: Duration) -> i64 {
     let seconds = elapsed.as_secs_f64();
@@ -337,4 +357,57 @@ pub(crate) fn parse_progress(line: &str) -> Option<i64> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_usage, parser_for_mode};
+
+    /// Codex 的 token_count 事件同时给出累计与增量，必须分别归入两种口径，
+    /// 否则 sum 模式会把累计值也累加一遍，导致用量翻倍。
+    #[test]
+    fn parses_codex_token_count_cumulative_and_incremental() {
+        let line = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":900,"output_tokens":80,"total_tokens":1280},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":20,"total_tokens":320},"model_context_window":100000}}"#;
+        let parsed = parser_for_mode(Some("json"))
+            .parse_line(line)
+            .expect("应能解析 token_count");
+        assert_eq!(parsed.cumulative.input_tokens, 1200);
+        assert_eq!(parsed.cumulative.output_tokens, 80);
+        assert_eq!(parsed.incremental.input_tokens, 300);
+        assert_eq!(parsed.incremental.output_tokens, 20);
+        assert_eq!(parsed.source, "json");
+    }
+
+    /// Claude Code 的终态事件是整轮累计值，缓存 token 要并入输入；
+    /// 费用字段 total_cost_usd 不能被漏掉。
+    #[test]
+    fn parses_claude_result_event_with_cache_and_cost() {
+        let line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":100,"cache_read_input_tokens":5000,"cache_creation_input_tokens":200,"output_tokens":60},"total_cost_usd":0.0123}"#;
+        let parsed = parse_usage(line, Some("json")).expect("应能解析 result");
+        assert_eq!(parsed.cumulative.input_tokens, 5300);
+        assert_eq!(parsed.cumulative.output_tokens, 60);
+        assert!((parsed.cumulative.cost_usd - 0.0123).abs() < 1e-9);
+        assert!(parsed.incremental.is_empty());
+    }
+
+    /// assistant 消息只带单轮增量，供 sum 模式累加
+    #[test]
+    fn parses_claude_assistant_message_as_incremental() {
+        let line = r#"{"type":"assistant","message":{"role":"assistant","usage":{"input_tokens":12,"output_tokens":34}}}"#;
+        let parsed = parse_usage(line, Some("json")).expect("应能解析 assistant");
+        assert_eq!(parsed.incremental.input_tokens, 12);
+        assert_eq!(parsed.incremental.output_tokens, 34);
+        assert!(parsed.cumulative.is_empty());
+    }
+
+    /// 普通日志行不应被误判为用量
+    #[test]
+    fn ignores_non_usage_lines() {
+        assert!(parse_usage(
+            "{\"type\":\"thread.started\",\"thread_id\":\"x\"}",
+            Some("json")
+        )
+        .is_none());
+        assert!(parse_usage("正在分析代码…", None).is_none());
+    }
 }

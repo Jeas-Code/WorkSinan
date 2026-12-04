@@ -14,6 +14,7 @@ import { api } from "../../lib/api";
 import type { Bootstrap, McpClient, McpSnippet, ToastTone } from "../../lib/types";
 import { cn, errText } from "../../lib/utils";
 import { SecondaryButton, SectionCard } from "../../components/ui";
+import { useConfirm } from "../../lib/confirm";
 
 export function McpSection({
   bootstrap,
@@ -24,6 +25,7 @@ export function McpSection({
   refreshBootstrap: () => Promise<void>;
   notify: (message: string, tone?: ToastTone) => void;
 }) {
+  const confirm = useConfirm();
   const [snippet, setSnippet] = useState<McpSnippet | null>(null);
   const [clients, setClients] = useState<McpClient[]>([]);
   const [restarting, setRestarting] = useState(false);
@@ -64,9 +66,10 @@ export function McpSection({
 
   const writeClientConfig = async (client: McpClient) => {
     if (
-      !window.confirm(
-        `将把 worksinan 服务器写入：\n${client.path}\n\n已有配置会保留，并自动创建 .bak 备份。`,
-      )
+      !(await confirm({
+        title: "写入 MCP 客户端配置",
+        message: `将把 worksinan 服务器写入：\n${client.path}\n\n已有配置会保留，并自动创建 .bak 备份。`,
+      }))
     ) {
       return;
     }

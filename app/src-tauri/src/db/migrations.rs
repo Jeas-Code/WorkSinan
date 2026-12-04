@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::now_string;
+use crate::logging;
 
 type Migration = (i64, fn(&Connection) -> Result<(), String>);
 
@@ -101,16 +101,7 @@ fn append_db_log(db_path: &Path, message: &str) {
     let Some(root) = data_dir.parent() else {
         return;
     };
-    let dir = root.join("logs");
-    let _ = fs::create_dir_all(&dir);
-    use std::io::Write;
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("app.log"))
-    {
-        let _ = writeln!(file, "[{}] {}", now_string(), message);
-    }
+    logging::append_app_log(root, message);
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), String> {

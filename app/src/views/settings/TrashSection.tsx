@@ -4,6 +4,7 @@ import { api } from "../../lib/api";
 import type { ToastTone, TrashItem } from "../../lib/types";
 import { errText } from "../../lib/utils";
 import { SecondaryButton, SectionCard } from "../../components/ui";
+import { useConfirm } from "../../lib/confirm";
 
 function formatTrashSize(size: number): string {
   if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
@@ -16,6 +17,7 @@ export function TrashSection({
 }: {
   notify: (message: string, tone?: ToastTone) => void;
 }) {
+  const confirm = useConfirm();
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
   const [loadingTrash, setLoadingTrash] = useState(false);
   const [busyTrash, setBusyTrash] = useState("");
@@ -37,9 +39,10 @@ export function TrashSection({
 
   const restoreTrash = async (item: TrashItem) => {
     if (
-      !window.confirm(
-        `确定把「${item.name}」恢复到删除前的原始位置吗？\n如果原位置已存在同名文件，将不会覆盖。`,
-      )
+      !(await confirm({
+        title: "恢复回收站项目",
+        message: `确定把「${item.name}」恢复到删除前的原始位置吗？\n如果原位置已存在同名文件，将不会覆盖。`,
+      }))
     ) {
       return;
     }
@@ -57,9 +60,11 @@ export function TrashSection({
 
   const emptyAllTrash = async () => {
     if (
-      !window.confirm(
-        "确定彻底清空回收站吗？其中的文件和任务产物将被永久删除，无法恢复。",
-      )
+      !(await confirm({
+        title: "清空回收站",
+        message: "确定彻底清空回收站吗？其中的文件和任务产物将被永久删除，无法恢复。",
+        danger: true,
+      }))
     ) {
       return;
     }

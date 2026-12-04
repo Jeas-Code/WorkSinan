@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   BookOpen,
@@ -12,8 +11,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "./lib/api";
+import { useTauriEvent } from "./lib/useTauriEvent";
 import type { Bootstrap, McpStatus, ThemeMode, ToastTone } from "./lib/types";
 import { cn, errText } from "./lib/utils";
+import { ConfirmProvider } from "./components/ConfirmProvider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import TasksView from "./views/TasksView";
 import KnowledgeView from "./views/KnowledgeView";
@@ -97,24 +98,15 @@ export default function App() {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
-  useEffect(() => {
-    const subscriptions = [
-      listen<McpStatus>("mcp-status-changed", (event) => {
-        setBootstrap((prev) =>
-          prev ? { ...prev, mcpStatus: event.payload } : prev,
-        );
-      }),
-      listen("workspace-changed", () => {
-        void refreshBootstrap();
-      }),
-      listen<{ title: string }>("meeting-added", (event) => {
-        notify(`新会议文档已入库：${event.payload.title}`, "success");
-      }),
-    ];
-    return () => {
-      subscriptions.forEach((p) => p.then((unlisten) => unlisten()));
-    };
-  }, [notify, refreshBootstrap]);
+  useTauriEvent<McpStatus>("mcp-status-changed", (payload) => {
+    setBootstrap((prev) => (prev ? { ...prev, mcpStatus: payload } : prev));
+  });
+  useTauriEvent("workspace-changed", () => {
+    void refreshBootstrap();
+  });
+  useTauriEvent<{ title: string }>("meeting-added", (payload) => {
+    notify(`新会议文档已入库：${payload.title}`, "success");
+  });
 
   if (loadError) {
     return (
@@ -146,6 +138,7 @@ export default function App() {
   const mcpRunning = bootstrap.mcpStatus.running;
 
   return (
+    <ConfirmProvider>
     <div className="flex h-full bg-slate-50 text-slate-800">
       <aside className="flex w-60 shrink-0 flex-col bg-ink-950 text-slate-300">
         <div className="flex items-center gap-3 px-5 pb-5 pt-6">
@@ -266,5 +259,6 @@ export default function App() {
         ))}
       </div>
     </div>
+    </ConfirmProvider>
   );
 }

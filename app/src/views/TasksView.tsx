@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import {
   CalendarDays,
   FolderTree,
@@ -12,6 +11,7 @@ import {
   Tags,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useTauriEvent, useTauriEvents } from "../lib/useTauriEvent";
 import type {
   Bootstrap,
   DocumentItem,
@@ -27,6 +27,7 @@ import {
   PrimaryButton,
   SecondaryButton,
 } from "../components/ui";
+import { useConfirm } from "../lib/confirm";
 import {
   FILTERS,
   GROUP_OPTIONS,
@@ -45,7 +46,10 @@ interface Props {
   notify: (message: string, tone?: ToastTone) => void;
 }
 
+const TASK_PROGRESS_EVENTS = ["task-updated", "task-output"] as const;
+
 export default function TasksView({ bootstrap, notify }: Props) {
+  const confirm = useConfirm();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [filter, setFilter] = useState<FilterKey>("all");
@@ -167,26 +171,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
   }, []);
 
   // 高频进度/产物事件合并刷新：多任务并行跑时避免连续触发全量列表 IPC 查询
-  useEffect(() => {
-    let refreshTimer: number | null = null;
-    const scheduleReload = () => {
-      if (refreshTimer !== null) return;
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null;
-        void loadTasks();
-      }, 150);
-    };
-    const subscriptions = [
-      listen("tasks-changed", () => void loadTasks()),
-      listen("task-updated", scheduleReload),
-      listen("task-output", scheduleReload),
-      listen("tags-changed", () => void loadTags()),
-    ];
-    return () => {
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
-      subscriptions.forEach((p) => p.then((unlisten) => unlisten()));
-    };
-  }, [loadTasks, loadTags]);
+  useTauriEvent("tasks-changed", () => void loadTasks());
+  useTauriEvents(TASK_PROGRESS_EVENTS, () => void loadTasks(), { debounceMs: 150 });
+  useTauriEvent("tags-changed", () => void loadTags());
 
   const groups = useMemo(
     () => groupTasks(tasks, groupBy, tagOptions),
@@ -234,23 +221,28 @@ export default function TasksView({ bootstrap, notify }: Props) {
 
   const handleAbort = useCallback(
     (task: TaskItem) => {
-      if (!window.confirm(`确定中止「${task.title}」吗？`)) return;
-      void runAction(task, () => api.abortTask(task.id), "已发送中止指令");
+      void confirm({
+        title: "中止任务",
+        message: `确定中止「${task.title}」吗？`,
+        danger: true,
+      }).then((ok) => {
+        if (ok) void runAction(task, () => api.abortTask(task.id), "已发送中止指令");
+      });
     },
-    [runAction],
+    [confirm, runAction],
   );
 
   const handleDelete = useCallback(
     (task: TaskItem) => {
-      if (
-        !window.confirm(
-          `确定删除任务「${task.title}」吗？任务记录会删除，产物目录会移入工作区回收站。`,
-        )
-      )
-        return;
-      void runAction(task, () => api.deleteTask(task.id), "任务已删除");
+      void confirm({
+        title: "删除任务",
+        message: `确定删除任务「${task.title}」吗？任务记录会删除，产物目录会移入工作区回收站。`,
+        danger: true,
+      }).then((ok) => {
+        if (ok) void runAction(task, () => api.deleteTask(task.id), "任务已删除");
+      });
     },
-    [runAction],
+    [confirm, runAction],
   );
 
   /** 把任务附件写进系统剪贴板：派发到桌面工具后，用户直接在 AI 客户端里 Ctrl+V */

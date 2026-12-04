@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::config::ConfigBundle;
 use crate::db;
+use crate::logging;
 use crate::runner::{self, EventSink, RunningProc};
 use crate::workspace;
 
@@ -34,23 +35,8 @@ pub struct SchedulerStatus {
 }
 
 fn append_patrol_log(cfg: &Arc<RwLock<ConfigBundle>>, message: &str) {
-    let Ok(bundle) = cfg.read() else { return };
-    let dir = bundle.workspace_root.join("logs");
-    let _ = std::fs::create_dir_all(&dir);
-    let line = format!("[{}] {}\n", db::now_string(), message);
-    let path = dir.join("app.log");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 5 * 1024 * 1024 {
-            let _ = std::fs::rename(&path, dir.join("app.log.1"));
-        }
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = file.write_all(line.as_bytes());
+    if let Ok(bundle) = cfg.read() {
+        logging::append_app_log(&bundle.workspace_root, message);
     }
 }
 
@@ -267,20 +253,7 @@ pub fn start_meeting_watcher(
                     let _ = app.emit("documents-changed", json!({}));
                 }
                 Err(e) => {
-                    let dir = root.join("logs");
-                    let _ = std::fs::create_dir_all(&dir);
-                    if let Ok(mut file) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(dir.join("app.log"))
-                    {
-                        use std::io::Write;
-                        let _ = writeln!(
-                            file,
-                            "[{}] [watcher] 同步会议文档失败: {e}",
-                            db::now_string()
-                        );
-                    }
+                    logging::append_app_log(&root, &format!("[watcher] 同步文档失败: {e}"));
                 }
             }
         }

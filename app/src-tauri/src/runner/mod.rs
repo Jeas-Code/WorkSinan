@@ -27,23 +27,14 @@ pub use process::shell_command;
 #[cfg(target_os = "macos")]
 pub use process::{app_bundle_from_path, find_macos_app};
 pub use usage::{
-    AutoUsageParser, JsonUsageParser, ParsedUsage, TextUsageParser, Usage, UsageParser,
+    parser_for_mode, AutoUsageParser, JsonUsageParser, ParsedUsage, TextUsageParser, Usage,
+    UsageParser,
 };
 
-#[cfg(test)]
-use artifacts::{base64_encode, ARTIFACT_MAX_DEPTH};
 use context::{append_log, build_prompt, context_file_name, substitute, TemplateVars};
-#[cfg(test)]
-use context::{build_context_content, clipboard_payload, load_context_docs};
-#[cfg(test)]
-use desktop::is_new_artifact;
-use desktop::{launch_desktop, release_desktop_slot};
-#[cfg(test)]
-use process::quote_arg_windows;
-#[cfg(all(test, target_os = "windows"))]
-use process::resolve_executable;
+use desktop::{launch_desktop, release_desktop_slot, DesktopLaunchCtx};
 use process::{build_cli_command, kill_pid};
-use usage::{estimate_progress, parse_progress, parse_usage, publish_progress};
+use usage::{estimate_progress, parse_progress, publish_progress};
 
 /// 后端向前端/系统推送事件的抽象，便于桌面端与命令行自检共用同一套执行器
 pub trait EventSink: Send + Sync {
@@ -247,18 +238,18 @@ pub async fn dispatch(
     sink.status(&task_id, "running", 5);
 
     if tool.mode == "desktop" {
-        return launch_desktop(
-            &task,
-            &tool,
-            &tool_key,
-            &vars,
-            &workspace_root,
-            &out_dir,
-            &log_path,
-            &db_handle,
-            &running,
-            &sink,
-        );
+        return launch_desktop(DesktopLaunchCtx {
+            task: &task,
+            tool: &tool,
+            tool_key: &tool_key,
+            vars: &vars,
+            workspace_root: &workspace_root,
+            out_dir: &out_dir,
+            log_path: &log_path,
+            db_handle: &db_handle,
+            running: &running,
+            sink: &sink,
+        });
     }
 
     let run_id = {
@@ -308,39 +299,27 @@ pub async fn dispatch(
 
     append_log(&log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
 
-    let monitor_db = db_handle.clone();
-    let monitor_running = running.clone();
-    let monitor_sink = sink.clone();
-    let monitor_task_id = task_id.clone();
-    let monitor_tool_key = tool_key.clone();
-    let monitor_tool = tool.clone();
-    let monitor_usage_mode = tool.usage_format.clone();
-    let monitor_title = task.title.clone();
-    let monitor_log = log_path.clone();
+    let ctx = CliMonitorCtx {
+        task_id: task_id.clone(),
+        title: task.title.clone(),
+        tool_key: tool_key.clone(),
+        usage_mode: tool.usage_format.clone(),
+        tool: tool.clone(),
+        run_id,
+        log_path: log_path.clone(),
+        db_handle: db_handle.clone(),
+        running: running.clone(),
+        sink: sink.clone(),
+    };
 
     tokio::spawn(async move {
-        monitor_cli(
-            &mut child,
-            monitor_task_id,
-            monitor_title,
-            monitor_tool_key,
-            monitor_usage_mode,
-            monitor_tool,
-            run_id,
-            monitor_log,
-            monitor_db,
-            monitor_running,
-            monitor_sink,
-        )
-        .await;
+        monitor_cli(&mut child, ctx).await;
     });
 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn monitor_cli(
-    child: &mut tokio::process::Child,
+struct CliMonitorCtx {
     task_id: String,
     title: String,
     tool_key: String,
@@ -351,7 +330,22 @@ async fn monitor_cli(
     db_handle: Arc<Mutex<Connection>>,
     running: Arc<Mutex<HashMap<String, RunningProc>>>,
     sink: Arc<dyn EventSink>,
-) {
+}
+
+async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
+    let CliMonitorCtx {
+        task_id,
+        title,
+        tool_key,
+        usage_mode,
+        tool,
+        run_id,
+        log_path,
+        db_handle,
+        running,
+        sink,
+    } = ctx;
+    let usage_parser = parser_for_mode(usage_mode.as_deref());
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamLine>();
     if let Some(stdout) = child.stdout.take() {
         let tx = tx.clone();
@@ -387,7 +381,7 @@ async fn monitor_cli(
                 append_log(&log_path, &line);
                 sink.log(&task_id, &line);
 
-                if let Some(parsed) = parse_usage(&line, usage_mode.as_deref()) {
+                if let Some(parsed) = usage_parser.parse_line(&line) {
                     // 累计事件取最后一条；增量事件逐条累加，最后按配置二选一，
                     // 避免 Codex 同时输出 total 与 last 时被重复计算。
                     if !parsed.cumulative.is_empty() {
@@ -584,432 +578,6 @@ pub(crate) fn notify_quota_threshold(
                 (check.ratio * 100.0).round(),
                 check.message
             ),
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        base64_encode, list_artifacts, parse_usage, quote_arg_windows, ARTIFACT_MAX_DEPTH,
-    };
-    use crate::db::Task;
-    use std::fs;
-    use std::path::PathBuf;
-
-    /// 中文和空格必须被整体加引号，否则会被命令行按空格拆成多个参数
-    #[test]
-    fn windows_quotes_args_containing_cjk_and_spaces() {
-        let prompt = "你是 WorkSinan 派发的执行代理。任务：测试";
-        let quoted = quote_arg_windows(prompt);
-        assert!(
-            quoted.starts_with('"') && quoted.ends_with('"'),
-            "应整体加引号"
-        );
-        assert_eq!(&quoted[1..quoted.len() - 1], prompt, "引号内内容不应被改动");
-    }
-
-    /// 简单参数不应被加引号，避免 cmd 里多余引号干扰
-    #[test]
-    fn windows_leaves_plain_args_unquoted() {
-        assert_eq!(quote_arg_windows("--json"), "--json");
-        assert_eq!(quote_arg_windows("C:/a/b"), "C:/a/b");
-    }
-
-    /// 包含 cmd 特殊字符时必须加引号，防止命令注入或解析错乱
-    #[test]
-    fn windows_quotes_shell_special_chars() {
-        for s in ["a&b", "a|b", "a<b", "a>b", "a^b", "a(b)c"] {
-            let q = quote_arg_windows(s);
-            assert!(q.starts_with('"') && q.ends_with('"'), "{s} 应被加引号");
-        }
-    }
-
-    /// Codex 的 token_count 事件同时给出累计与增量，必须分别归入两种口径，
-    /// 否则 sum 模式会把累计值也累加一遍，导致用量翻倍。
-    #[test]
-    fn parses_codex_token_count_cumulative_and_incremental() {
-        let line = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":900,"output_tokens":80,"total_tokens":1280},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":20,"total_tokens":320},"model_context_window":100000}}"#;
-        let parsed = parse_usage(line, Some("json")).expect("应能解析 token_count");
-        assert_eq!(parsed.cumulative.input_tokens, 1200);
-        assert_eq!(parsed.cumulative.output_tokens, 80);
-        assert_eq!(parsed.incremental.input_tokens, 300);
-        assert_eq!(parsed.incremental.output_tokens, 20);
-        assert_eq!(parsed.source, "json");
-    }
-
-    /// Claude Code 的终态事件是整轮累计值，缓存 token 要并入输入；
-    /// 费用字段 total_cost_usd 不能被漏掉。
-    #[test]
-    fn parses_claude_result_event_with_cache_and_cost() {
-        let line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":100,"cache_read_input_tokens":5000,"cache_creation_input_tokens":200,"output_tokens":60},"total_cost_usd":0.0123}"#;
-        let parsed = parse_usage(line, Some("json")).expect("应能解析 result");
-        assert_eq!(parsed.cumulative.input_tokens, 5300);
-        assert_eq!(parsed.cumulative.output_tokens, 60);
-        assert!((parsed.cumulative.cost_usd - 0.0123).abs() < 1e-9);
-        assert!(parsed.incremental.is_empty());
-    }
-
-    /// assistant 消息只带单轮增量，供 sum 模式累加
-    #[test]
-    fn parses_claude_assistant_message_as_incremental() {
-        let line = r#"{"type":"assistant","message":{"role":"assistant","usage":{"input_tokens":12,"output_tokens":34}}}"#;
-        let parsed = parse_usage(line, Some("json")).expect("应能解析 assistant");
-        assert_eq!(parsed.incremental.input_tokens, 12);
-        assert_eq!(parsed.incremental.output_tokens, 34);
-        assert!(parsed.cumulative.is_empty());
-    }
-
-    /// 普通日志行不应被误判为用量
-    #[test]
-    fn ignores_non_usage_lines() {
-        assert!(parse_usage(
-            "{\"type\":\"thread.started\",\"thread_id\":\"x\"}",
-            Some("json")
-        )
-        .is_none());
-        assert!(parse_usage("正在分析代码…", None).is_none());
-    }
-
-    /// 工具名应能解析到真实可执行文件（npm 的 .cmd 包装脚本）
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_resolves_npm_wrapper_to_real_path() {
-        // node 是本项目（Tauri + npm）的构建前提，CI 与开发机都必然存在；
-        // codex 等 AI CLI 并非必装，不能作为测试前提（CI 上就因此失败过）。
-        let resolved = super::resolve_executable("node");
-        assert!(
-            std::path::Path::new(&resolved).is_file(),
-            "node 应解析为真实文件，实际得到 {resolved}"
-        );
-
-        // 找不到的命令原样返回，由系统在启动时报错，解析阶段不做兜底猜测
-        let missing = "worksinan-definitely-missing-tool";
-        assert_eq!(super::resolve_executable(missing), missing);
-    }
-
-    fn sample_task(output_dir: PathBuf) -> Task {
-        Task {
-            id: "task-1".to_string(),
-            title: "测试任务".to_string(),
-            description: String::new(),
-            status: "done".to_string(),
-            assigned_tool: None,
-            auto_run: false,
-            context_doc_ids: Vec::new(),
-            attachments: Vec::new(),
-            work_dir: None,
-            tags: Vec::new(),
-            output_dir: Some(output_dir.to_string_lossy().to_string()),
-            progress: 100,
-            review_note: None,
-            reviewed_at: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        }
-    }
-
-    #[test]
-    fn context_lists_work_dir_files_and_skips_noisy_dirs() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let root = dir.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::create_dir_all(root.join("node_modules").join("pkg")).unwrap();
-        fs::create_dir_all(root.join(".git")).unwrap();
-        fs::write(root.join("README.md"), "readme").unwrap();
-        fs::write(root.join("src").join("main.ts"), "main").unwrap();
-        fs::write(root.join("docs").join("guide.md"), "guide").unwrap();
-        fs::write(root.join("node_modules").join("pkg").join("index.js"), "x").unwrap();
-        fs::write(root.join(".git").join("config"), "x").unwrap();
-
-        let mut task = sample_task(root.join("out"));
-        task.work_dir = Some(root.to_string_lossy().to_string());
-        let context = super::build_context_content(&task, &[], Some(root));
-
-        assert!(context.contains("README.md"), "顶层文件应出现在清单里");
-        assert!(context.contains("src/main.ts"), "子目录文件应出现在清单里");
-        assert!(
-            context.contains("docs/guide.md"),
-            "普通子目录应出现在清单里"
-        );
-        assert!(
-            !context.contains("node_modules"),
-            "构建目录不应展开，否则上下文会被撑爆"
-        );
-        assert!(!context.contains(".git/"), "版本库内部文件不应出现在清单里");
-    }
-
-    #[test]
-    fn context_includes_knowledge_and_meeting_documents() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        fs::create_dir_all(dir.path().join("data/knowledge")).unwrap();
-        fs::create_dir_all(dir.path().join("data/meetings")).unwrap();
-        fs::write(
-            dir.path().join("data/knowledge/spec.md"),
-            "---\ntitle: 需求文档\n---\n\n知识库正文",
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("data/meetings/sync.md"),
-            "---\ntitle: 同步会议\n---\n\n会议纪要正文",
-        )
-        .unwrap();
-        let conn = crate::db::init(&dir.path().join("test.db")).expect("初始化数据库");
-        let docs = crate::workspace::sync_documents(&conn, dir.path()).expect("同步文档");
-
-        let mut task = sample_task(dir.path().join("out"));
-        task.context_doc_ids = docs.iter().map(|doc| doc.id.clone()).collect();
-        let loaded = super::load_context_docs(&conn, dir.path(), &task).expect("加载文档");
-        let context = super::build_context_content(&task, &loaded, Some(dir.path()));
-
-        assert!(context.contains("知识库正文"), "知识库正文必须进入上下文");
-        assert!(
-            context.contains("会议纪要正文"),
-            "会议纪要正文必须进入上下文"
-        );
-        assert!(context.contains("knowledge/spec.md"), "应标明知识库来源");
-        assert!(context.contains("meetings/sync.md"), "应标明会议来源");
-    }
-
-    #[test]
-    fn context_flags_missing_linked_documents() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let conn = crate::db::init(&dir.path().join("test.db")).expect("初始化数据库");
-        let mut task = sample_task(dir.path().join("out"));
-        task.context_doc_ids = vec!["missing-doc-id".to_string()];
-
-        let docs = super::load_context_docs(&conn, dir.path(), &task).expect("加载文档");
-        let context = super::build_context_content(&task, &docs, Some(dir.path()));
-
-        assert!(
-            context.contains("missing-doc-id"),
-            "找不到的关联文档必须显式标注，不能静默省略"
-        );
-    }
-
-    #[test]
-    fn prompt_mentions_work_dir_and_all_context_sections() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        let mut task = sample_task(out.clone());
-        task.work_dir = Some(dir.path().to_string_lossy().to_string());
-
-        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
-        assert!(prompt.contains(dir.path().to_string_lossy().as_ref()));
-        assert!(prompt.contains("本地工作目录文件清单"));
-        assert!(prompt.contains("关联知识库 / 会议文档正文"));
-        assert!(prompt.contains("任务附件清单"));
-    }
-
-    #[test]
-    fn prompt_includes_task_description() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        let mut task = sample_task(out.clone());
-        task.description = "额度与工具监控很多数据项不准确，需要修正完善功能。".to_string();
-
-        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
-        assert!(
-            prompt.contains("额度与工具监控很多数据项不准确，需要修正完善功能。"),
-            "任务描述必须直接出现在 Prompt 里: {prompt}"
-        );
-    }
-
-    #[test]
-    fn prompt_omits_empty_description_cleanly() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        let task = sample_task(out.clone());
-
-        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
-        assert!(!prompt.contains("任务描述："), "没有描述时不应出现空字段");
-    }
-
-    #[test]
-    fn prompt_includes_tags_and_review_note() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        let mut task = sample_task(out.clone());
-        task.tags = vec!["紧急".to_string(), "后端".to_string()];
-        task.review_note = Some("缺少数据来源".to_string());
-
-        let prompt = super::build_prompt(&task, &out.join("AGENTS.md"), &out);
-        assert!(prompt.contains("任务标签：紧急 / 后端。"));
-        assert!(prompt.contains("上次审核意见（打回原因）：缺少数据来源。"));
-    }
-
-    #[test]
-    fn context_includes_tags_and_review_note() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let mut task = sample_task(dir.path().join("out"));
-        task.tags = vec!["紧急".to_string(), "后端".to_string()];
-        task.review_note = Some("缺少数据来源".to_string());
-
-        let context = super::build_context_content(&task, &[], Some(dir.path()));
-        assert!(context.contains("- 标签: 紧急 / 后端"));
-        assert!(context.contains("## 上次审核意见（打回原因）"));
-        assert!(context.contains("缺少数据来源"));
-    }
-
-    #[test]
-    fn context_flags_missing_attachment_file() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let mut task = sample_task(dir.path().join("out"));
-        task.attachments = vec![crate::db::Attachment {
-            id: "a1".to_string(),
-            name: "missing.png".to_string(),
-            rel_path: "data/attachments/task/missing.png".to_string(),
-            size: 12,
-            kind: "image".to_string(),
-        }];
-
-        let context = super::build_context_content(&task, &[], Some(dir.path()));
-        assert!(
-            context.contains("文件不存在"),
-            "丢失的附件必须显式标注: {context}"
-        );
-    }
-
-    #[test]
-    fn base64_encoding_matches_rfc4648() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
-    }
-
-    #[test]
-    fn clipboard_payload_keeps_prompt_and_attachment_paths() {
-        let files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.md")];
-        let payload = super::clipboard_payload("完整的任务 Prompt", &files);
-
-        assert!(
-            payload.starts_with("完整的任务 Prompt"),
-            "Prompt 必须保留在最前面"
-        );
-        assert!(payload.contains("/tmp/a.png"));
-        assert!(payload.contains("/tmp/b.md"));
-    }
-
-    #[test]
-    fn clipboard_payload_returns_prompt_when_no_attachments() {
-        assert_eq!(super::clipboard_payload("只有 Prompt", &[]), "只有 Prompt");
-    }
-    #[test]
-    fn artifact_listing_sorts_result_first_and_skips_internal_files() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        fs::create_dir_all(out.join("sub")).expect("创建子目录");
-        fs::write(out.join("a.md"), "a").unwrap();
-        fs::write(out.join("RESULT.md"), "r").unwrap();
-        fs::write(out.join("sub").join("b.md"), "b").unwrap();
-        // AGENTS.md / run.log 属于内部文件，不应出现在产物列表里
-        fs::write(out.join("AGENTS.md"), "ctx").unwrap();
-        fs::write(out.join("run.log"), "log").unwrap();
-
-        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
-        let rel_paths: Vec<_> = listing
-            .items
-            .iter()
-            .map(|item| item.rel_path.clone())
-            .collect();
-        assert_eq!(rel_paths, vec!["RESULT.md", "a.md", "sub/b.md"]);
-        assert!(!listing.truncated, "目录很浅时不应误报截断");
-    }
-
-    #[test]
-    fn artifact_listing_flags_depth_truncation() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        let mut deep = out.clone();
-        for level in 0..(ARTIFACT_MAX_DEPTH + 2) {
-            deep = deep.join(format!("d{level}"));
-        }
-        fs::create_dir_all(&deep).expect("创建深层目录");
-        fs::write(deep.join("hidden.md"), "x").unwrap();
-        fs::write(out.join("RESULT.md"), "r").unwrap();
-
-        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
-        assert_eq!(listing.items.len(), 1, "超过层数上限的文件不列出");
-        assert!(listing.truncated, "超过层数上限必须标记截断，界面才能提示");
-        assert_eq!(listing.max_depth, ARTIFACT_MAX_DEPTH);
-    }
-
-    #[test]
-    fn artifact_listing_ignores_empty_deep_dirs() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let out = dir.path().join("out");
-        let mut deep = out.clone();
-        for level in 0..(ARTIFACT_MAX_DEPTH + 2) {
-            deep = deep.join(format!("d{level}"));
-        }
-        fs::create_dir_all(&deep).expect("创建深层空目录");
-        fs::write(out.join("RESULT.md"), "r").unwrap();
-
-        let listing = list_artifacts(dir.path(), &sample_task(out)).expect("列出产物");
-        assert!(
-            !listing.truncated,
-            "超过层数的空目录里没有文件，不应误报截断"
-        );
-    }
-
-    #[test]
-    fn artifact_listing_is_empty_when_output_dir_missing() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let missing = dir.path().join("nope");
-        let listing = list_artifacts(dir.path(), &sample_task(missing)).expect("列出产物");
-        assert!(listing.items.is_empty());
-        assert!(!listing.truncated);
-    }
-
-    /// 桌面产物监听只应把“监听开始后新写入的真实文件”算作产物；
-    /// 目录事件、脚手架文件、隐藏文件和启动前的历史文件都不能推进进度。
-    #[test]
-    fn artifact_detection_ignores_directory_scaffold_and_history() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        let root = dir.path();
-        fs::write(root.join("old.md"), "old").unwrap();
-        // Windows NTFS 文件时间戳按 ~15.6ms 系统时钟滴答更新，可能略滞后于 SystemTime::now()，
-        // 在 watch_begin 前后各留出大于一个时钟周期的间隔，避免边界偶发失败。
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        let watch_begin = std::time::SystemTime::now();
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        fs::write(root.join("new.md"), "new").unwrap();
-        fs::write(root.join("AGENTS.md"), "x").unwrap();
-        fs::write(root.join("run.log"), "x").unwrap();
-        fs::write(root.join(".DS_Store"), "x").unwrap();
-        fs::create_dir(root.join("sub")).unwrap();
-
-        assert!(
-            !super::is_new_artifact(root, watch_begin),
-            "监听目录本身不是产物"
-        );
-        assert!(
-            !super::is_new_artifact(&root.join("sub"), watch_begin),
-            "子目录不是产物"
-        );
-        assert!(
-            !super::is_new_artifact(&root.join("old.md"), watch_begin),
-            "启动前的历史文件不是产物"
-        );
-        assert!(
-            !super::is_new_artifact(&root.join("AGENTS.md"), watch_begin),
-            "上下文文件不是产物"
-        );
-        assert!(
-            !super::is_new_artifact(&root.join("run.log"), watch_begin),
-            "运行日志不是产物"
-        );
-        assert!(
-            !super::is_new_artifact(&root.join(".DS_Store"), watch_begin),
-            "隐藏文件不是产物"
-        );
-        assert!(
-            super::is_new_artifact(&root.join("new.md"), watch_begin),
-            "监听开始后写入的文件应算产物"
         );
     }
 }

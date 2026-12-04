@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { Loader2, Save } from "lucide-react";
 import { api } from "../../lib/api";
+import { useTauriEvent } from "../../lib/useTauriEvent";
 import type { Bootstrap, SchedulerStatus, ToastTone } from "../../lib/types";
 import { errText } from "../../lib/utils";
 import {
@@ -48,13 +48,9 @@ export function SchedulerSection({
       .getSchedulerStatus()
       .then(setSchedulerStatus)
       .catch(() => undefined);
-    const unlisten = listen<SchedulerStatus>("scheduler-status", (event) =>
-      setSchedulerStatus(event.payload),
-    );
-    return () => {
-      void unlisten.then((fn) => fn());
-    };
   }, []);
+
+  useTauriEvent<SchedulerStatus>("scheduler-status", setSchedulerStatus);
 
   const saveScheduler = async () => {
     setSavingScheduler(true);

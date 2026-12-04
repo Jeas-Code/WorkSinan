@@ -1,26 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   CalendarDays,
-  Columns2,
-  Eye,
   FileText,
   FileUp,
   FolderInput,
-  History,
-  ListChecks,
   Loader2,
-  Pencil,
   Plus,
   RefreshCw,
-  Save,
-  Search,
-  SquareArrowOutUpRight,
-  Tag,
-  Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
   Bootstrap,
   DocumentHit,
@@ -29,14 +19,9 @@ import type {
   ToastTone,
   TodoItem,
 } from "../lib/types";
-import { cn, errText, parseTags } from "../lib/utils";
-import { MarkdownView } from "./Markdown";
-import {
-  EmptyState,
-  inputClass,
-  PrimaryButton,
-  SecondaryButton,
-} from "./ui";
+import { errText, parseTags } from "../lib/utils";
+import { EmptyState, PrimaryButton, SecondaryButton } from "./ui";
+import { useConfirm } from "../lib/confirm";
 import {
   CreateDocModal,
   ExtractTodosModal,
@@ -44,6 +29,9 @@ import {
   TagsModal,
   VersionsModal,
 } from "./doc-workbench/DocModals";
+import { DocSidebar } from "./doc-workbench/DocSidebar";
+import { DocEditorPane } from "./doc-workbench/DocEditorPane";
+import type { EditorMode } from "./doc-workbench/DocEditorPane";
 
 interface DocWorkbenchProps {
   bootstrap: Bootstrap;
@@ -57,8 +45,6 @@ interface DocWorkbenchProps {
   enableTodoExtract?: boolean;
 }
 
-type EditorMode = "split" | "edit" | "preview";
-
 export default function DocWorkbench({
   bootstrap,
   notify,
@@ -70,6 +56,7 @@ export default function DocWorkbench({
   emptyDescription,
   enableTodoExtract,
 }: DocWorkbenchProps) {
+  const confirm = useConfirm();
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [selected, setSelected] = useState<DocumentItem | null>(null);
   const [content, setContent] = useState("");
@@ -126,14 +113,13 @@ export default function DocWorkbench({
     };
   }, [refreshList, notify]);
 
-  useEffect(() => {
-    const unlisten = listen("documents-changed", () => {
+  useTauriEvent(
+    "documents-changed",
+    () => {
       void refreshList().catch(() => undefined);
-    });
-    return () => {
-      void unlisten.then((fn) => fn());
-    };
-  }, [refreshList]);
+    },
+    { debounceMs: 150 },
+  );
 
   // 只依赖路径：保存后 selected 对象会换新，但正文不需要重新拉取
   const selectedRelPath = selected?.relPath;
@@ -203,9 +189,17 @@ export default function DocWorkbench({
     });
   }, [docs, hits, tagFilter]);
 
-  const openDoc = (doc: DocumentItem) => {
+  const openDoc = async (doc: DocumentItem) => {
     if (doc.relPath === selected?.relPath) return;
-    if (dirty && !window.confirm("当前文档有未保存的修改，确定切换吗？")) return;
+    if (
+      dirty &&
+      !(await confirm({
+        title: "放弃未保存修改",
+        message: "当前文档有未保存的修改，确定切换吗？",
+      }))
+    ) {
+      return;
+    }
     setSelected(doc);
   };
 
@@ -229,7 +223,12 @@ export default function DocWorkbench({
 
   const handleDelete = async () => {
     if (!selected) return;
-    if (!window.confirm(`确定删除「${selected.title}」吗？文件会从磁盘移除。`)) return;
+    const ok = await confirm({
+      title: "删除文档",
+      message: `确定删除「${selected.title}」吗？文件会从磁盘移除。`,
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteDocument(selected.relPath);
       setSelected(null);
@@ -350,14 +349,18 @@ export default function DocWorkbench({
       setShowRename(false);
       return;
     }
-    // 重命名会重写文件并重新读取正文，未保存的编辑会被覆盖，必须先确认
-    if (dirty && !window.confirm("当前文档有未保存的修改，重命名后这些修改会丢失，确定继续吗？")) {
+    if (
+      dirty &&
+      !(await confirm({
+        title: "放弃未保存修改",
+        message: "当前文档有未保存的修改，重命名后这些修改会丢失，确定继续吗？",
+      }))
+    ) {
       setShowRename(false);
       return;
     }
     const updated = await api.renameDocument(selected.relPath, clean);
     const list = await refreshList();
-    // 重命名后 relPath 会变，按新路径重新选中，避免编辑器继续指向旧文件
     setSelected(list.find((doc) => doc.relPath === updated.relPath) ?? updated);
     setShowRename(false);
     notify("文档已重命名", "success");
@@ -365,7 +368,6 @@ export default function DocWorkbench({
 
   const handleSaveTags = async (tags: string[]) => {
     if (!selected) return;
-    // 标签写的是磁盘上的 frontmatter，未保存的正文修改不会被带上，先落盘再改标签
     if (dirty) {
       await save();
     }
@@ -382,7 +384,10 @@ export default function DocWorkbench({
     if (!selected) return;
     if (
       dirty &&
-      !window.confirm("当前文档有未保存的修改，恢复历史版本会覆盖编辑区内容，确定继续吗？")
+      !(await confirm({
+        title: "恢复历史版本",
+        message: "当前文档有未保存的修改，恢复历史版本会覆盖编辑区内容，确定继续吗？",
+      }))
     ) {
       return;
     }
@@ -488,221 +493,52 @@ export default function DocWorkbench({
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <aside className="flex w-72 shrink-0 flex-col border-r border-slate-200 bg-white">
-          <div className="space-y-2 border-b border-slate-100 px-4 py-4">
-            <div className="relative">
-              <Search
-                size={14}
-                className="pointer-events-none absolute left-3 top-2.5 text-slate-400"
-              />
-              <input
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索标题、正文与标签…"
-                className={cn(inputClass, "pl-8 py-1.5 text-xs")}
-              />
-            </div>
-            {allTags.length > 0 ? (
-              <div className="flex flex-wrap gap-1">
-                <button
-                  onClick={() => setTagFilter("")}
-                  className={cn(
-                    "rounded-md px-2 py-0.5 text-[10px] transition",
-                    tagFilter === ""
-                      ? "bg-slate-900 text-white"
-                      : "bg-slate-100 text-slate-500 hover:bg-slate-200",
-                  )}
-                >
-                  全部
-                </button>
-                {allTags.slice(0, 8).map(([tag, count]) => (
-                  <button
-                    key={tag}
-                    onClick={() => setTagFilter(tagFilter === tag ? "" : tag)}
-                    className={cn(
-                      "rounded-md px-2 py-0.5 text-[10px] transition",
-                      tagFilter === tag
-                        ? "bg-indigo-600 text-white"
-                        : "bg-slate-100 text-slate-500 hover:bg-slate-200",
-                    )}
-                  >
-                    {tag} · {count}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="flex-1 overflow-y-auto">
-            {loading ? (
-              <div className="flex justify-center py-10 text-slate-400">
-                <Loader2 className="animate-spin" size={18} />
-              </div>
-            ) : filtered.length === 0 ? (
-              <p className="px-4 py-8 text-center text-xs text-slate-400">暂无匹配文档</p>
-            ) : (
-              filtered.map((doc) => {
-                const active = selected?.relPath === doc.relPath;
-                return (
-                  <button
-                    key={doc.id}
-                    onClick={() => openDoc(doc)}
-                    className={cn(
-                      "w-full border-b border-slate-50 px-4 py-3 text-left transition",
-                      active ? "bg-indigo-50/80" : "hover:bg-slate-50",
-                    )}
-                  >
-                    <div className="flex items-center gap-1.5">
-                      {doc.docType === "knowledge" ? (
-                        <FileText size={12} className="shrink-0 text-indigo-500" />
-                      ) : (
-                        <CalendarDays size={12} className="shrink-0 text-violet-500" />
-                      )}
-                      <span
-                        className={cn(
-                          "truncate text-xs font-medium",
-                          active ? "text-indigo-700" : "text-slate-700",
-                        )}
-                      >
-                        {doc.title}
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-[10.5px] leading-4 text-slate-400">
-                      {("snippet" in doc && doc.snippet) || doc.summary || doc.relPath}
-                    </p>
-                    <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
-                      <span className="truncate">
-                        {parseTags(doc.tags).slice(0, 3).join(" · ") || "无标签"}
-                      </span>
-                      <span className="shrink-0">{doc.updatedAt.slice(5, 16)}</span>
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-          <div className="border-t border-slate-100 px-4 py-2 text-[10px] text-slate-400">
-            {searching
-              ? "正在搜索正文…"
-              : hits
-                ? `命中 ${filtered.length} 篇 · 正文搜索`
-                : `共 ${docs.length} 篇 · ${docType === "knowledge" ? "知识库" : "会议记录"}`}
-          </div>
-        </aside>
+        <DocSidebar
+          docType={docType}
+          docsCount={docs.length}
+          filtered={filtered}
+          selectedRelPath={selected?.relPath}
+          query={query}
+          onQueryChange={setQuery}
+          allTags={allTags}
+          tagFilter={tagFilter}
+          onTagFilterChange={setTagFilter}
+          loading={loading}
+          searching={searching}
+          hasHits={hits !== null}
+          onSelect={(doc) => void openDoc(doc)}
+        />
 
         {selected ? (
-          <section className="flex min-w-0 flex-1 flex-col bg-white">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h2 className="truncate text-sm font-semibold text-slate-900">
-                    {selected.title}
-                  </h2>
-                  {dirty ? (
-                    <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-600 ring-1 ring-inset ring-amber-200">
-                      未保存
-                    </span>
-                  ) : null}
-                </div>
-                <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
-                  {selected.relPath}
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                {enableTodoExtract ? (
-                  <SecondaryButton onClick={() => void extractTodos()} disabled={extracting}>
-                    {extracting ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : (
-                      <ListChecks size={13} />
-                    )}
-                    提取待办
-                  </SecondaryButton>
-                ) : null}
-                <div className="flex items-center rounded-lg border border-slate-200 p-0.5">
-                  {(
-                    [
-                      ["edit", Pencil],
-                      ["split", Columns2],
-                      ["preview", Eye],
-                    ] as const
-                  ).map(([key, Icon]) => (
-                    <button
-                      key={key}
-                      onClick={() => setMode(key)}
-                      title={key === "edit" ? "编辑" : key === "split" ? "分屏" : "预览"}
-                      className={cn(
-                        "rounded-md p-1.5 transition",
-                        mode === key
-                          ? "bg-slate-900 text-white"
-                          : "text-slate-400 hover:bg-slate-100",
-                      )}
-                    >
-                      <Icon size={13} />
-                    </button>
-                  ))}
-                </div>
-                <SecondaryButton onClick={() => void save()} disabled={!dirty || saving}>
-                  {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                  保存
-                </SecondaryButton>
-                <SecondaryButton onClick={() => setShowRename(true)} title="重命名文档">
-                  <Pencil size={13} />
-                </SecondaryButton>
-                <SecondaryButton onClick={() => setShowTags(true)} title="编辑标签">
-                  <Tag size={13} />
-                </SecondaryButton>
-                <SecondaryButton onClick={() => setShowVersions(true)} title="历史版本">
-                  <History size={13} />
-                </SecondaryButton>
-                <SecondaryButton
-                  onClick={() =>
-                    api.openDocument(selected.relPath).catch((error) =>
-                      notify(errText(error), "error"),
-                    )
-                  }
-                  title="用系统默认编辑器打开"
-                >
-                  <SquareArrowOutUpRight size={13} />
-                </SecondaryButton>
-                <SecondaryButton onClick={() => void handleDelete()} title="删除文档">
-                  <Trash2 size={13} />
-                </SecondaryButton>
-              </div>
-            </div>
-
-            <div
-              className={cn(
-                "grid min-h-0 flex-1",
-                mode === "split" ? "grid-cols-2 divide-x divide-slate-100" : "grid-cols-1",
-              )}
-            >
-              {mode !== "preview" ? (
-                <textarea
-                  ref={textareaRef}
-                  value={content}
-                  onChange={(event) => setContent(event.target.value)}
-                  onKeyDown={(event) => {
-                    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-                      event.preventDefault();
-                      void save();
-                    }
-                  }}
-                  spellCheck={false}
-                  className="h-full w-full resize-none border-0 bg-white px-6 py-5 font-mono text-[12.5px] leading-6 text-slate-700 outline-none"
-                />
-              ) : null}
-              {mode !== "edit" ? (
-                <div className="h-full overflow-y-auto px-7 py-5">
-                  <MarkdownView content={content} />
-                </div>
-              ) : null}
-            </div>
-          </section>
+          <DocEditorPane
+            doc={selected}
+            content={content}
+            onContentChange={setContent}
+            dirty={dirty}
+            saving={saving}
+            mode={mode}
+            onModeChange={setMode}
+            textareaRef={textareaRef}
+            enableTodoExtract={enableTodoExtract}
+            extracting={extracting}
+            onExtractTodos={() => void extractTodos()}
+            onSave={() => void save()}
+            onRename={() => setShowRename(true)}
+            onEditTags={() => setShowTags(true)}
+            onShowVersions={() => setShowVersions(true)}
+            onOpenExternal={() =>
+              api
+                .openDocument(selected.relPath)
+                .catch((error) => notify(errText(error), "error"))
+            }
+            onDelete={() => void handleDelete()}
+          />
         ) : (
           <div className="flex flex-1 items-center justify-center p-8">
             <EmptyState
-              icon={docType === "knowledge" ? <FileText size={22} /> : <CalendarDays size={22} />}
+              icon={
+                docType === "knowledge" ? <FileText size={22} /> : <CalendarDays size={22} />
+              }
               title={emptyTitle}
               description={emptyDescription}
               action={

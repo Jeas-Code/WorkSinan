@@ -6,7 +6,7 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{self, Task};
-use crate::{append_app_log, attachments, runner, workspace, AppSink, AppState};
+use crate::{attachments, logging, runner, workspace, AppSink, AppState};
 
 use super::{resolve_task_output, task_root, NewTaskDto};
 
@@ -164,7 +164,10 @@ pub fn delete_task(app: AppHandle, state: State<'_, AppState>, id: String) -> Re
         if dir.exists() {
             let label = format!("task-{}", &task.id[..task.id.len().min(8)]);
             if let Err(e) = workspace::move_to_trash(&root, &dir, &label) {
-                append_app_log(&root, &format!("任务 {} 产物移入回收站失败: {e}", task.id));
+                logging::append_app_log(
+                    &root,
+                    &format!("任务 {} 产物移入回收站失败: {e}", task.id),
+                );
             }
         }
         db::delete_task(&conn, &id)?;

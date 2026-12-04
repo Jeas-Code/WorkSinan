@@ -18,6 +18,7 @@ import {
   textareaClass,
   Toggle,
 } from "../components/ui";
+import { useConfirm } from "../lib/confirm";
 import { TrashSection } from "./settings/TrashSection";
 import { SchedulerSection } from "./settings/SchedulerSection";
 import { McpSection } from "./settings/McpSection";
@@ -37,6 +38,7 @@ export default function SettingsView({
   theme,
   onThemeChange,
 }: Props) {
+  const confirm = useConfirm();
   const [yamlText, setYamlText] = useState(bootstrap.toolsYaml);
   const [savingYaml, setSavingYaml] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -76,9 +78,10 @@ export default function SettingsView({
       });
       if (typeof picked !== "string") return;
       if (
-        !window.confirm(
-          `确定切换到工作区：\n${picked}\n\n将重新加载该目录下的数据库与文档索引。`,
-        )
+        !(await confirm({
+          title: "切换工作区",
+          message: `确定切换到工作区：\n${picked}\n\n将重新加载该目录下的数据库与文档索引。`,
+        }))
       ) {
         return;
       }

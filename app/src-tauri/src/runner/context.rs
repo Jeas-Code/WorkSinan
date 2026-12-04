@@ -317,3 +317,212 @@ pub fn prepare_context(
     fs::write(&context_path, context).map_err(|e| format!("写入上下文文件失败: {e}"))?;
     Ok((out_dir, context_path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{build_context_content, build_prompt, clipboard_payload, load_context_docs};
+    use crate::db::Task;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn sample_task(output_dir: PathBuf) -> Task {
+        Task {
+            id: "task-1".to_string(),
+            title: "测试任务".to_string(),
+            description: String::new(),
+            status: "done".to_string(),
+            assigned_tool: None,
+            auto_run: false,
+            context_doc_ids: Vec::new(),
+            attachments: Vec::new(),
+            work_dir: None,
+            tags: Vec::new(),
+            output_dir: Some(output_dir.to_string_lossy().to_string()),
+            progress: 100,
+            review_note: None,
+            reviewed_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn context_lists_work_dir_files_and_skips_noisy_dirs() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("node_modules").join("pkg")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("README.md"), "readme").unwrap();
+        fs::write(root.join("src").join("main.ts"), "main").unwrap();
+        fs::write(root.join("docs").join("guide.md"), "guide").unwrap();
+        fs::write(root.join("node_modules").join("pkg").join("index.js"), "x").unwrap();
+        fs::write(root.join(".git").join("config"), "x").unwrap();
+
+        let mut task = sample_task(root.join("out"));
+        task.work_dir = Some(root.to_string_lossy().to_string());
+        let context = build_context_content(&task, &[], Some(root));
+
+        assert!(context.contains("README.md"), "顶层文件应出现在清单里");
+        assert!(context.contains("src/main.ts"), "子目录文件应出现在清单里");
+        assert!(
+            context.contains("docs/guide.md"),
+            "普通子目录应出现在清单里"
+        );
+        assert!(
+            !context.contains("node_modules"),
+            "构建目录不应展开，否则上下文会被撑爆"
+        );
+        assert!(!context.contains(".git/"), "版本库内部文件不应出现在清单里");
+    }
+
+    #[test]
+    fn context_includes_knowledge_and_meeting_documents() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        fs::create_dir_all(dir.path().join("data/knowledge")).unwrap();
+        fs::create_dir_all(dir.path().join("data/meetings")).unwrap();
+        fs::write(
+            dir.path().join("data/knowledge/spec.md"),
+            "---\ntitle: 需求文档\n---\n\n知识库正文",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("data/meetings/sync.md"),
+            "---\ntitle: 同步会议\n---\n\n会议纪要正文",
+        )
+        .unwrap();
+        let conn = crate::db::init(&dir.path().join("test.db")).expect("初始化数据库");
+        let docs = crate::workspace::sync_documents(&conn, dir.path()).expect("同步文档");
+
+        let mut task = sample_task(dir.path().join("out"));
+        task.context_doc_ids = docs.iter().map(|doc| doc.id.clone()).collect();
+        let loaded = load_context_docs(&conn, dir.path(), &task).expect("加载文档");
+        let context = build_context_content(&task, &loaded, Some(dir.path()));
+
+        assert!(context.contains("知识库正文"), "知识库正文必须进入上下文");
+        assert!(
+            context.contains("会议纪要正文"),
+            "会议纪要正文必须进入上下文"
+        );
+        assert!(context.contains("knowledge/spec.md"), "应标明知识库来源");
+        assert!(context.contains("meetings/sync.md"), "应标明会议来源");
+    }
+
+    #[test]
+    fn context_flags_missing_linked_documents() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let conn = crate::db::init(&dir.path().join("test.db")).expect("初始化数据库");
+        let mut task = sample_task(dir.path().join("out"));
+        task.context_doc_ids = vec!["missing-doc-id".to_string()];
+
+        let docs = load_context_docs(&conn, dir.path(), &task).expect("加载文档");
+        let context = build_context_content(&task, &docs, Some(dir.path()));
+
+        assert!(
+            context.contains("missing-doc-id"),
+            "找不到的关联文档必须显式标注，不能静默省略"
+        );
+    }
+
+    #[test]
+    fn prompt_mentions_work_dir_and_all_context_sections() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut task = sample_task(out.clone());
+        task.work_dir = Some(dir.path().to_string_lossy().to_string());
+
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(prompt.contains(dir.path().to_string_lossy().as_ref()));
+        assert!(prompt.contains("本地工作目录文件清单"));
+        assert!(prompt.contains("关联知识库 / 会议文档正文"));
+        assert!(prompt.contains("任务附件清单"));
+    }
+
+    #[test]
+    fn prompt_includes_task_description() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut task = sample_task(out.clone());
+        task.description = "额度与工具监控很多数据项不准确，需要修正完善功能。".to_string();
+
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(
+            prompt.contains("额度与工具监控很多数据项不准确，需要修正完善功能。"),
+            "任务描述必须直接出现在 Prompt 里: {prompt}"
+        );
+    }
+
+    #[test]
+    fn prompt_omits_empty_description_cleanly() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let task = sample_task(out.clone());
+
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(!prompt.contains("任务描述："), "没有描述时不应出现空字段");
+    }
+
+    #[test]
+    fn prompt_includes_tags_and_review_note() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        let mut task = sample_task(out.clone());
+        task.tags = vec!["紧急".to_string(), "后端".to_string()];
+        task.review_note = Some("缺少数据来源".to_string());
+
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        assert!(prompt.contains("任务标签：紧急 / 后端。"));
+        assert!(prompt.contains("上次审核意见（打回原因）：缺少数据来源。"));
+    }
+
+    #[test]
+    fn context_includes_tags_and_review_note() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut task = sample_task(dir.path().join("out"));
+        task.tags = vec!["紧急".to_string(), "后端".to_string()];
+        task.review_note = Some("缺少数据来源".to_string());
+
+        let context = build_context_content(&task, &[], Some(dir.path()));
+        assert!(context.contains("- 标签: 紧急 / 后端"));
+        assert!(context.contains("## 上次审核意见（打回原因）"));
+        assert!(context.contains("缺少数据来源"));
+    }
+
+    #[test]
+    fn context_flags_missing_attachment_file() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut task = sample_task(dir.path().join("out"));
+        task.attachments = vec![crate::db::Attachment {
+            id: "a1".to_string(),
+            name: "missing.png".to_string(),
+            rel_path: "data/attachments/task/missing.png".to_string(),
+            size: 12,
+            kind: "image".to_string(),
+        }];
+
+        let context = build_context_content(&task, &[], Some(dir.path()));
+        assert!(
+            context.contains("文件不存在"),
+            "丢失的附件必须显式标注: {context}"
+        );
+    }
+
+    #[test]
+    fn clipboard_payload_keeps_prompt_and_attachment_paths() {
+        let files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.md")];
+        let payload = clipboard_payload("完整的任务 Prompt", &files);
+
+        assert!(
+            payload.starts_with("完整的任务 Prompt"),
+            "Prompt 必须保留在最前面"
+        );
+        assert!(payload.contains("/tmp/a.png"));
+        assert!(payload.contains("/tmp/b.md"));
+    }
+
+    #[test]
+    fn clipboard_payload_returns_prompt_when_no_attachments() {
+        assert_eq!(clipboard_payload("只有 Prompt", &[]), "只有 Prompt");
+    }
+}

@@ -265,6 +265,20 @@ tools:
     args_template: []
     context_file: "CLAUDE.md"
     mcp_enabled: true
+  workbuddy_desktop:
+    name: "WorkBuddy"
+    mode: "desktop"
+    executable: "workbuddy"
+    args_template: []
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+  trae_cn_desktop:
+    name: "TRAE CN"
+    mode: "desktop"
+    executable: "trae-cn"
+    args_template: ["{{output_dir}}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
   builtin_test:
     name: "内置链路测试 (Node)"
     mode: "cli"
@@ -379,12 +393,14 @@ pub fn sanitize_mcp_host(host: &str) -> String {
 
 /// 常用工具的展示顺序，未列出的按名称排序追加
 pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
-    const PREFERRED: [&str; 6] = [
+    const PREFERRED: [&str; 8] = [
         "codex_cli",
         "claude_cli",
         "antigravity_cli",
         "antigravity_desktop",
         "claude_desktop",
+        "workbuddy_desktop",
+        "trae_cn_desktop",
         "builtin_test",
     ];
     let mut keys: Vec<String> = Vec::new();

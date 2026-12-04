@@ -74,6 +74,28 @@ tools:
     context_file: "CLAUDE.md"
     mcp_enabled: true
 
+  workbuddy_desktop:
+    name: "WorkBuddy"
+    mode: "desktop"
+    # 如不在 PATH 中，请填写可执行文件的绝对路径
+    # Windows 示例: C:\Users\<用户名>\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe
+    # macOS 示例: /Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy
+    executable: "workbuddy"
+    args_template: []
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+
+  trae_cn_desktop:
+    name: "TRAE CN"
+    mode: "desktop"
+    # 如不在 PATH 中，请填写可执行文件的绝对路径
+    # Windows 示例: C:\Users\<用户名>\AppData\Local\Programs\Trae CN\Trae CN.exe
+    # macOS 示例: /Applications/Trae CN.app/Contents/MacOS/Trae CN
+    executable: "trae-cn"
+    args_template: ["{output_dir}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+
   builtin_test:
     name: "内置链路测试 (Node)"
     mode: "cli"

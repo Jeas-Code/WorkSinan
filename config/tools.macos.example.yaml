@@ -1,0 +1,111 @@
+# WorkSinan · macOS 工具配置示例
+#
+# 使用方法：
+#   1. 将本文件复制为工作区下的 config/tools.yaml；
+#   2. 按实际安装路径修改 executable（尤其是 .app 程序的真实可执行文件路径）；
+#   3. 重启 WorkSinan，或在「系统设置 → tools.yaml」中粘贴保存。
+#
+# 占位符说明：
+#   {prompt}          任务提示词
+#   {output_dir}      本次任务的产物目录 outputs/<task_id>/
+#   {workspace_root}  当前工作区根目录
+#
+# 路径提示：
+#   - GUI 程序的可执行文件位于 /Applications/<名称>.app/Contents/MacOS/<二进制名>
+#   - 含空格的路径直接放在双引号内即可，无需手动转义
+#   - CLI 工具通过 zsh/bash 登录 shell 启动，PATH 中可找到的命令只需写命令名
+
+workspace_root: "/Users/<用户名>/WorkSinan"
+
+scheduler:
+  enabled: true
+  interval_seconds: 60
+  max_concurrency: 2
+
+mcp_server:
+  host: "127.0.0.1"
+  port: 18765
+
+tools:
+  codex_cli:
+    name: "Codex CLI"
+    mode: "cli"
+    executable: "codex"
+    args_template: ["exec", "--full-auto", "{prompt}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+    quota:
+      type: "window_limit"
+      max_requests_per_5h: 50
+      warn_threshold: 0.8
+
+  claude_cli:
+    name: "Claude Code"
+    mode: "cli"
+    executable: "claude"
+    args_template: ["-p", "{prompt}", "--output-format", "stream-json"]
+    context_file: "CLAUDE.md"
+    mcp_enabled: true
+    quota:
+      type: "token_billing"
+      monthly_budget_usd: 100.0
+      warn_threshold: 0.85
+
+  antigravity_cli:
+    name: "Antigravity CLI"
+    mode: "cli"
+    # 若 agy 不在 PATH 中，请改成绝对路径，例如 /Users/<用户名>/.antigravity/bin/agy
+    executable: "agy"
+    args_template: ["--print", "{prompt}"]
+    context_file: "GEMINI.md"
+    mcp_enabled: true
+    quota:
+      type: "daily_limit"
+      max_requests_per_day: 200
+      warn_threshold: 0.8
+
+  antigravity_desktop:
+    name: "Antigravity IDE"
+    mode: "desktop"
+    # 安装到其他位置时请同步修改
+    executable: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+    args_template: ["{output_dir}"]
+    context_file: "GEMINI.md"
+    mcp_enabled: true
+
+  claude_desktop:
+    name: "Claude Desktop"
+    mode: "desktop"
+    executable: "/Applications/Claude.app/Contents/MacOS/Claude"
+    args_template: []
+    context_file: "CLAUDE.md"
+    mcp_enabled: true
+
+  workbuddy_desktop:
+    name: "WorkBuddy"
+    mode: "desktop"
+    # 未安装时请删除本条目，或改成实际路径
+    executable: "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy"
+    args_template: []
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+
+  trae_cn_desktop:
+    name: "TRAE CN"
+    mode: "desktop"
+    # 国际版通常为 /Applications/Trae.app/Contents/MacOS/Trae
+    executable: "/Applications/Trae CN.app/Contents/MacOS/Trae CN"
+    args_template: ["{output_dir}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+
+  builtin_test:
+    name: "内置链路测试 (Node)"
+    mode: "cli"
+    executable: "node"
+    args_template: ["{workspace_root}/config/test_agent.js", "{output_dir}"]
+    context_file: "AGENTS.md"
+    quota:
+      type: "daily_limit"
+      max_requests_per_day: 100
+      warn_threshold: 0.8

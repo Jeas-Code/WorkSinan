@@ -765,7 +765,10 @@ fn launch_desktop(
     sink.status(&task.id, "waiting_review", 50);
     sink.notify(
         "已唤起桌面 AI 工具",
-        &format!("{} 已打开产物目录，Prompt 已复制到剪贴板", tool.name),
+        &format!(
+            "{} 已启动，Prompt 已复制到剪贴板，产物目录 {}",
+            tool.name, vars.output_dir
+        ),
     );
 
     let watch_dir = out_dir.to_path_buf();

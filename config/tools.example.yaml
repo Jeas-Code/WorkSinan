@@ -81,6 +81,17 @@ tools:
       max_requests_per_day: 200
       warn_threshold: 0.8
 
+  codex_desktop:
+    name: "Codex Desktop"
+    mode: "desktop"
+    # 走 Codex CLI 的 `codex app` 唤起桌面端（未安装时会自动打开安装包）。
+    # 若想让客户端直接按 .app / .exe 唤起，把 executable 改成完整路径，
+    # 同时把 args_template 改为 ["{work_dir}"]。
+    executable: "codex"
+    args_template: ["app", "{work_dir}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+
   antigravity_desktop:
     name: "Antigravity IDE"
     mode: "desktop"

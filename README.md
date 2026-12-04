@@ -29,7 +29,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **主动巡检调度器**：按设定间隔自动派发待办任务，可配置开关、轮询间隔与并发数；桌面工具同样占用并发位，不会被重复派发。设置页展示上次巡检、派发数量、跳过原因与下次巡检时间。
 - **知识库**：以 Markdown + YAML Frontmatter 沉淀资料，支持标签筛选与标题/正文全文搜索、文档重命名、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图，有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（md / txt / csv / Word / Excel 自动转成 Markdown）。
 - **会议中心**：记录会议纪要，一键把 `- [ ]` 待办项转为任务，并自动关联会议文档作为上下文；同样支持「导入文件 / 导入目录」批量导入已有纪要。`data/meetings/` 目录还会被实时监听，直接往里面放 Markdown 文件也会自动入库并弹出通知。
-- **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Antigravity IDE、Claude Desktop、WorkBuddy、TRAE CN 七个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限后派发会被拒绝；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
+- **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Codex Desktop、Antigravity IDE、Claude Desktop、WorkBuddy、TRAE CN 八个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限后派发会被拒绝；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
 - **本地 MCP Server**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，支持任务领取、进度上报、完成回传与失败上报；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
 - **桌面体验**：单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、浅色 / 深色 / 跟随系统主题、记忆窗口大小与位置；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
@@ -74,7 +74,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - Node.js 18+（推荐 20+）
 - Rust stable（通过 [rustup](https://rustup.rs/) 安装）
 - Tauri v2 系统依赖：Windows 需要 WebView2 与 MSVC Build Tools；macOS 需要 Xcode Command Line Tools
-- 至少一个可用的 AI 工具：CLI（Codex CLI / Claude Code / Antigravity CLI）用于后台自动执行，或桌面客户端（Antigravity IDE / Claude Desktop / WorkBuddy / TRAE CN）用于一键唤起；首次启动会生成这七个工具的预设，按需调整可执行文件路径即可
+- 至少一个可用的 AI 工具：CLI（Codex CLI / Claude Code / Antigravity CLI）用于后台自动执行，或桌面客户端（Codex Desktop / Antigravity IDE / Claude Desktop / WorkBuddy / TRAE CN）用于一键唤起；首次启动会生成这八个工具的预设，按需调整可执行文件路径即可
 
 ### 开发模式
 
@@ -165,6 +165,7 @@ WorkSinan/
 | `codex_cli` | Codex CLI | `cli` | `codex exec --json`，按增量累加 Token，5 小时 50 次上限 |
 | `claude_cli` | Claude Code | `cli` | `claude -p --output-format stream-json`，月度预算 100 美元 |
 | `antigravity_cli` | Antigravity CLI | `cli` | `agy run --prompt`，每日 200 次上限 |
+| `codex_desktop` | Codex Desktop | `desktop` | `codex app <工作目录>` 唤起桌面端（未安装时打开安装包），Prompt 与附件进剪贴板 |
 | `antigravity_desktop` | Antigravity IDE | `desktop` | 唤起 IDE（可带本地工作目录），Prompt 与附件进剪贴板 |
 | `claude_desktop` | Claude Desktop | `desktop` | 无 CLI 参数，Prompt 与附件进剪贴板，可配合 MCP 回传进度 |
 | `workbuddy_desktop` | WorkBuddy | `desktop` | 无 CLI 参数，Prompt 与附件进剪贴板 |

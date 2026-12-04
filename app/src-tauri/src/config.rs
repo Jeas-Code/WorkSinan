@@ -249,6 +249,13 @@ tools:
       type: "daily_limit"
       max_requests_per_day: 200
       warn_threshold: 0.8
+  codex_desktop:
+    name: "Codex Desktop"
+    mode: "desktop"
+    executable: "codex"
+    args_template: ["app", "{{work_dir}}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
   antigravity_desktop:
     name: "Antigravity IDE"
     mode: "desktop"
@@ -522,10 +529,11 @@ pub fn sanitize_mcp_host(host: &str) -> String {
 
 /// 常用工具的展示顺序，未列出的按名称排序追加
 pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
-    const PREFERRED: [&str; 7] = [
+    const PREFERRED: [&str; 8] = [
         "codex_cli",
         "claude_cli",
         "antigravity_cli",
+        "codex_desktop",
         "antigravity_desktop",
         "claude_desktop",
         "workbuddy_desktop",

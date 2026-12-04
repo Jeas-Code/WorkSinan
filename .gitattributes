@@ -1,0 +1,4 @@
+# Windows 脚本保持 CRLF，避免 cmd 解析 goto / 括号块出错
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

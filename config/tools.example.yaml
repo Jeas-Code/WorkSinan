@@ -12,7 +12,8 @@
 # 产物仍写入 {output_dir}，因此 CLI 参数里通常需要把产物目录加入可写范围（如 --add-dir）。
 #
 # usage_format（可选）声明该工具 token/费用输出的格式：
-#   json  —— 只解析结构化 JSON 事件（如 Claude Code 的 --output-format stream-json）
+#   json  —— 只解析结构化 JSON 事件（如 Claude Code 的 --output-format stream-json、
+#            Codex 的 --json，用量在 turn.completed 事件的 usage 字段里）
 #   text  —— 只解析文本中的 input/output token、cost 等关键字
 #   留空  —— 自动识别（先 JSON 后文本）
 # usage_aggregate（可选）多轮输出的用量聚合方式：
@@ -40,8 +41,11 @@ tools:
     name: "Codex CLI"
     mode: "cli"
     executable: "codex"
-    args_template: ["exec", "--full-auto", "--add-dir", "{output_dir}", "{prompt}"]
+    # danger-full-access 会关闭 Codex 沙箱（可读写任意路径、可联网）。
+    # 只在信任任务来源时使用；需要收紧时换成 -s workspace-write，并只挂载 {work_dir}。
+    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{output_dir}", "{prompt}"]
     context_file: "AGENTS.md"
+    usage_format: "json"
     usage_aggregate: "sum"
     quota:
       type: "window_limit"

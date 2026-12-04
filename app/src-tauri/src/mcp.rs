@@ -330,7 +330,10 @@ async fn process_message(state: &Arc<McpShared>, message: Value) -> Option<Value
                 id,
                 json!({
                     "protocolVersion": protocol_version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    },
                     "serverInfo": {
                         "name": "worksinan",
                         "title": "WorkSinan 本地工作台",
@@ -342,6 +345,11 @@ async fn process_message(state: &Arc<McpShared>, message: Value) -> Option<Value
         }
         "ping" => Some(rpc_result(id, json!({}))),
         "tools/list" => Some(rpc_result(id, tool_list())),
+        // 本服务不提供资源/提示词，但需按协议返回空列表而非 -32601，
+        // 否则客户端（如 Codex）探测能力时会刷出 "未知方法" 错误。
+        "resources/list" => Some(rpc_result(id, json!({ "resources": [] }))),
+        "resources/templates/list" => Some(rpc_result(id, json!({ "resourceTemplates": [] }))),
+        "prompts/list" => Some(rpc_result(id, json!({ "prompts": [] }))),
         "tools/call" => {
             let name = params
                 .get("name")

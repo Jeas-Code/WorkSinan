@@ -64,6 +64,8 @@ npm run tauri build
 
 构建产物位于 `app/src-tauri/target/release/bundle/`。Windows 生成 `.msi` / `.exe`，macOS 生成 `.app` / `.dmg`。
 
+Windows 上也可以直接双击仓库根目录的 `start.bat`：它会比对 `app/dist/index.html` 与 `release/worksinan.exe` 的时间戳，需要时执行 `npx tauri build --no-bundle`，再校验 exe 里确实嵌入了 `assets/index-*.js` 后启动。**不要用 `cargo build --release` 代替打包**——那样只编译 Rust，exe 里没有前端资源，窗口会显示 `ERR_CONNECTION_REFUSED`。
+
 Windows 安装器默认使用简体中文（WiX `zh-CN`、NSIS `SimpChinese`），配置见 `app/src-tauri/tauri.conf.json` 的 `bundle.windows`。正式分发前建议配置 Windows 代码签名证书（`tauri.conf.json` 的 `bundle.windows.certificateThumbprint` + `digestAlgorithm`，或 CI 中注入对应证书环境变量），否则 SmartScreen 会提示未知发布者；仓库中不保存任何证书。
 
 > 当前版本**未接入自动更新**：`Cargo.toml` 中没有 `tauri-plugin-updater`，`tauri.conf.json` 也未开启 `bundle.createUpdaterArtifacts`，因此 `TAURI_SIGNING_PRIVATE_KEY` 这类**更新签名**密钥对本项目无效，升级方式为重新下载安装包覆盖安装。如需自动更新，需先加入 updater 插件、配置 `plugins.updater.pubkey` 与更新端点，再启用上面两个开关。

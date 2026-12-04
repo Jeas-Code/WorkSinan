@@ -217,8 +217,11 @@ tools:
     name: "Codex CLI"
     mode: "cli"
     executable: "codex"
-    args_template: ["exec", "--full-auto", "--add-dir", "{{output_dir}}", "{{prompt}}"]
+    # danger-full-access 会关闭 Codex 沙箱（可读写任意路径、可联网），
+    # 只在信任任务来源时使用；需要收紧时换成 -s workspace-write。
+    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{{output_dir}}", "{{prompt}}"]
     context_file: "AGENTS.md"
+    usage_format: "json"
     usage_aggregate: "sum"
     quota:
       type: "window_limit"

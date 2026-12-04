@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WorkAssistant 内置链路测试 Agent
+ * WorkSinan 内置链路测试 Agent
  * 真实执行：读取派发时生成的上下文文件，输出过程日志，落盘产物并汇报 token 用量。
  * 用法：node test_agent.js <output_dir>
  */
@@ -45,7 +45,7 @@ async function main() {
     "",
     "## 交付说明",
     "",
-    "本文件由 WorkAssistant 内置链路测试 Agent 真实生成，用于验证任务派发、日志流、产物落盘与额度统计的完整链路。",
+    "本文件由 WorkSinan 内置链路测试 Agent 真实生成，用于验证任务派发、日志流、产物落盘与额度统计的完整链路。",
     "",
     "## 已完成事项",
     "",

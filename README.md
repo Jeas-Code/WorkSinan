@@ -1,13 +1,15 @@
-# WorkAssistant
+# WorkSinan · 司南
 
-> 本地优先的主动式 AI 工作任务台：把知识沉淀、会议待办、AI 工具调度与产物管理收拢到同一个桌面工作区。
+> 本地优先的 AI 工作指南针：把知识沉淀、会议待办、AI 工具调度与产物管理收拢到同一个桌面工作区。
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Tauri](https://img.shields.io/badge/Tauri-2.x-24C8DB)
 ![React](https://img.shields.io/badge/React-18-61DAFB)
 ![Rust](https://img.shields.io/badge/Rust-stable-000000)
 
-WorkAssistant 是一个基于 Tauri v2 的桌面应用。所有数据保存在本地工作区，不依赖云端服务。它可以把任务派发给本机的 Codex CLI、Claude Code、Antigravity 等 AI 工具，也可以通过本地 MCP Server 让 Claude Desktop 等客户端反向领取任务并回传结果。
+WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。所有数据保存在本地工作区，不依赖云端服务。它可以把任务派发给本机的 Codex CLI、Claude Code、Antigravity 等 AI 工具，也可以通过本地 MCP Server 让 Claude Desktop 等客户端反向领取任务并回传结果。
+
+名字取自中国古代指南针「司南」：数据留在本地，方向交给 WorkSinan。
 
 ## 功能特性
 
@@ -40,8 +42,8 @@ WorkAssistant 是一个基于 Tauri v2 的桌面应用。所有数据保存在�
 ### 开发模式
 
 ```bash
-git clone https://github.com/Jeas-Code/WorkAssistant.git
-cd WorkAssistant/app
+git clone https://github.com/Jeas-Code/WorkSinan.git
+cd WorkSinan/app
 npm install
 npm run tauri dev
 ```
@@ -57,10 +59,15 @@ npm run tauri build
 
 ## 工作区结构
 
-应用首次启动时会自动创建所需目录和配置文件。Windows 默认工作区为 `C:\Programs\WorkAssistant`，macOS / Linux 默认为 `~/WorkAssistant`，可在「系统设置」页切换。
+应用首次启动时会自动创建所需目录和配置文件。新安装的默认工作区为：
+
+- Windows：`C:\Programs\WorkSinan`
+- macOS / Linux：`~/WorkSinan`
+
+若检测到旧版 `WorkAssistant` 工作区，客户端会自动沿用旧路径，已有任务、知识与产物无需迁移；也可以随时在「系统设置」页切换工作区。
 
 ```text
-WorkAssistant/
+WorkSinan/
 ├── app/                       # Tauri 客户端（React 前端 + Rust 后端）
 ├── config/
 │   ├── tools.example.yaml     # 工具与调度配置示例
@@ -72,6 +79,10 @@ WorkAssistant/
 ```
 
 `data/`、`outputs/`、`logs/`、`config/tools.yaml` 属于本地运行数据，已在 `.gitignore` 中排除。
+
+### 从 WorkAssistant 升级
+
+首次启动 WorkSinan 时，客户端会自动读取旧版 `WorkAssistant/client.json` 客户端配置并迁移到 `WorkSinan/client.json`，原工作区与数据库保持原位，不会丢失已有数据。
 
 ## 配置说明
 
@@ -107,15 +118,21 @@ WorkAssistant/
 ```json
 {
   "mcpServers": {
-    "workassistant": {
+    "worksinan": {
       "command": "node",
       "args": [
-        "/absolute/path/to/WorkAssistant/config/mcp_stdio_bridge.js",
+        "/absolute/path/to/WorkSinan/config/mcp_stdio_bridge.js",
         "http://127.0.0.1:18765/mcp"
       ]
     }
   }
 }
+```
+
+也可以使用 CLI 注册：
+
+```bash
+claude mcp add --transport http worksinan http://127.0.0.1:18765/mcp
 ```
 
 ## 项目结构

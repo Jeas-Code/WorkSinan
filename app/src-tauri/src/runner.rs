@@ -73,7 +73,7 @@ fn context_file_name(tool: &ToolDef) -> String {
 
 fn build_context_content(task: &Task, docs: &[(String, String, String)]) -> String {
     let mut out = String::new();
-    out.push_str("# WorkAssistant 任务上下文\n\n");
+    out.push_str("# WorkSinan 任务上下文\n\n");
     out.push_str("## 任务信息\n\n");
     out.push_str(&format!("- 任务 ID: {}\n", task.id));
     out.push_str(&format!("- 任务标题: {}\n", task.title));
@@ -97,7 +97,7 @@ fn build_context_content(task: &Task, docs: &[(String, String, String)]) -> Stri
             out.push_str("\n\n---\n\n");
         }
     }
-    out.push_str("\n> 本文件由 WorkAssistant 自动生成，用于向 AI 工具注入任务上下文。\n");
+    out.push_str("\n> 本文件由 WorkSinan 自动生成，用于向 AI 工具注入任务上下文。\n");
     out
 }
 
@@ -125,7 +125,7 @@ fn build_prompt(task: &Task, context_file: &str, output_dir: &Path) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "你是 WorkAssistant 派发的执行代理。任务：{title}。说明：{desc}。完整上下文已写入当前工作目录的 {context_file}，请先阅读该文件。所有产物请写入当前工作目录 {}，完成后在 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
+        "你是 WorkSinan 派发的执行代理。任务：{title}。说明：{desc}。完整上下文已写入当前工作目录的 {context_file}，请先阅读该文件。所有产物请写入当前工作目录 {}，完成后在 RESULT.md 中写入 200 字以内的完成摘要。任务ID：{}",
         output_dir.to_string_lossy(),
         task.id
     )
@@ -353,8 +353,8 @@ fn fail_before_spawn(
         let _ = db::finish_run(&conn, run_id, -1);
         let _ = db::set_task_status(&conn, task_id, "failed", Some(0));
     }
-    append_log(log_path, &format!("[WorkAssistant] {message}"));
-    sink.log(task_id, &format!("[WorkAssistant] {message}"));
+    append_log(log_path, &format!("[WorkSinan] {message}"));
+    sink.log(task_id, &format!("[WorkSinan] {message}"));
     sink.status(task_id, "failed", 0);
     sink.notify("任务派发失败", message);
 }
@@ -452,14 +452,14 @@ pub async fn dispatch(
     sink.log(
         &task_id,
         &format!(
-            "[WorkAssistant] 已生成上下文 {}，产物目录 {}",
+            "[WorkSinan] 已生成上下文 {}，产物目录 {}",
             context_path.display(),
             out_dir.display()
         ),
     );
     append_log(
         &log_path,
-        &format!("[WorkAssistant] 上下文文件: {}", context_path.display()),
+        &format!("[WorkSinan] 上下文文件: {}", context_path.display()),
     );
     sink.status(&task_id, "running", 5);
 
@@ -518,7 +518,7 @@ pub async fn dispatch(
         );
     }
 
-    append_log(&log_path, &format!("[WorkAssistant] 子进程 PID: {pid}"));
+    append_log(&log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
 
     let monitor_db = db_handle.clone();
     let monitor_running = running.clone();
@@ -634,7 +634,7 @@ async fn monitor_cli(
     }
 
     let summary = format!(
-        "[WorkAssistant] 执行结束：退出码 {exit_code}，状态 {status}，token 输入 {} / 输出 {}，预估费用 ${:.4}",
+        "[WorkSinan] 执行结束：退出码 {exit_code}，状态 {status}，token 输入 {} / 输出 {}，预估费用 ${:.4}",
         usage.input_tokens, usage.output_tokens, usage.cost_usd
     );
     append_log(&log_path, &summary);
@@ -690,8 +690,8 @@ fn launch_desktop(
             if let Ok(conn) = db_handle.lock() {
                 let _ = db::set_task_status(&conn, &task.id, "failed", Some(0));
             }
-            append_log(log_path, &format!("[WorkAssistant] {message}"));
-            sink.log(&task.id, &format!("[WorkAssistant] {message}"));
+            append_log(log_path, &format!("[WorkSinan] {message}"));
+            sink.log(&task.id, &format!("[WorkSinan] {message}"));
             sink.status(&task.id, "failed", 0);
             sink.notify("唤起桌面工具失败", &message);
             return Err(message);
@@ -718,14 +718,14 @@ fn launch_desktop(
     append_log(
         log_path,
         &format!(
-            "[WorkAssistant] 已唤起 {}，核心 Prompt 已复制到剪贴板，后台监听产物目录",
+            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板，后台监听产物目录",
             tool.name
         ),
     );
     sink.log(
         &task.id,
         &format!(
-            "[WorkAssistant] 已唤起 {}，核心 Prompt 已复制到剪贴板，等待你在应用内生成产物",
+            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板，等待你在应用内生成产物",
             tool.name
         ),
     );

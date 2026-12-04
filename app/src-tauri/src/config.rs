@@ -122,22 +122,41 @@ pub struct ConfigBundle {
     pub raw_yaml: String,
 }
 
-pub const WINDOWS_DEFAULT_WORKSPACE: &str = r"C:\Programs\WorkAssistant";
+pub const WINDOWS_DEFAULT_WORKSPACE: &str = r"C:\Programs\WorkSinan";
+pub const LEGACY_WINDOWS_DEFAULT_WORKSPACE: &str = r"C:\Programs\WorkAssistant";
 
 pub fn default_workspace_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        PathBuf::from(r"C:\Programs\WorkAssistant")
+        let current = PathBuf::from(WINDOWS_DEFAULT_WORKSPACE);
+        let legacy = PathBuf::from(LEGACY_WINDOWS_DEFAULT_WORKSPACE);
+        // 品牌升级后沿用旧工作区，确保已有任务与文档无需迁移
+        if !current.exists() && legacy.exists() {
+            return legacy;
+        }
+        current
     }
     #[cfg(not(target_os = "windows"))]
     {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("WorkAssistant")
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let current = home.join("WorkSinan");
+        let legacy = home.join("WorkAssistant");
+        // 品牌升级后沿用旧工作区，确保已有任务与文档无需迁移
+        if !current.exists() && legacy.exists() {
+            return legacy;
+        }
+        current
     }
 }
 
 fn client_config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("WorkSinan")
+        .join("client.json")
+}
+
+fn legacy_client_config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("WorkAssistant")
@@ -150,15 +169,26 @@ struct ClientConfig {
     workspace_root: String,
 }
 
+fn read_client_workspace(path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(path).ok()?;
+    let cfg = serde_json::from_str::<ClientConfig>(&raw).ok()?;
+    let trimmed = cfg.workspace_root.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 pub fn load_client_workspace() -> PathBuf {
     let path = client_config_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<ClientConfig>(&raw) {
-            let p = PathBuf::from(cfg.workspace_root.trim());
-            if !cfg.workspace_root.trim().is_empty() {
-                return p;
-            }
-        }
+    if let Some(root) = read_client_workspace(&path) {
+        return root;
+    }
+    if let Some(root) = read_client_workspace(&legacy_client_config_path()) {
+        // 首次以新品牌启动时，把旧客户端配置迁移到新目录
+        let _ = save_client_workspace(&root);
+        return root;
     }
     default_workspace_root()
 }

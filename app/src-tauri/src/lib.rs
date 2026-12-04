@@ -246,16 +246,16 @@ fn append_app_log(root: &Path, message: &str) {
 fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let quit = MenuItem::with_id(app, "quit", "退出 WorkAssistant", true, None::<&str>)
+    let quit = MenuItem::with_id(app, "quit", "退出 WorkSinan", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let menu = Menu::with_items(app, &[&show, &quit])
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
         .map_err(|e| format!("加载托盘图标失败: {e}"))?;
 
-    TrayIconBuilder::with_id("workassistant-tray")
+    TrayIconBuilder::with_id("worksinan-tray")
         .icon(icon)
-        .tooltip("WorkAssistant")
+        .tooltip("WorkSinan")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -369,7 +369,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     ) {
         append_app_log(&root, &format!("[watcher] 启动会议目录监听失败: {e}"));
     }
-    append_app_log(&root, "WorkAssistant 启动完成");
+    append_app_log(&root, "WorkSinan 启动完成");
     Ok(())
 }
 
@@ -1028,7 +1028,7 @@ fn mcp_config_snippet(state: State<'_, AppState>) -> Result<McpSnippetDto, Strin
     let url = mcp_url(&state)?;
     let value = json!({
         "mcpServers": {
-            "workassistant": {
+            "worksinan": {
                 "url": url
             }
         }
@@ -1036,7 +1036,7 @@ fn mcp_config_snippet(state: State<'_, AppState>) -> Result<McpSnippetDto, Strin
     Ok(McpSnippetDto {
         url: url.clone(),
         json: serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
-        cli: format!("claude mcp add --transport http workassistant {url}"),
+        cli: format!("claude mcp add --transport http worksinan {url}"),
     })
 }
 
@@ -1162,7 +1162,7 @@ fn write_mcp_config_file(state: State<'_, AppState>, path: String) -> Result<Str
         servers
             .as_object_mut()
             .expect("mcpServers object")
-            .insert("workassistant".to_string(), entry);
+            .insert("worksinan".to_string(), entry);
     }
 
     if target.exists() {
@@ -1227,5 +1227,5 @@ pub fn run() {
             write_mcp_config_file
         ])
         .run(tauri::generate_context!())
-        .expect("启动 WorkAssistant 失败");
+        .expect("启动 WorkSinan 失败");
 }

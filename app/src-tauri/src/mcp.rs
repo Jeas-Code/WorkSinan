@@ -115,7 +115,7 @@ async fn handle_health(State(state): State<Arc<McpShared>>) -> Response {
         .unwrap_or(18765);
     Json(json!({
         "status": "ok",
-        "name": "WorkAssistant MCP Server",
+        "name": "WorkSinan MCP Server",
         "version": env!("CARGO_PKG_VERSION"),
         "endpoint": format!("/mcp"),
         "port": port
@@ -127,7 +127,7 @@ async fn handle_get() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, "POST, OPTIONS")],
-        "WorkAssistant MCP Server 使用 Streamable HTTP，请使用 POST 调用 /mcp",
+        "WorkSinan MCP Server 使用 Streamable HTTP，请使用 POST 调用 /mcp",
     )
         .into_response()
 }
@@ -253,11 +253,11 @@ async fn process_message(state: &Arc<McpShared>, message: Value) -> Option<Value
                     "protocolVersion": protocol_version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": {
-                        "name": "workassistant",
-                        "title": "WorkAssistant 本地工作台",
+                        "name": "worksinan",
+                        "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkAssistant 本地任务与知识库服务。可列出待办、读取知识/会议文档、领取并完成任务。"
+                    "instructions": "WorkSinan 本地任务与知识库服务。可列出待办、读取知识/会议文档、领取并完成任务。"
                 }),
             ))
         }
@@ -285,7 +285,7 @@ fn tool_list() -> Value {
         "tools": [
             {
                 "name": "list_pending_tasks",
-                "description": "获取 WorkAssistant 中待处理的任务列表（todo / queued）",
+                "description": "获取 WorkSinan 中待处理的任务列表（todo / queued）",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "WorkAssistant",
+  "productName": "WorkSinan",
   "version": "0.1.0",
-  "identifier": "com.workassistant.app",
+  "identifier": "com.worksinan.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "WorkAssistant",
+        "title": "WorkSinan",
         "width": 1440,
         "height": 920,
         "minWidth": 1120,

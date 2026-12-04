@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * WorkAssistant MCP stdio <-> Streamable HTTP 桥接器
+ * WorkSinan MCP stdio <-> Streamable HTTP 桥接器
  *
  * 用法：node mcp_stdio_bridge.js [http://127.0.0.1:18765/mcp]
- * 供仅支持 stdio 的 MCP 客户端（如 Claude Desktop）连接本地 WorkAssistant MCP 服务。
+ * 供仅支持 stdio 的 MCP 客户端（如 Claude Desktop）连接本地 WorkSinan MCP 服务。
  */
 const readline = require('node:readline');
 
@@ -111,7 +111,7 @@ rl.on('line', (line) => {
     return;
   }
   queue = queue.then(() => forward(trimmed)).catch((error) => {
-    process.stderr.write('[workassistant-mcp-bridge] ' + (error && error.stack ? error.stack : error) + '\n');
+    process.stderr.write('[worksinan-mcp-bridge] ' + (error && error.stack ? error.stack : error) + '\n');
   });
 });
 rl.on('close', () => {

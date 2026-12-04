@@ -93,7 +93,7 @@ export default function SettingsView({
       const picked = await open({
         directory: true,
         multiple: false,
-        title: "选择 WorkAssistant 工作区目录",
+        title: "选择 WorkSinan 工作区目录",
       });
       if (typeof picked !== "string") return;
       if (
@@ -169,7 +169,7 @@ export default function SettingsView({
   const writeClientConfig = async (client: McpClient) => {
     if (
       !window.confirm(
-        `将把 workassistant 服务器写入：\n${client.path}\n\n已有配置会保留，并自动创建 .bak 备份。`,
+        `将把 worksinan 服务器写入：\n${client.path}\n\n已有配置会保留，并自动创建 .bak 备份。`,
       )
     ) {
       return;
@@ -442,7 +442,7 @@ export default function SettingsView({
           </SectionCard>
 
           <p className="pb-6 text-center text-[10.5px] text-slate-400">
-            WorkAssistant v{bootstrap.appVersion} · 关闭窗口将驻留系统托盘，主动巡检与 MCP 服务保持运行
+            WorkSinan v{bootstrap.appVersion} · 关闭窗口将驻留系统托盘，主动巡检与 MCP 服务保持运行
           </p>
         </div>
       </div>

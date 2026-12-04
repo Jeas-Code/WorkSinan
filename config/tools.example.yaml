@@ -1,4 +1,4 @@
-# WorkAssistant 工具与调度配置示例
+# WorkSinan 工具与调度配置示例
 #
 # 客户端首次启动时会自动在工作区生成 config/tools.yaml，通常无需手动创建。
 # 如需自定义，可将本文件复制为 config/tools.yaml 后按需修改。

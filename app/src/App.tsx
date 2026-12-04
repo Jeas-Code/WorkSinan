@@ -98,7 +98,7 @@ export default function App() {
       <div className="flex h-full items-center justify-center bg-slate-50 p-8">
         <div className="max-w-lg rounded-2xl border border-rose-200 bg-white p-8 text-center shadow-card">
           <XCircle className="mx-auto mb-3 text-rose-500" size={36} />
-          <h1 className="text-lg font-semibold text-slate-900">WorkAssistant 初始化失败</h1>
+          <h1 className="text-lg font-semibold text-slate-900">WorkSinan 初始化失败</h1>
           <p className="mt-2 text-sm leading-6 text-slate-500">{loadError}</p>
           <button
             onClick={() => void refreshBootstrap()}
@@ -115,7 +115,7 @@ export default function App() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 bg-slate-950 text-slate-300">
         <Loader2 className="animate-spin" size={28} />
-        <p className="text-xs tracking-wide text-slate-400">正在启动 WorkAssistant 工作台…</p>
+        <p className="text-xs tracking-wide text-slate-400">正在启动 WorkSinan · 司南…</p>
       </div>
     );
   }
@@ -130,8 +130,8 @@ export default function App() {
             W
           </div>
           <div>
-            <p className="text-sm font-semibold text-white">WorkAssistant</p>
-            <p className="text-[11px] text-slate-500">本地主动式 AI 工作台</p>
+            <p className="text-sm font-semibold text-white">WorkSinan</p>
+            <p className="text-[11px] text-slate-500">司南 · 本地 AI 工作指南针</p>
           </div>
         </div>
 

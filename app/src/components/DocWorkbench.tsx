@@ -542,7 +542,7 @@ export default function DocWorkbench({
             <input
               value={newTags}
               onChange={(event) => setNewTags(event.target.value)}
-              placeholder="会议, 需求, WorkAssistant"
+              placeholder="会议, 需求, WorkSinan"
               className={inputClass}
             />
           </Field>

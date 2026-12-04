@@ -1,4 +1,4 @@
-//! WorkAssistant 链路自检工具
+//! WorkSinan 链路自检工具
 //!
 //! 用法：
 //!   cargo run --example selftest            创建任务并执行完整 CLI 链路
@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use work_assistant_lib::config;
-use work_assistant_lib::db;
-use work_assistant_lib::runner::{self, EventSink};
-use work_assistant_lib::workspace;
+use worksinan_lib::config;
+use worksinan_lib::db;
+use worksinan_lib::runner::{self, EventSink};
+use worksinan_lib::workspace;
 
 struct ConsoleSink;
 

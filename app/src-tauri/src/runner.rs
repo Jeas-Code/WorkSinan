@@ -321,6 +321,25 @@ fn parse_usage(line: &str) -> Option<Usage> {
     }
 }
 
+/// 工具不输出百分比时的进度估算：随时间向 92% 渐近，避免进度条长时间停在 5%
+fn estimate_progress(elapsed: Duration) -> i64 {
+    let seconds = elapsed.as_secs_f64();
+    let value = 10.0 + 82.0 * (1.0 - (-seconds / 150.0).exp());
+    (value.round() as i64).clamp(10, 92)
+}
+
+fn publish_progress(
+    db_handle: &Arc<Mutex<Connection>>,
+    sink: &Arc<dyn EventSink>,
+    task_id: &str,
+    progress: i64,
+) {
+    if let Ok(conn) = db_handle.lock() {
+        let _ = db::set_task_progress(&conn, task_id, progress);
+    }
+    sink.status(task_id, "running", progress);
+}
+
 fn parse_progress(line: &str) -> Option<i64> {
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -571,26 +590,40 @@ async fn monitor_cli(
 
     let mut usage = Usage::default();
     let mut last_progress: i64 = 5;
+    let started = Instant::now();
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while let Some(item) = rx.recv().await {
-        let line = if item.stderr {
-            format!("[stderr] {}", item.line)
-        } else {
-            item.line
-        };
-        append_log(&log_path, &line);
-        sink.log(&task_id, &line);
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                let Some(item) = item else { break };
+                let line = if item.stderr {
+                    format!("[stderr] {}", item.line)
+                } else {
+                    item.line
+                };
+                append_log(&log_path, &line);
+                sink.log(&task_id, &line);
 
-        if let Some(u) = parse_usage(&line) {
-            usage.merge(u);
-        }
-        if let Some(progress) = parse_progress(&line) {
-            if progress > last_progress && progress < 100 {
-                last_progress = progress;
-                if let Ok(conn) = db_handle.lock() {
-                    let _ = db::set_task_progress(&conn, &task_id, progress);
+                if let Some(u) = parse_usage(&line) {
+                    usage.merge(u);
                 }
-                sink.status(&task_id, "running", progress);
+                // 工具自身输出百分比时优先采用（只前进、不到 100）
+                if let Some(progress) = parse_progress(&line) {
+                    if progress > last_progress && progress < 100 {
+                        last_progress = progress;
+                        publish_progress(&db_handle, &sink, &task_id, progress);
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                // 无百分比输出时按运行时长缓慢推进，最高到 92%，完成后再置 100%
+                let estimated = estimate_progress(started.elapsed());
+                if estimated > last_progress {
+                    last_progress = estimated;
+                    publish_progress(&db_handle, &sink, &task_id, estimated);
+                }
             }
         }
     }

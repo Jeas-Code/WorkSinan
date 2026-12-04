@@ -96,6 +96,15 @@ function matchesFilter(task: TaskItem, filter: FilterKey): boolean {
   return task.status === filter;
 }
 
+function progressStage(task: TaskItem, toolMode?: string): string {
+  if (task.status === "waiting_review") {
+    return toolMode === "desktop" ? "等待桌面产物" : "等待审核";
+  }
+  if (task.progress < 10) return "准备上下文";
+  if (task.progress < 90) return "执行中";
+  return "收尾中";
+}
+
 export default function TasksView({ bootstrap, notify }: Props) {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
@@ -306,8 +315,12 @@ export default function TasksView({ bootstrap, notify }: Props) {
                           value={task.progress}
                           color={task.status === "waiting_review" ? "bg-violet-500" : "bg-blue-500"}
                         />
-                        <span className="w-9 text-right text-[11px] text-slate-500">
-                          {task.progress}%
+                        <span className="w-28 shrink-0 text-right text-[11px] text-slate-500">
+                          {progressStage(
+                            task,
+                            bootstrap.tools.find((tool) => tool.key === task.assignedTool)?.mode,
+                          )}{" "}
+                          · {task.progress}%
                         </span>
                       </div>
                     ) : null}

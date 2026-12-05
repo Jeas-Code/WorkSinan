@@ -17,20 +17,26 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 
 ## 功能特性
 
-- **任务工作台**：创建任务、挂载知识文档作为上下文（关联面板支持「从本地目录导入」，导入后自动勾选新文档），一键派发给 CLI / 桌面 AI 工具；支持任务编辑与多次执行历史（token 用量与费用估算在「额度与工具监控」页按执行记录核对）。详情抽屉分「产物 / 附件 / 执行历史 / 运行日志」四个页签，运行日志实时流式刷新并按轮次追加分隔线。任务列表支持关键词搜索（匹配标题、描述与所分配的工具）、状态筛选与分页加载（每页 50 条，未加载完时提示「剩余 N 条」并提供「加载更多」，不会静默截断）。
-- **任务状态与进度**：状态固定为待办（`todo`）→ 执行中（`running`）→ 待审核（`waiting_review`）→ 已完成（`done`）或失败（`failed`），审核打回会退回待办并保留上次的审核备注。筛选栏展示各状态数量，存在失败任务时角标标红。CLI 输出百分比时优先采用，未输出时按运行时长渐进到 92%，收尾才置 100%，进度条不会长时间停在起点。应用异常退出后重启，会把遗留的执行中任务复位为失败并结束未收尾的执行记录，不会一直卡在「执行中」。
-- **任务自动执行开关**：新建 / 编辑任务时可勾选「允许主动巡检自动执行」，只有勾选且分配到 CLI 工具的任务会被巡检领走；桌面工具与未勾选的任务只在手动派发时运行，避免误触发消耗额度。
+- **任务工作台与司南主动简报**：创建任务、挂载知识文档作为上下文（关联面板支持「从本地目录导入」，导入后自动勾选新文档），一键派发给 CLI / 桌面 AI 工具；支持任务编辑与多次执行历史（token 用量与费用估算在「额度与工具监控」页按执行记录核对）。顶部提供可折叠的**司南主动简报**横幅，汇总最近 24 小时交付成果、待审核/待回复的 AI 提问、启用的定时触发器与工具额度提醒，并可一键跳转处理。详情抽屉分「产物 / 附件 / 执行历史 / 运行日志」四个页签，运行日志实时流式刷新并按轮次追加分隔线。任务列表支持关键词搜索（匹配标题、描述与所分配的工具）、状态筛选与分页加载（每页 50 条，未加载完时提示「剩余 N 条」并提供「加载更多」，不会静默截断）。
+- **任务状态、进度与重启接管**：状态固定为待办（`todo`）→ 执行中（`running`）→ 待审核（`waiting_review`）→ 已完成（`done`）或失败（`failed`），审核打回会退回待办并保留上次的审核备注。筛选栏展示各状态数量，存在失败任务时角标标红。CLI 输出百分比时优先采用，未输出时按运行时长渐进到 92%，收尾才置 100%，进度条不会长时间停在起点。应用异常退出后重启，仅把遗留的本地 CLI 执行中任务复位为失败并结束未收尾的执行记录；桌面工具与 MCP 领取的外部执行任务会被**自动接管**（恢复 `running` 占位并重新挂上产物监听），避免误判失败或令 `claimToken` 失效。
+- **任务自治闭环（优先级 / 依赖链 / 验收门禁 / 自愈重试 / 澄清协作）**：
+  - 新建或编辑任务展开「高级自治设置」，可配置**调度优先级**（普通 / 高优先 / 紧急，巡检优先派发高优先级任务）、**前置依赖链**（`depends_on`，全部前置任务完成后自动解锁派发，并自动把前置任务的 `RESULT.md` 结论注入下游上下文）、**自动验收门禁命令**（`verify_cmd`，CLI 正常退出后在工作目录执行，最长等待 10 分钟）、**验收通过自动完成**（`auto_approve`，通过后直接流转 `done` 无需人工点击）以及**失败 / 验收不通过自动自愈重试**（`max_retries`，UI 可选 0–3 次、后端上限 5 次；失败、超时或验收不通过时自动把错误摘要写入审核备注并退回 `todo` 重跑）。
+  - **人机澄清协作**：AI 执行遇到需求歧义或高风险决策时，可通过 MCP `request_clarification` 挂起任务、释放并发位并向用户提问；用户在简报或任务卡片提交回复后，答案自动注入上下文并可一键立即重跑。
+- **Playbook 流水线**：内置三套多阶段模板——「代码修复与单测流水线」（复现定位根因 → 编码实现与验收门禁 → Diff 审查与交付摘要）、「深度调研与知识沉淀流水线」（资料收集与大纲 → 撰写完整报告并经 MCP 沉淀至知识库）、「项目进度与日报整理」；一键生成带 `depends_on` 依赖链的串联任务，上一步结论自动注入下一步上下文。
+- **任务自动执行开关与智能路由**：新建 / 编辑任务时可勾选「允许主动巡检自动执行」；勾选且分配到 CLI 工具的任务会被巡检领走，未指定工具时巡检会**自动路由**首个额度未超限的 CLI 工具。桌面工具与未勾选的任务只在手动派发时运行，避免误触发消耗额度。
 - **任务附件**：新建/编辑任务时可以把文件**拖进描述框**、**直接粘贴截图**，或点「添加附件」选择本地文件；附件会复制进工作区 `data/attachments/<任务 ID>/`，重名自动加后缀，单个文件上限 50MB。详情页「附件」页签可按列表预览（图片直接显示、文本看原文、其他类型提示不可预览）。任务执行中不允许增删附件，避免派发内容与磁盘不一致。
 - **附件带进 CLI / AI 客户端**：派发桌面工具时，除 prompt 外还会把附件真实路径写入系统剪贴板（Windows 下同时放「文件（CF_HDROP）」与路径文本，macOS / Linux 退化为路径文本），在 Codex / Claude Desktop / Trae 等客户端的对话框里直接 `Ctrl+V` 就能带出文件本体或路径；产物目录的上下文文件也会列出「任务附件」清单（名称、类型、大小、绝对路径），AI 可直接读取。任务卡片与详情页另有「复制附件」按钮，可随时重新复制。
 - **本地工作目录**：可为任务指定一个本地项目目录，CLI 工具直接以该目录为工作根目录运行，AI 可按任务要求检索资料并修改其中的代码；产物仍隔离写入 `outputs/<task_id>/`。未指定时回退到产物目录，不会误伤工作区。选过或手输过的目录会进入「历史」下拉（保留最近 8 个，可单独移除，仅存本机），下次新建任务一键复用；macOS 上桌面工具按 `.app` 包唤起，CLI 工具会补查 Homebrew、`~/.local/bin` 等常见路径，从 Finder 启动也能找到命令。
 - **任务分组与标签**：列表可按「创建日期」按天分组（今天 / 昨天 / 近一周显示星期几 / 具体日期，同一天的任务归入同一组）、按本地工作目录分组（未指定目录的任务归入「未指定目录」），也可按自定义分类标签分组展示，未打标签的任务归入「未分类」，挂多个标签的任务归入它的第一个标签。标签在新建/编辑任务时可直接输入创建（单个任务最多 6 个、名称最长 16 字符，超出会被前后端同时拦下），颜色由名称哈希决定，无需额外配置；删除标签会同时从所有任务上移除。
 - **产物管理**：产物按 `outputs/<task_id>/` 隔离，清单最多递归 3 层、500 个文件，超限时明确提示「还有更多」而不是假装列全；`RESULT.md` 固定置顶，`run.log`、`AGENTS.md` 等内部文件不混入产物列表。应用内可预览 Markdown / 文本 / 图片（图片 5MB、文本 2MB 上限，超出时提示到目录查看），也可直接打开产物目录。
 - **产物审核闭环**：执行结束后在应用内预览产物（Markdown / 文本 / 图片），支持「通过」或「打回待办」并记录审核备注。桌面工具派发后进度先落在 10%（等待接手），本次执行的 `claimToken` 会写入上下文文件，桌面 AI 可据此通过 MCP `report_progress` 回传真实阶段；未回传时产物落盘会把进度自动推进到 80% / 90%。执行完毕后用「标记桌面执行完成」主动收尾（生成 `RESULT.md` 并转入待审核），不必等 30 分钟的监听窗口超时。
-- **主动巡检调度器**：按设定间隔自动派发待办任务，可配置开关、轮询间隔与并发数；桌面工具同样占用并发位，不会被重复派发。设置页展示上次巡检、派发数量、跳过原因与下次巡检时间。
-- **知识库**：以 Markdown + YAML Frontmatter 沉淀资料，支持标签筛选与标题/正文全文搜索、文档重命名、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图，有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（md / txt / csv / Word / Excel 自动转成 Markdown）。
-- **会议中心**：记录会议纪要，一键把 `- [ ]` 待办项转为任务，并自动关联会议文档作为上下文；同样支持「导入文件 / 导入目录」批量导入已有纪要。`data/meetings/` 目录还会被实时监听，直接往里面放 Markdown 文件也会自动入库并弹出通知。
-- **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Codex Desktop、Antigravity IDE、Claude Desktop、Gemini Desktop、WorkBuddy、TRAE CN 九个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限后派发会被拒绝；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
-- **本地 MCP Server**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，支持任务领取、进度上报、完成回传与失败上报；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **主动工作引擎与定时触发器**：
+  - 按设定间隔自动扫描定时触发器与待办任务，按优先级、前置依赖链与并发上限自动派发；桌面与 MCP 外部任务同样占用并发位。支持配置 **FTS5 自动召回文档数**（派发前按任务标题与标签自动补全相关知识/会议文档，默认 3 篇）、**CLI 默认超时熔断**（默认 1800 秒，防止子进程无限挂起，可按工具覆盖）与**新会议纪要自动提取 `- [ ]` 待办**。设置页展示上次巡检、派发数量、跳过原因与下次巡检时间。
+  - **定时触发器（周期自动建单）**：在「系统设置」页创建每日固定时刻（`daily`，`HH:MM`）或固定间隔（`interval`，5–10080 分钟）触发器，任务标题与描述支持 `{date}` 占位符，可配置自动派发、验收命令与自动完成，也支持「立即试跑」随时验证。
+- **知识库（FTS5 全文检索与上下文预算）**：以 Markdown + YAML Frontmatter 沉淀资料，全文检索采用 **SQLite FTS5 + BM25 相关性排序**（内置纯 Rust CJK 预处理，零词典依赖支持单字 / 双字 / 中英混排短语检索，标题 / 标签 / 摘要 / 正文加权排序，无命中时自动回退 `LIKE`）。支持标签筛选、文档重命名（自动同步更新已关联任务的文档引用 ID）、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图，有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（md / txt / csv / Word / Excel 自动转成 Markdown）。派发生成上下文文件时内置**字符预算保护**（总预算 36,000 字符、单篇上限 12,000 字符），超限自动保留标题大纲与截断摘要或降级为索引卡片，引导 AI 通过 MCP 按需精读全文。
+- **会议中心与双目录实时监听**：记录会议纪要，一键把 `- [ ]` 待办项转为任务，并自动关联会议文档作为上下文；同样支持「导入文件 / 导入目录」批量导入已有纪要。`data/meetings/` 与 `data/knowledge/` 两个目录均被实时监听，外部新增或编辑 Markdown 文件会自动同步入库（会议纪要新增时弹出通知，开启 `auto_extract_meeting_todos` 后还会自动提取 `- [ ]` 生成带「会议待办」标签的任务）。
+- **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Codex Desktop、Antigravity IDE、Claude Desktop、Gemini Desktop、WorkBuddy、TRAE CN 九个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限时若配置了 `fallback_tools` 会**自动降级切换**至可用备用 CLI 并通知，否则拒绝派发；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
+- **本地 MCP Server**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 10 个工具覆盖待办查询、FTS5 知识检索与沉淀、任务领取/进度/完成/失败、子任务拆解与人机澄清提问；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
 - **桌面体验**：单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、浅色 / 深色 / 跟随系统主题、记忆窗口大小与位置；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
@@ -40,23 +46,23 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 
 | 页面 | 主要用途 |
 | --- | --- |
-| 任务工作台 | 新建待办、关联知识 / 会议文档与附件、指定本地工作目录、派发执行、查看进度与日志、审核产物 |
-| 知识库 | 维护 Markdown 资料：全文搜索、标签筛选、历史版本、批量导入 |
-| 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务、批量导入已有纪要 |
+| 任务工作台 | 查看司南主动简报、新建待办或拉起 Playbook 流水线、配置高级自治策略、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
+| 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入 |
+| 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务（或自动提取）、批量导入已有纪要 |
 | 额度与工具监控 | 查看工具在线状态、额度等级、Token / 费用与消耗流水 |
-| 系统设置 | 切换工作区、回收站、主题、开机自启、巡检参数、`tools.yaml` 与 MCP 接入 |
+| 系统设置 | 切换工作区、管理定时触发器、配置主动工作引擎与自治参数、回收站、主题、开机自启、`tools.yaml` 与 MCP 接入 |
 
 任务围绕五个状态流转：
 
 | 状态 | 含义 | 进入方式 |
 | --- | --- | --- |
-| `todo` 待办 | 等待派发 | 新建任务、审核打回、执行失败后重跑 |
-| `running` 执行中 | CLI 进程或外部 AI 正在处理 | 手动派发或巡检自动派发 |
-| `waiting_review` 待审核 | 已产出结果，等待人工确认 | CLI 正常结束、桌面「标记完成」、MCP `complete_task` |
-| `done` 已完成 | 审核通过 | 详情页「通过」 |
-| `failed` 失败 | 执行异常或手动中止 | 进程非零退出、`fail_task`、中止任务 |
+| `todo` 待办 | 等待派发 | 新建任务、审核打回、自愈重试退回、回复 AI 澄清后恢复、失败后重跑 |
+| `running` 执行中 | CLI 进程或外部 AI 正在处理 | 手动派发、巡检自动派发或重启后接管外部执行 |
+| `waiting_review` 待审核 | 已产出结果或等待人工拍板 | CLI 正常结束、桌面「标记完成」、MCP `complete_task` 或 `request_clarification` |
+| `done` 已完成 | 审核通过或自动验收通过 | 详情页「通过」、开启 `auto_approve` 且验收通过 |
+| `failed` 失败 | 执行异常、超时或手动中止 | 进程非零退出 / 超时熔断 / 验收失败（耗尽重试次数后）、`fail_task`、中止任务 |
 
-典型流程：先在知识库 / 会议中心沉淀资料并把待办转成任务，再在任务工作台补全描述、附件与本地工作目录，派发给合适的 AI 工具；执行过程中看实时日志与进度，结束后在产物页签审核，通过或打回。开启主动巡检后，勾选了「自动执行」的 CLI 任务会在额度与并发允许时自动开跑。
+典型流程：先在知识库 / 会议中心沉淀资料并把待办转成任务，再在任务工作台补全描述、附件、本地工作目录与高级自治设置（或直接拉起 Playbook 流水线），派发给合适的 AI 工具；执行过程中看实时日志与进度，遇 AI 提问在简报中回复继续推进，结束后由验收门禁自动完成或在产物页签人工审核。开启主动巡检与定时触发器后，系统会按周期建单并依优先级与依赖链自动接力执行。
 
 ## 技术栈
 
@@ -96,14 +102,14 @@ npm run tauri build
 
 ### 一键打包并启动
 
-仓库根目录为两个平台各提供了一个一键脚本，都会先检查依赖与前端是否已嵌入，再启动：macOS 脚本每次重新打包并覆盖安装到 `/Applications`，Windows 脚本默认直接启动，需要重建时加 `/rebuild`。**不要用 `cargo build --release` 代替打包**——那样只编译 Rust，程序里没有前端资源，窗口会显示 `ERR_CONNECTION_REFUSED` 或白屏。
+仓库根目录为两个平台各提供了一个一键脚本，两端行为保持一致：**无参数默认智能快速启动**（若已有包含前端资源的合法产物则秒开；若尚未构建或缺失前端资源则自动进入打包流程），需要编译最新代码时传 `--rebuild`（或 `-r`，Windows 同时兼容 `/rebuild`）。**不要用 `cargo build --release` 代替打包**——那样只编译 Rust，程序里没有前端资源，窗口会显示 `ERR_CONNECTION_REFUSED` 或白屏。
 
 | 平台 | 入口 | 行为 |
 | --- | --- | --- |
-| Windows | 双击 `start.bat`，或执行 `start.bat /rebuild` | 默认只做启动：先确认 `release/worksinan.exe` 里确实嵌入了 `assets/index-*.js`，再拉起程序，不比对时间戳也不自动重建；`/rebuild` 会先结束正在运行的实例，提示 `app/dist/index.html` 与 exe 的时间戳新旧（仅作提示），再执行 `npx tauri build --no-bundle` 并校验嵌入结果后启动 |
-| macOS | 双击 `start.command`，或在终端执行 `./start.command` | `npx tauri build --bundles app` 生成 `WorkSinan.app`，校验后覆盖安装到 `/Applications`（先复制到临时目录再替换，失败时保留已安装版本并退回从构建目录启动），最后 `open` 启动 |
+| Windows | 双击 `start.bat`，或执行 `start.bat --rebuild`（兼容 `/rebuild`） | 默认校验 `release/worksinan.exe` 已嵌入 `assets/index-*.js` 后直接启动；缺失或指定重建时依次检查 `node`/`cargo` 与 `node_modules`、结束旧实例、执行 `npx tauri build --no-bundle` 并写入 `logs/build.log`、校验嵌入结果后启动 |
+| macOS | 双击 `start.command`，或执行 `./start.command --rebuild` | 默认优先校验 `/Applications/WorkSinan.app`（其次构建目录）已嵌入 `assets/index-*.js` 后直接 `open` 启动；缺失或指定重建时依次检查依赖与 `node_modules`、结束旧实例、执行 `npx tauri build --bundles app` 并写入 `logs/build.log`、校验后原子覆盖安装到 `/Applications`（失败时保留旧版并退回构建目录启动）再拉起 |
 
-macOS 脚本每次都会重新打包并覆盖安装，所以 `/Applications` 里的版本始终与本次构建一致；只有构建失败时才保留旧版本，方便继续使用。Windows 的 `/rebuild` 使用 `--no-bundle`，只更新 release 目录下的 exe，不生成安装包。macOS 首次双击若提示无法打开，右键选择「打开」或先执行 `chmod +x start.command`。macOS 需要 DMG 安装包时执行 `npm run tauri build`，产物在 `bundle/dmg/`。
+Windows 重建使用 `--no-bundle`，只更新 release 目录下的 exe，不生成安装包；macOS 重建生成 `.app` 并原子覆盖 `/Applications/WorkSinan.app`，构建失败时保留旧版本方便继续使用。macOS 首次双击若提示无法打开，右键选择「打开」或先执行 `chmod +x start.command`。需要生成 Windows `.msi`/`.exe` 或 macOS `.dmg` 安装包时执行 `npm run tauri build`。
 
 Windows 安装器默认使用简体中文（WiX `zh-CN`、NSIS `SimpChinese`），配置见 `app/src-tauri/tauri.conf.json` 的 `bundle.windows`。正式分发前建议配置 Windows 代码签名证书（`tauri.conf.json` 的 `bundle.windows.certificateThumbprint` + `digestAlgorithm`，或 CI 中注入对应证书环境变量），否则 SmartScreen 会提示未知发布者；仓库中不保存任何证书。
 
@@ -133,7 +139,7 @@ WorkSinan/
 
 `data/`、`outputs/`、`logs/`、`config/tools.yaml` 属于本地运行数据，已在 `.gitignore` 中排除。
 
-知识库与会议文档以 Markdown 原文存放在 `data/knowledge/`、`data/meetings/`，SQLite 只做索引与元数据：外部编辑知识库文件后重启应用或点「重新扫描」即可同步，会议目录另有实时监听会自动入库。任务执行日志写在产物目录的 `run.log`（不进入产物清单），应用级日志与调度流水写在 `logs/app.log`。
+知识库与会议文档以 Markdown 原文存放在 `data/knowledge/`、`data/meetings/`，SQLite 只做索引（含 FTS5 全文表）与元数据：两个目录均受实时文件监听，外部新增或修改 Markdown 会自动同步入库，也可手动点「重新扫描」。任务执行日志写在产物目录的 `run.log`（不进入产物清单），应用级日志与调度流水写在 `logs/app.log`。
 
 ### 从 WorkAssistant 升级
 
@@ -146,10 +152,16 @@ WorkSinan/
 主要配置项：
 
 - `workspace_root`：当前工作区绝对路径，建议通过设置页「切换工作区」修改。
-- `scheduler`：`enabled`、`interval_seconds`、`max_concurrency` 控制主动巡检。
+- `scheduler`：控制主动工作引擎行为：
+  - `enabled`、`interval_seconds`（最小 10）、`max_concurrency`：主动巡检开关、轮询间隔与并发上限。
+  - `auto_context_limit`：派发前通过 FTS5 自动召回相关知识库 / 会议文档条数（默认 3，0 表示关闭，最大 10）。
+  - `default_timeout_seconds`：CLI 任务默认超时熔断时长（默认 1800 秒，0 表示不限）。
+  - `auto_extract_meeting_todos`：会议目录新增 Markdown 纪要时是否自动提取 `- [ ]` 待办并创建任务（默认 `false`）。
 - `mcp_server`：`host` 仅允许环回地址（其他地址会回退为 `127.0.0.1`）与 `port`。
 - `tools`：每个 AI 工具的名称、模式（`cli` / `desktop`）、可执行文件、参数模板、上下文文件与额度规则。
   - 参数占位符：`{prompt}`、`{output_dir}`、`{workspace_root}`、`{context_file}`、`{task_id}`、`{title}`、`{work_dir}`；未知占位符会在保存时报错。
+  - `fallback_tools`（可选）：该工具额度超限时按顺序自动降级切换的备用 CLI 工具 key 列表（如 `["claude_cli", "antigravity_cli"]`）。
+  - `timeout_seconds`（可选）：覆盖 `scheduler.default_timeout_seconds`，为单个工具单独设置超时熔断秒数。
   - 额度类型：`window_limit`（5 小时请求数）、`daily_limit`（每日请求数）、`token_billing`（月度预算美元）。
   - `usage_format`：`json`（只解析结构化 JSON 事件）/ `text`（只匹配文本中的 token、cost 关键字）/ `auto` 或留空（默认，先 JSON 后文本），用于声明 token 与费用的输出格式；无法解析时流水标记为「未取到」。
   - `usage_aggregate`：`last`（默认，取最后一条累计值）/ `sum`（逐条累加，适合 Codex 等每轮输出增量的工具）。
@@ -162,7 +174,7 @@ WorkSinan/
 
 | key | 名称 | 模式 | 默认行为 |
 | --- | --- | --- | --- |
-| `codex_cli` | Codex CLI | `cli` | `codex exec --json`，按增量累加 Token，5 小时 50 次上限 |
+| `codex_cli` | Codex CLI | `cli` | `codex exec --json`，按增量累加 Token，5 小时 50 次上限，超限自动降级至 `claude_cli` / `antigravity_cli` |
 | `claude_cli` | Claude Code | `cli` | `claude -p --output-format stream-json`，月度预算 100 美元 |
 | `antigravity_cli` | Antigravity CLI | `cli` | `agy run --prompt`，每日 200 次上限 |
 | `codex_desktop` | Codex Desktop | `desktop` | `codex app <工作目录>` 唤起桌面端（未安装时打开安装包），Prompt 与附件进剪贴板 |
@@ -177,7 +189,7 @@ WorkSinan/
 ### 用量与额度
 
 - 额度规则写在 `tools[].quota`：`window_limit` 看 5 小时请求数、`daily_limit` 看当日请求数、`token_billing` 看月度费用（美元）。
-- `warn_threshold` 默认 0.8，达到后监控页标为「接近上限」并弹一次通知；超过上限标为「已超限」，手动派发与巡检都会拒绝，需更换工具或在监控页重置 / 校准。
+- `warn_threshold` 默认 0.8，达到后监控页标为「接近上限」并弹一次通知；超过上限标为「已超限」，若该工具配置了 `fallback_tools` 且存在未超限的备用 CLI，派发时会自动降级切换并发送系统通知，否则拒绝派发，需手动更换工具或在监控页重置 / 校准。
 - 每条流水的 `usage_source` 区分 `json` / `text`（从工具输出解析）、`manual`（人工校准）、`unavailable`（CLI 未输出可解析用量）与 `not_applicable`（桌面 / MCP 客户端）；只有 `unavailable` 计入「未取到用量」告警。
 
 ## 附件与批量导入
@@ -216,7 +228,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **6**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）。
+当前 schema 版本为 **9**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）。
 
 ## MCP 集成
 
@@ -225,16 +237,20 @@ WorkSinan/
 - Streamable HTTP：`http://127.0.0.1:18765/mcp`
 - 健康检查：`http://127.0.0.1:18765/health`
 
-提供的工具：
+提供的工具（共 10 个）：
 
 | 工具 | 说明 |
 | --- | --- |
 | `list_pending_tasks` | 列出待领取任务（默认 20 条，可传 `limit`） |
+| `search_workspace_docs` | 按关键词全文检索本地知识库与会议纪要（FTS5 + BM25 相关性排序），支持 `doc_type`、`tag`、`updated_after`、`updated_before`、`limit`（默认 10，最大 30），返回相对路径、摘要与命中片段 |
 | `read_workspace_doc` | 按相对路径读取知识库 / 会议 Markdown（只允许 `knowledge/`、`meetings/` 下的 `.md`，越权路径直接拒绝） |
+| `write_workspace_doc` | 将调研结论、架构决策或排障经验写入 `data/knowledge/` Markdown 文档，自动同步 SQLite 与 FTS5 索引（绝不覆盖已有同名文档） |
 | `claim_task` | 原子领取任务，返回 `claimToken` 并创建产物目录与上下文文件 |
 | `report_progress` | 携带 `claim_token` 上报 5–95% 执行进度与过程说明 |
 | `complete_task` | 携带 `claim_token` 回传摘要并标记完成；摘要与产物至少有一项非空 |
 | `fail_task` | 携带 `claim_token` 上报失败原因并结束执行记录 |
+| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`） |
+| `request_clarification` | 遇需求歧义或高风险决策时携带 `claim_token` 挂起任务、释放并发位并向用户提问；用户回复后任务自动恢复 |
 
 `claim_task` 使用带状态条件的原子更新，同一任务只会被一个客户端领取；`claimToken` 对应该次执行记录，任务重新领取后旧 token 自动失效。
 
@@ -271,32 +287,43 @@ claude mcp add --transport http worksinan http://127.0.0.1:18765/mcp
 ## 项目结构
 
 ```text
-start.bat / start.command      # 一键打包并启动脚本（Windows / macOS）
-app/src/                       # React 视图与 Tauri API 封装
+start.bat / start.command          # 一键启动 / 打包脚本（Windows / macOS）
+.githooks/pre-push                 # 本地推送前 Rust 格式 / Clippy / 测试校验钩子
+app/src/
+├── components/                    # 通用 UI、Markdown、ErrorBoundary、ConfirmProvider
+│   └── doc-workbench/             # 知识库与会议共用的文档编辑器、侧栏与弹窗
+├── lib/                           # Tauri invoke 封装、类型定义、useTauriEvent 与工具函数
+└── views/
+    ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报弹窗、详情页签与表单字段
+    ├── monitor/                   # 工具探测、额度卡片与消耗流水
+    └── settings/                  # 主动工作引擎、定时触发器、回收站与 MCP 接入配置
 app/src-tauri/src/
-├── attachments.rs             # 任务附件：落盘、文件名净化、预览读取、写系统剪贴板（CF_HDROP）
-├── config.rs                  # tools.yaml 加载、校验与工作区管理
-├── db.rs                      # SQLite 任务 / 文档 / 额度数据访问
-├── import.rs                  # 批量导入：目录遍历、docx/xlsx 解析转 Markdown
-├── lib.rs                     # Tauri 应用装配：command 注册、托盘、单实例、共享状态
-├── main.rs                    # 进程入口
-├── mcp.rs                     # 本地 MCP Server（Axum）
-├── runner.rs                  # AI 工具进程派发、日志流与产物处理
-├── scheduler.rs               # 主动巡检调度器
-└── workspace.rs               # Markdown 文档解析与同步
+├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy
+├── db/                            # SQLite 模块：migrations / tasks / documents(FTS5) / runs / quota / triggers
+├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / zip 解析转 Markdown
+├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手与 10 个 tools 实现
+├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、artifacts、usage
+├── attachments.rs                 # 任务附件：落盘、文件名净化、预览读取、写系统剪贴板（CF_HDROP）
+├── config.rs                      # tools.yaml 加载、字段级校验与工作区管理
+├── logging.rs                     # 应用日志写入与轮转
+├── scheduler.rs                   # 主动工作引擎（定时触发器、优先级/依赖调度）与双目录文件监听
+├── workspace.rs                   # Markdown 文档解析、待办提取与同步
+├── lib.rs                         # Tauri 应用装配：命令注册、托盘、单实例、重启接管与共享状态
+└── main.rs                        # 进程入口
 ```
 
 ## 质量与回归
 
-- CI（`.github/workflows/ci.yml`）在 Windows 上执行：ESLint、Vitest、前端构建、`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3 版本表 / v4 标签字段回填 / v5 工作目录字段 / v6 附件字段）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签的规范化/去重/上限校验与增删计数、任务本地工作目录的写入与派发校验、任务附件（文件名净化与重名去重、base64 往返、图片预览、附件清单数据库往返）、批量导入（目录递归与 `.git`/构建目录跳过、不支持类型跳过、同名文档不覆盖、`.doc` 提示另存、`docx` 段落与表格、`xlsx` 多工作表与空单元格、`csv` 转表格）、MCP `claim → progress → complete / fail` 闭环与 claimToken 失效、配置字段级校验、文档路径越权防护、重命名不覆盖、标签改写、历史版本保留上限。
-- 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，以及任务状态过滤与分页去重。
+- CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
+- 本地推送前校验：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-push`，会在 `git push` 前复跑 `cargo fmt`、`cargo clippy` 与 `cargo test`。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3 版本表 / v4 标签 / v5 工作目录 / v6 附件 / v7 FTS5 回填 / v8 自治字段与优先级 / v9 定时触发器与澄清字段）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、上下文预算截断与 FTS5 自动召回/依赖结论/验收命令/澄清回复注入、定时触发器周期校验与到期检出、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / 目录递归跳过）、桌面与 MCP 外部任务重启接管与产物判定、MCP `claim → progress → complete / fail` 闭环及新工具校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，以及 `taskFilters`、`views/tasks/helpers` 的状态过滤、分页去重与辅助函数。
 - CSP 回归清单（发布前手动验证一次）：
   1. 浅色 / 深色主题切换正常，状态徽章、审核备注与提示条颜色可读。
-  2. 知识库 / 会议正文搜索能命中正文并显示上下文片段。
+  2. 知识库 / 会议全文检索（含中文双字与中英混排）能按相关性命中并显示上下文片段。
   3. Markdown 渲染（表格、代码块、任务列表、链接）正常。
   4. 任务派发、日志流、产物预览（文本 / 图片）、审核与执行历史可用。
-  5. MCP 健康检查 `GET /health` 正常，`claim_task` → `complete_task` 闭环成功；带外部 `Origin` 的跨域请求被 403 拒绝。
+  5. MCP 健康检查 `GET /health` 正常，`claim_task` → `complete_task`、`search_workspace_docs`、`write_workspace_doc`、`request_clarification` 闭环成功；带外部 `Origin` 的跨域请求被 403 拒绝。
   6. 重复双击启动图标时不再新开进程，而是聚焦已有窗口。
   7. 待办描述框拖入图片 / 粘贴截图 / 「添加附件」三种方式都能落库；详情页「附件」页签可预览图片与文本。
   8. 派发桌面工具后在 AI 客户端对话框 `Ctrl+V` 能带出附件文件本体（或退回路径文本），任务卡片「复制附件」同样生效。
@@ -304,6 +331,8 @@ app/src-tauri/src/
   10. 设置页「一键写入」后目标客户端配置出现 `worksinan` 条目、原文件生成 `*.json.bak`；「重启服务」后状态恢复为运行中。
   11. 任务表单「历史」下拉能选到最近用过的目录，移除后不再出现，重启应用后列表仍在。
   12. 关闭窗口后进程驻留托盘，托盘菜单「退出 WorkSinan」可完全退出；开启开机自启后重新登录会自动拉起。
+  13. 一键拉起 Playbook 流水线能生成带 `depends_on` 依赖链的串联任务，上一步完成后自动解锁下一步并注入前置结论。
+  14. 定时触发器支持「立即试跑」并按 `{date}` 替换生成待办；AI 发起澄清提问后，在司南主动简报或任务卡片回复可恢复执行。
 
 ## 数据与隐私
 

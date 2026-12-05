@@ -221,6 +221,14 @@ pub(crate) fn build_context_content(
             out.push_str("- 约束: 只改动与任务相关的内容，不要删除或重写无关文件。\n\n");
             out.push_str("### 目录内容概览\n\n");
             out.push_str(&work_dir_overview(Path::new(dir)));
+            if let Some(root) = workspace_root {
+                let memory = crate::memory::read_project_memory(root, dir);
+                if !memory.is_empty() {
+                    out.push_str("\n## 项目长期记忆（MEMORY.md）\n\n");
+                    out.push_str(&memory);
+                    out.push('\n');
+                }
+            }
         }
         None => out.push_str("（本次任务未指定本地工作目录）\n"),
     }
@@ -937,5 +945,25 @@ mod tests {
                 && content.contains("Decimal 保留两位小数"),
             "上下文应注入人工澄清回复"
         );
+    }
+
+    #[test]
+    fn context_auto_mounts_project_memory_for_work_dir() {
+        let ws = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_dir = repo.path().to_string_lossy().to_string();
+        crate::memory::append_project_memory(
+            ws.path(),
+            &repo_dir,
+            "提交前必须执行 cargo clippy -- -D warnings",
+            Some("研发规范"),
+        )
+        .unwrap();
+
+        let mut task = sample_task(ws.path().join("outputs/mem-task"));
+        task.work_dir = Some(repo_dir);
+        let context = build_context_content(&task, &[], Some(ws.path()));
+        assert!(context.contains("## 项目长期记忆（MEMORY.md）"));
+        assert!(context.contains("cargo clippy -- -D warnings"));
     }
 }

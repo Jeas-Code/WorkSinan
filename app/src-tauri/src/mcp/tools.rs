@@ -221,6 +221,16 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "update_project_memory" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match update_project_memory_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
         _ => tool_error(format!("未知工具: {name}")),
     }
 }
@@ -740,6 +750,32 @@ fn request_clarification_impl(
         "taskId": task_id,
         "status": "waiting_review",
         "clarificationQuestion": question
+    }))
+}
+
+fn update_project_memory_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let work_dir = arguments
+        .get("work_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let entry = arguments
+        .get("entry")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let section = arguments.get("section").and_then(|v| v.as_str());
+    let path = crate::memory::append_project_memory(root, work_dir, entry, section)?;
+    state.sink.notify(
+        "项目记忆卡已更新",
+        &format!("已记录新经验：{}", entry.trim()),
+    );
+    Ok(json!({
+        "workDir": work_dir.trim(),
+        "memoryPath": path.to_string_lossy(),
+        "saved": true
     }))
 }
 

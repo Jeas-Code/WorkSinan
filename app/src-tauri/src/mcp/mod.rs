@@ -88,6 +88,10 @@ pub async fn serve_with_ready<F>(
             "/mcp",
             post(handle_rpc).get(handle_get).options(handle_options),
         )
+        .route(
+            "/webhook/task",
+            post(handle_webhook_task).options(handle_options),
+        )
         .route("/health", get(handle_health))
         .with_state(shared);
 
@@ -210,7 +214,7 @@ async fn handle_options(headers: HeaderMap) -> Response {
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS")
         .header(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "content-type, accept, mcp-session-id, mcp-protocol-version",
+            "content-type, accept, authorization, x-worksinan-token, mcp-session-id, mcp-protocol-version",
         );
     if let Some(origin) = origin {
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
@@ -316,9 +320,212 @@ async fn handle_rpc(
     }
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_webhook_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let token = rest.trim();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    headers
+        .get("x-worksinan-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebhookTaskPayload {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default, alias = "assigned_tool")]
+    assigned_tool: Option<String>,
+    #[serde(default, alias = "auto_run")]
+    auto_run: bool,
+    #[serde(default)]
+    priority: i64,
+    #[serde(default, alias = "depends_on")]
+    depends_on: Vec<String>,
+    #[serde(default, alias = "work_dir")]
+    work_dir: Option<String>,
+    #[serde(default, alias = "verify_cmd")]
+    verify_cmd: Option<String>,
+    #[serde(default, alias = "auto_approve")]
+    auto_approve: bool,
+    #[serde(default, alias = "max_retries")]
+    max_retries: i64,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn handle_webhook_task(
+    State(state): State<Arc<McpShared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin = match origin_guard(&headers) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let origin_ref = origin.as_deref();
+
+    let expected_token = state
+        .cfg
+        .read()
+        .ok()
+        .and_then(|b| b.tools.mcp_server.webhook_token.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(expected) = expected_token else {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Webhook 尚未启用，请先在设置页生成 webhook_token" })),
+        )
+            .into_response();
+        if let Some(o) = origin_ref.and_then(|v| v.parse().ok()) {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        }
+        return resp;
+    };
+
+    let provided = extract_webhook_token(&headers).unwrap_or_default();
+    if !constant_time_eq(&expected, provided) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Webhook Token 鉴权失败" })),
+        )
+            .into_response();
+    }
+
+    let payload: WebhookTaskPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("JSON 请求体解析失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let title = payload.title.trim().to_string();
+    if title.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "title 不能为空" })),
+        )
+            .into_response();
+    }
+
+    let mut raw_tags = payload.tags;
+    if !raw_tags.iter().any(|t| t == "Webhook") {
+        raw_tags.push("Webhook".to_string());
+    }
+    let tags = match db::normalize_tags(&raw_tags) {
+        Ok(t) => t,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    };
+
+    let mut task = db::Task::new(
+        title.clone(),
+        payload.description.trim().to_string(),
+        payload.assigned_tool.filter(|s| !s.trim().is_empty()),
+        payload.auto_run,
+        Vec::new(),
+    );
+    task.priority = payload.priority.clamp(0, 2);
+    task.depends_on = db::normalize_depends_on(&payload.depends_on, Some(&task.id));
+    task.work_dir = payload.work_dir.filter(|s| !s.trim().is_empty());
+    task.verify_cmd = payload.verify_cmd.filter(|s| !s.trim().is_empty());
+    task.auto_approve = payload.auto_approve;
+    task.max_retries = payload.max_retries.clamp(0, 5);
+    task.tags = tags;
+
+    let insert_res = match state.db.lock() {
+        Ok(conn) => db::insert_task(&conn, &task),
+        Err(_) => Err("数据库不可用".to_string()),
+    };
+    if let Err(e) = insert_res {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response();
+    }
+
+    state
+        .sink
+        .notify("Webhook 已创建任务", &format!("已收到外部任务「{title}」"));
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(json!({
+            "taskId": task.id,
+            "title": task.title,
+            "status": task.status,
+            "autoRun": task.auto_run
+        })),
+    )
+        .into_response();
+    if let Some(o) = origin_ref.and_then(|v| v.parse().ok()) {
+        resp.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+    }
+    resp
+}
+
 #[cfg(test)]
 mod tests {
-    use super::loopback_origin;
+    use super::*;
+
+    struct NullSink;
+    impl EventSink for NullSink {
+        fn log(&self, _task_id: &str, _line: &str) {}
+        fn status(&self, _task_id: &str, _status: &str, _progress: i64) {}
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+
+    fn webhook_test_state(token: Option<&str>) -> (tempfile::TempDir, Arc<McpShared>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).unwrap();
+        let mut bundle = config::load_config(root).unwrap();
+        bundle.tools.mcp_server.webhook_token = token.map(ToString::to_string);
+        let conn = db::init(&root.join("data").join("work_assistant.db")).unwrap();
+        let state = Arc::new(McpShared {
+            db: Arc::new(Mutex::new(conn)),
+            cfg: Arc::new(RwLock::new(bundle)),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            sink: Arc::new(NullSink),
+        });
+        (dir, state)
+    }
 
     #[test]
     fn loopback_origin_only_accepts_local_hosts() {
@@ -326,10 +533,57 @@ mod tests {
         assert!(loopback_origin("http://localhost").is_some());
         assert!(loopback_origin("https://[::1]:8080").is_some());
         assert!(loopback_origin("HTTP://LOCALHOST:3000").is_some());
-        // 前缀伪装与外部站点必须被拒绝
         assert!(loopback_origin("http://127.0.0.1.evil.com").is_none());
         assert!(loopback_origin("http://localhost.evil.com:80").is_none());
         assert!(loopback_origin("https://example.com").is_none());
         assert!(loopback_origin("http://127.0.0.1:abc").is_none());
+    }
+
+    #[tokio::test]
+    async fn webhook_rejects_unconfigured_and_unauthorized_requests() {
+        let (_dir, unconfigured) = webhook_test_state(None);
+        let resp = handle_webhook_task(
+            State(unconfigured),
+            HeaderMap::new(),
+            Bytes::from_static(r#"{"title":"未启用"}"#.as_bytes()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let (_dir2, configured) = webhook_test_state(Some("secret-token-123"));
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        let resp2 = handle_webhook_task(
+            State(configured),
+            bad_headers,
+            Bytes::from_static(r#"{"title":"鉴权失败"}"#.as_bytes()),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn webhook_creates_task_with_valid_bearer_token() {
+        let (_dir, state) = webhook_test_state(Some("wsn_test_token"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer wsn_test_token".parse().unwrap(),
+        );
+        let body = Bytes::from_static(
+            r#"{"title":"CI 构建失败自动修复","autoRun":true,"priority":2,"verify_cmd":"cargo test"}"#
+                .as_bytes(),
+        );
+        let resp = handle_webhook_task(State(state.clone()), headers, body).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let conn = state.db.lock().unwrap();
+        let tasks = db::pending_tasks(&conn, 10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "CI 构建失败自动修复");
+        assert!(tasks[0].auto_run);
+        assert_eq!(tasks[0].priority, 2);
+        assert_eq!(tasks[0].verify_cmd.as_deref(), Some("cargo test"));
+        assert!(tasks[0].tags.contains(&"Webhook".to_string()));
     }
 }

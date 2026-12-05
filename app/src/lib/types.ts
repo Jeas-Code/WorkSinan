@@ -21,6 +21,7 @@ export interface SchedulerConfig {
 export interface McpConfig {
   host: string;
   port: number;
+  webhookToken?: string | null;
 }
 
 export interface ToolInfo {
@@ -399,4 +400,10 @@ export interface DailyDigest {
   activeTriggers: number;
   nextTriggerAt?: string | null;
   quotaAlerts: DigestQuotaAlert[];
+}
+
+export interface ProjectMemory {
+  workDir: string;
+  content: string;
+  path: string;
 }

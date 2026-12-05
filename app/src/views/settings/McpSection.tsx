@@ -3,11 +3,13 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   CheckCircle2,
   ClipboardCopy,
+  KeyRound,
   Loader2,
   Plug,
   RefreshCw,
   Server,
   Settings2,
+  Webhook,
   XCircle,
 } from "lucide-react";
 import { api } from "../../lib/api";
@@ -29,6 +31,7 @@ export function McpSection({
   const [snippet, setSnippet] = useState<McpSnippet | null>(null);
   const [clients, setClients] = useState<McpClient[]>([]);
   const [restarting, setRestarting] = useState(false);
+  const [rotatingToken, setRotatingToken] = useState(false);
   const [writingClient, setWritingClient] = useState("");
 
   useEffect(() => {
@@ -86,6 +89,27 @@ export function McpSection({
   };
 
   const mcpRunning = bootstrap.mcpStatus.running;
+  const webhookToken = bootstrap.mcp.webhookToken ?? "";
+  const webhookUrl = `http://${bootstrap.mcp.host}:${bootstrap.mcp.port}/webhook/task`;
+  const webhookCurl = webhookToken
+    ? `curl -X POST "${webhookUrl}" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${webhookToken}" \\
+  -d '{"title":"外部触发任务","description":"任务说明","autoRun":true,"priority":1}'`
+    : "";
+
+  const rotateWebhook = async (clear = false) => {
+    setRotatingToken(true);
+    try {
+      await api.rotateWebhookToken(clear);
+      await refreshBootstrap();
+      notify(clear ? "已停用 Webhook 接口" : "已生成新的 Webhook Token", "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setRotatingToken(false);
+    }
+  };
 
   return (
     <SectionCard
@@ -156,6 +180,71 @@ export function McpSection({
           {snippet.json}
         </pre>
       ) : null}
+
+      <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Webhook size={15} className="text-indigo-500" />
+            <p className="text-xs font-medium text-slate-700">Webhook 自动建单接口</p>
+            <span
+              className={cn(
+                "rounded px-1.5 py-0.5 text-[10px]",
+                webhookToken
+                  ? "bg-emerald-50 text-emerald-700"
+                  : "bg-slate-200/70 text-slate-500",
+              )}
+            >
+              {webhookToken ? "已启用" : "未启用"}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <SecondaryButton
+              onClick={() => void rotateWebhook(false)}
+              disabled={rotatingToken}
+            >
+              {rotatingToken ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <KeyRound size={12} />
+              )}
+              {webhookToken ? "重置 Token" : "生成 Token 并启用"}
+            </SecondaryButton>
+            {webhookToken ? (
+              <SecondaryButton
+                onClick={() => void rotateWebhook(true)}
+                disabled={rotatingToken}
+                className="text-rose-600 hover:bg-rose-50"
+              >
+                停用
+              </SecondaryButton>
+            ) : null}
+          </div>
+        </div>
+        <p className="mt-1.5 font-mono text-[11px] text-slate-500">POST {webhookUrl}</p>
+        {webhookToken ? (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <code className="rounded bg-white px-2 py-1 font-mono text-[11px] text-slate-700 ring-1 ring-inset ring-slate-200">
+              {webhookToken}
+            </code>
+            <SecondaryButton
+              onClick={() => void copy(webhookToken, "Webhook Token")}
+              className="px-2 py-1"
+            >
+              <ClipboardCopy size={12} /> 复制 Token
+            </SecondaryButton>
+            <SecondaryButton
+              onClick={() => void copy(webhookCurl, "Webhook curl 示例")}
+              className="px-2 py-1"
+            >
+              <ClipboardCopy size={12} /> 复制 curl 示例
+            </SecondaryButton>
+          </div>
+        ) : (
+          <p className="mt-1.5 text-[11px] text-slate-400">
+            生成 Token 后即可通过 macOS 快捷指令、Git 钩子或外部脚本携带 Authorization: Bearer 推送自动建单。
+          </p>
+        )}
+      </div>
 
       <div className="mt-4">
         <div className="mb-2 flex items-center justify-between">

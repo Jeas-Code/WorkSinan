@@ -103,6 +103,9 @@ pub struct McpServerConfig {
     pub host: String,
     #[serde(default = "default_mcp_port")]
     pub port: u16,
+    /// Webhook 自动建单接口的鉴权 Token（留空表示默认关闭 Webhook 入口）
+    #[serde(default)]
+    pub webhook_token: Option<String>,
 }
 
 fn default_mcp_host() -> String {
@@ -117,6 +120,7 @@ impl Default for McpServerConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 18765,
+            webhook_token: None,
         }
     }
 }
@@ -329,6 +333,7 @@ pub fn ensure_layout(root: &Path) -> Result<(), String> {
         "data/meetings",
         "data/tasks",
         "data/attachments",
+        "data/memories",
         "outputs",
         "config",
         "logs",
@@ -583,6 +588,34 @@ pub fn update_scheduler(
             );
         }
         map.insert(key, serde_yaml::Value::Mapping(sc));
+    }
+    let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;
+    load_config(root)
+}
+
+/// 更新或清空 mcp_server.webhook_token 并写回 tools.yaml
+pub fn update_webhook_token(root: &Path, token: Option<&str>) -> Result<ConfigBundle, String> {
+    let path = root.join("config").join("tools.yaml");
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取 tools.yaml 失败: {e}"))?;
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&raw).map_err(|e| format!("解析 tools.yaml 失败: {e}"))?;
+    if let serde_yaml::Value::Mapping(map) = &mut value {
+        let key = serde_yaml::Value::String("mcp_server".into());
+        let mut mcp = match map.get(&key) {
+            Some(serde_yaml::Value::Mapping(existing)) => existing.clone(),
+            _ => serde_yaml::Mapping::new(),
+        };
+        let token_key = serde_yaml::Value::String("webhook_token".into());
+        match token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => {
+                mcp.insert(token_key, serde_yaml::Value::String(t.to_string()));
+            }
+            None => {
+                mcp.remove(&token_key);
+            }
+        }
+        map.insert(key, serde_yaml::Value::Mapping(mcp));
     }
     let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;

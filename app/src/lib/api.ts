@@ -13,6 +13,7 @@ import type {
   McpStatus,
   NewTaskInput,
   PlaybookItem,
+  ProjectMemory,
   QuotaLog,
   RunPlaybookInput,
   SchedulerStatus,
@@ -186,4 +187,10 @@ export const api = {
   listPlaybooks: () => invoke<PlaybookItem[]>("list_playbooks"),
   runPlaybook: (input: RunPlaybookInput) => invoke<TaskItem[]>("run_playbook", { input }),
   getDailyDigest: () => invoke<DailyDigest>("get_daily_digest"),
+  rotateWebhookToken: (clear = false) =>
+    invoke<Bootstrap>("rotate_webhook_token", { clear }),
+  getProjectMemory: (workDir: string) =>
+    invoke<ProjectMemory>("get_project_memory", { workDir }),
+  saveProjectMemory: (workDir: string, content: string) =>
+    invoke<ProjectMemory>("save_project_memory", { workDir, content }),
 };

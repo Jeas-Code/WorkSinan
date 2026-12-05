@@ -304,6 +304,31 @@ pub async fn restart_mcp_server(
         .unwrap_or_default())
 }
 
+/// 生成新的 Webhook Token（或清空以关闭 Webhook 入口）并持久化到 tools.yaml
+#[tauri::command]
+pub fn rotate_webhook_token(
+    state: State<'_, AppState>,
+    clear: Option<bool>,
+) -> Result<BootstrapDto, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let token = if clear.unwrap_or(false) {
+        None
+    } else {
+        Some(format!("wsn_{}", uuid::Uuid::new_v4().simple()))
+    };
+    let bundle = config::update_webhook_token(&root, token.as_deref())?;
+    {
+        let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
+        *guard = bundle;
+    }
+    build_bootstrap(&state)
+}
+
 fn mcp_url(state: &AppState) -> Result<String, String> {
     let bundle = state
         .config

@@ -579,3 +579,55 @@ pub fn get_daily_digest(state: State<'_, AppState>) -> Result<DailyDigestDto, St
         quota_alerts,
     })
 }
+
+// ------------------------------------------------------------------ 项目记忆卡
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMemoryDto {
+    pub work_dir: String,
+    pub content: String,
+    pub path: String,
+}
+
+#[tauri::command]
+pub fn get_project_memory(
+    state: State<'_, AppState>,
+    work_dir: String,
+) -> Result<ProjectMemoryDto, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let trimmed = work_dir.trim().to_string();
+    let path = crate::memory::memory_file_path(&root, &trimmed);
+    let content = crate::memory::read_managed_memory(&root, &trimmed);
+    Ok(ProjectMemoryDto {
+        work_dir: trimmed,
+        content,
+        path: path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn save_project_memory(
+    state: State<'_, AppState>,
+    work_dir: String,
+    content: String,
+) -> Result<ProjectMemoryDto, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let trimmed = work_dir.trim().to_string();
+    let path = crate::memory::save_project_memory(&root, &trimmed, &content)?;
+    Ok(ProjectMemoryDto {
+        work_dir: trimmed,
+        content,
+        path: path.to_string_lossy().to_string(),
+    })
+}

@@ -262,6 +262,19 @@ fn tool_list() -> Value {
                     },
                     "required": ["task_id", "claim_token", "question"]
                 }
+            },
+            {
+                "name": "update_project_memory",
+                "description": "向指定本地工作目录（work_dir）的长期项目记忆卡（MEMORY.md）追加一条结构化约定、架构决策或排障经验；后续派发到该目录的任务会自动挂载",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "work_dir": { "type": "string", "description": "本地工作目录绝对路径" },
+                        "entry": { "type": "string", "description": "需要长期记住的约定、规范或排障经验" },
+                        "section": { "type": "string", "description": "可选：归属二级标题，默认「项目约定与经验」" }
+                    },
+                    "required": ["work_dir", "entry"]
+                }
             }
         ]
     })

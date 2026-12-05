@@ -5,6 +5,7 @@ pub mod db;
 pub mod import;
 pub mod logging;
 pub mod mcp;
+pub mod memory;
 pub mod runner;
 pub mod scheduler;
 pub mod workspace;
@@ -383,7 +384,10 @@ pub fn run() {
             commands::autonomy::answer_clarification,
             commands::autonomy::list_playbooks,
             commands::autonomy::run_playbook,
-            commands::autonomy::get_daily_digest
+            commands::autonomy::get_daily_digest,
+            commands::autonomy::get_project_memory,
+            commands::autonomy::save_project_memory,
+            commands::system::rotate_webhook_token
         ])
         .run(tauri::generate_context!())
         .expect("启动 WorkSinan 失败");

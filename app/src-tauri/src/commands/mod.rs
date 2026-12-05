@@ -31,6 +31,7 @@ pub struct SchedulerDto {
 pub struct McpConfigDto {
     pub host: String,
     pub port: u16,
+    pub webhook_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -176,6 +177,7 @@ pub(crate) fn build_bootstrap(state: &AppState) -> Result<BootstrapDto, String> 
         mcp: McpConfigDto {
             host: config::sanitize_mcp_host(&bundle.tools.mcp_server.host),
             port: bundle.tools.mcp_server.port,
+            webhook_token: bundle.tools.mcp_server.webhook_token.clone(),
         },
         tools,
         mcp_status,

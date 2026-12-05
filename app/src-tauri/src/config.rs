@@ -248,9 +248,9 @@ tools:
     name: "Codex CLI"
     mode: "cli"
     executable: "codex"
-    # danger-full-access 会关闭 Codex 沙箱（可读写任意路径、可联网），
+    # --dangerously-bypass-approvals-and-sandbox 会同时跳过审批确认与沙箱限制（支持后台非交互执行与 MCP 调用），
     # 只在信任任务来源时使用；需要收紧时换成 -s workspace-write。
-    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "{{prompt}}"]
+    args_template: ["exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "{{prompt}}"]
     context_file: "AGENTS.md"
     usage_format: "json"
     usage_aggregate: "sum"
@@ -263,7 +263,8 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{{prompt}}", "--output-format", "stream-json", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data"]
+    # 非交互后台模式（-p）无法弹窗审批工具调用，默认跳过权限确认；如需收紧可换为 --allowedTools。
+    args_template: ["-p", "{{prompt}}", "--model", "deepseek-v4.1-flash", "--verbose", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data"]
     context_file: "CLAUDE.md"
     usage_format: "json"
     usage_aggregate: "last"
@@ -275,8 +276,10 @@ tools:
     name: "Antigravity CLI"
     mode: "cli"
     executable: "agy"
-    args_template: ["run", "--prompt", "{{prompt}}"]
+    # 非交互无头模式使用 -p + --dangerously-skip-permissions 自动放行文件写入与终端命令。
+    args_template: ["-p", "{{prompt}}", "--output-format", "stream-json", "--dangerously-skip-permissions"]
     context_file: "GEMINI.md"
+    usage_format: "json"
     quota:
       type: "daily_limit"
       max_requests_per_day: 200

@@ -91,9 +91,19 @@ fn dir_has_visible_file(dir: &Path, depth: usize) -> bool {
             }
             continue;
         }
-        return true;
+        if entry.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            return true;
+        }
     }
     false
+}
+
+/// 判断产物目录中是否至少存在一个非空的有效交付文件（排除内部上下文文件与 run.log）
+pub(crate) fn has_deliverable_artifact(out_dir: &Path) -> bool {
+    if !out_dir.is_dir() {
+        return false;
+    }
+    dir_has_visible_file(out_dir, 0)
 }
 
 fn collect_artifacts(
@@ -366,5 +376,25 @@ mod tests {
         let listing = list_artifacts(dir.path(), &sample_task(missing)).expect("列出产物");
         assert!(listing.items.is_empty());
         assert!(!listing.truncated);
+    }
+
+    #[test]
+    fn has_deliverable_artifact_ignores_internal_and_empty_files() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let out = dir.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("CLAUDE.md"), "ctx").unwrap();
+        fs::write(out.join("run.log"), "log").unwrap();
+        fs::write(out.join("RESULT.md"), "").unwrap();
+        assert!(
+            !super::has_deliverable_artifact(&out),
+            "只有内部文件或 0 字节文件时不应判定为有有效产物"
+        );
+
+        fs::write(out.join("RESULT.md"), "# 完成摘要").unwrap();
+        assert!(
+            super::has_deliverable_artifact(&out),
+            "存在非空 RESULT.md 时应判定为有有效产物"
+        );
     }
 }

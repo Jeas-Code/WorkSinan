@@ -11,50 +11,55 @@
 ![React](https://img.shields.io/badge/React-18-61DAFB)
 ![Rust](https://img.shields.io/badge/Rust-stable-000000)
 
-WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。任务、文档与产物都保存在本地工作区。它可以把任务派发给本机的 Codex CLI、Claude Code、Antigravity 等 AI 工具，也可以通过本地 MCP Server 让 Claude Desktop 等客户端反向领取任务并回传结果。可选配置兼容 OpenAI 的云端模型，只用于复盘建议与语义检索。
+WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。任务、文档与产物都保存在本地工作区。它可以把任务派发给本机的 Codex CLI、Claude Code、Antigravity 等 AI 工具，也可以通过数字员工与多员工群聊编排协同工作，或通过本地 MCP Server 与 Webhook 让外部客户端及自动化脚本反向领取任务、自动建单并回传结果。可选配置兼容 OpenAI 的云端模型，用于工作复盘、语义向量检索与云端数字员工对话及工具调用。
 
 名字取自中国古代指南针「司南」：数据留在本地，方向交给 WorkSinan。
 
 ## 功能特性
 
 - **任务看板（多维统计与效率透视）**：独立「任务看板」视图基于全库 SQLite 实时聚合（不受分页截断影响），覆盖六项核心 KPI（任务总量与完成率、累计 AI 执行时长与均耗时、端到端平均交付周期、一次通过率与平均轮次、进行中/待拍板与自动执行占比、Token/费用估算）、每日任务吞吐与执行耗时双模式趋势图、状态环形图与优先级分布、多维度效率对比矩阵（按 AI 工具 / 分类标签 / 工作目录 / 优先级，含状态构成条与点击联动过滤）以及可排序任务明细与「耗时排行 Top 10」。支持按时间范围（全部 / 近7天 / 近30天 / 本月 / 近90天 / 自定义）、状态、AI 工具、分类标签、工作目录、优先级与关键词组合筛选，并随任务状态实时刷新。
-- **任务工作台与司南主动简报**：创建任务、挂载知识文档作为上下文（关联面板支持「从本地目录导入」，导入后自动勾选新文档），一键派发给 CLI / 桌面 AI 工具；支持任务编辑与多次执行历史（token 用量与费用估算在「额度与工具监控」页按执行记录核对）。顶部提供可折叠的**司南主动简报**横幅，汇总最近 24 小时交付成果、待审核/待回复的 AI 提问、启用的定时触发器与工具额度提醒，并可一键跳转处理。详情抽屉分「产物 / 附件 / 执行历史 / 运行日志」四个页签，运行日志实时流式刷新并按轮次追加分隔线。任务列表支持关键词搜索（匹配标题、描述与所分配的工具）、状态筛选与分页加载（每页 50 条，未加载完时提示「剩余 N 条」并提供「加载更多」，不会静默截断）。
+- **任务工作台与司南主动简报**：创建任务、挂载知识文档作为上下文（关联面板支持「从本地目录导入」，导入后自动勾选新文档），支持直接指派数字员工或一键派发给 CLI / 桌面 AI 工具；支持任务编辑与多次执行历史（token 用量与费用估算在「额度与工具监控」页按执行记录核对）。顶部提供可折叠的**司南主动简报**横幅，汇总最近 24 小时交付成果、待审核/待回复的 AI 提问、启用的定时触发器与工具额度提醒，并可一键跳转处理。详情抽屉分「产物 / 附件 / 执行历史 / 运行日志」四个页签，支持最大化 / 还原切换与从触发按钮位置平滑弹出/收起，运行日志实时流式刷新并按轮次追加分隔线。任务列表支持关键词搜索（匹配标题、描述与所分配的工具）、状态筛选与分页加载（每页 50 条，未加载完时提示「剩余 N 条」并提供「加载更多」，不会静默截断）。
+- **数字员工管理**：独立「数字员工」视图，支持为不同岗位创建专属 AI 员工，配置名称、唯一 `@handle`、角色定位、头像配色、人设提示词（`persona_prompt`）与最多 20 项技能 SOP（`skills`），以及默认工作目录与默认验收命令。支持两种执行模式：**`cli_agent`**（默认，绑定本地 CLI 工具并结合 MCP 能力执行，额度超限时自动按 `fallback_tools` 降级）与 **`cloud_llm`**（复用云端 OpenAI 兼容模型，支持最多 8 轮 Function Calling 进程内直接调用工作台工具）。提供三级权限级别（`readonly` / `workspace` / `full_local`）与 MCP 工具白名单控制。首次启动自动初始化三名内置预设员工——**Jase**（`@Jase`，AI 开发工程师）、**晓诗**（`@晓诗`，代码审查与测试工程师）与**司南资料官**（`@资料官`，知识库与会议管家），并支持幂等补齐；任务指派数字员工后会自动将其人设与技能注入执行上下文。
+- **多员工群聊编排**：独立「聊天群组」视图，支持组建多数字员工协作群组、置顶、配置群默认工作目录与历史上下文条数（默认 15 条，支持 1–100 条自定义）。在群聊中可按顺序 `@` 多个数字员工（如 `@Jase ... @晓诗 ...`）或使用 `@all` / `@全体` / `@全体成员`，编排器按提及顺序去重并**串行接力执行**（后一位员工自动看到前一位的回复与关联任务 ID）。执行前自动构造 `CHAT_CONTEXT.md`（聚合群组信息、员工人设/技能、项目长期记忆卡、个人工作画像、历史群聊记录与 FTS5 召回文档），实时推送运行日志、支持随时手动中止，并自动识别回复中的真实任务 UUID 渲染为可跳转的任务卡片。
 - **任务状态、进度与重启接管**：状态固定为待办（`todo`）→ 执行中（`running`）→ 待审核（`waiting_review`）→ 已完成（`done`）或失败（`failed`），审核打回会退回待办并保留上次的审核备注。筛选栏展示各状态数量，存在失败任务时角标标红。CLI 输出百分比时优先采用，未输出时按运行时长渐进到 92%，收尾才置 100%，进度条不会长时间停在起点。应用异常退出后重启，仅把遗留的本地 CLI 执行中任务复位为失败并结束未收尾的执行记录；桌面工具与 MCP 领取的外部执行任务会被**自动接管**（恢复 `running` 占位并重新挂上产物监听），避免误判失败或令 `claimToken` 失效。
 - **任务自治闭环（优先级 / 依赖链 / 验收门禁 / 自愈重试 / 澄清协作）**：
   - 新建或编辑任务展开「高级自治设置」，可配置**调度优先级**（普通 / 高优先 / 紧急，巡检优先派发高优先级任务）、**前置依赖链**（`depends_on`，全部前置任务完成后自动解锁派发，并自动把前置任务的 `RESULT.md` 结论注入下游上下文）、**自动验收门禁命令**（`verify_cmd`，CLI 正常退出后在工作目录执行，最长等待 10 分钟）、**验收通过自动完成**（`auto_approve`，通过后直接流转 `done` 无需人工点击）以及**失败 / 验收不通过自动自愈重试**（`max_retries`，UI 可选 0–3 次、后端上限 5 次；失败、超时或验收不通过时自动把错误摘要写入审核备注并退回 `todo` 重跑）。
   - **人机澄清协作**：AI 执行遇到需求歧义或高风险决策时，可通过 MCP `request_clarification` 挂起任务、释放并发位并向用户提问；用户在简报或任务卡片提交回复后，答案自动注入上下文并可一键立即重跑。
-- **Playbook 流水线**：内置三套多阶段模板——「代码修复与单测流水线」（复现定位根因 → 编码实现与验收门禁 → Diff 审查与交付摘要）、「深度调研与知识沉淀流水线」（资料收集与大纲 → 撰写完整报告并经 MCP 沉淀至知识库）、「项目进度与日报整理」；一键生成带 `depends_on` 依赖链的串联任务，上一步结论自动注入下一步上下文。
+- **Playbook 流水线**：内置三套多阶段模板——「代码修复与单测流水线」（复现定位根因 → 编码实现与验收门禁 → Diff 审查与交付摘要）、「深度调研与知识沉淀流水线」（资料收集与大纲 → 撰写完整报告并经 MCP 沉淀至知识库）、「项目进度与日报整理」，同时支持创建与管理**自定义 Playbook 模板**（`custom_playbooks`）；一键生成带 `depends_on` 依赖链的串联任务，上一步结论自动注入下一步上下文。
 - **任务自动执行开关与智能路由**：新建 / 编辑任务时可勾选「允许主动巡检自动执行」；勾选且分配到 CLI 工具的任务会被巡检领走，未指定工具时巡检会**自动路由**首个额度未超限的 CLI 工具。桌面工具与未勾选的任务只在手动派发时运行，避免误触发消耗额度。
 - **任务附件**：新建/编辑任务时可以把文件**拖进描述框**、**直接粘贴截图**，或点「添加附件」选择本地文件；附件会复制进工作区 `data/attachments/<任务 ID>/`，重名自动加后缀，单个文件上限 50MB。详情页「附件」页签可按列表预览（图片直接显示、文本看原文、其他类型提示不可预览）。任务执行中不允许增删附件，避免派发内容与磁盘不一致。
-- **附件带进 CLI / AI 客户端**：派发桌面工具时，除 prompt 外还会把附件真实路径写入系统剪贴板（Windows 下同时放「文件（CF_HDROP）」与路径文本，macOS / Linux 退化为路径文本），在 Codex / Claude Desktop / Trae 等客户端的对话框里直接 `Ctrl+V` 就能带出文件本体或路径；产物目录的上下文文件也会列出「任务附件」清单（名称、类型、大小、绝对路径），AI 可直接读取。任务卡片与详情页另有「复制附件」按钮，可随时重新复制。
-- **本地工作目录**：可为任务指定一个本地项目目录，CLI 工具直接以该目录为工作根目录运行，AI 可按任务要求检索资料并修改其中的代码；产物仍隔离写入 `outputs/<task_id>/`。未指定时回退到产物目录，不会误伤工作区。选过或手输过的目录会进入「历史」下拉（保留最近 8 个，可单独移除，仅存本机），下次新建任务一键复用；macOS 上桌面工具按 `.app` 包唤起，CLI 工具会补查 Homebrew、`~/.local/bin` 等常见路径，从 Finder 启动也能找到命令。
+- **附件带进 CLI / AI 客户端**：派发桌面工具时，除 prompt 外还会把附件真实路径写入系统剪贴板（Windows 下同时放「文件（CF_HDROP）」与路径文本，macOS / Linux 退化为路径文本），在 Codex / Claude Desktop / Trae 等客户端的对话框里直接 `Ctrl+V` 就能带出文件本体或路径；产物目录的上下文文件也会列出「任务附件」清单（名称、类型、大小、绝对路径），且 10MB 内的文本与 `.docx` / `.xlsx` / `.pdf` / `.csv` 附件会自动提取正文内联到上下文中供 AI 直接阅读。任务卡片与详情页另有「复制附件」按钮，可随时重新复制。
+- **本地工作目录与项目长期记忆卡（`MEMORY.md`）**：可为任务指定一个本地项目目录，CLI 工具直接以该目录为工作根目录运行，AI 可按任务要求检索资料并修改其中的代码；产物仍隔离写入 `outputs/<task_id>/`。未指定时回退到产物目录，不会误伤工作区。选过或手输过的目录会进入「历史」下拉（保留最近 8 个，可单独移除，仅存本机），下次新建任务一键复用；macOS 上桌面工具按 `.app` 包唤起，CLI 工具会补查 Homebrew、`~/.local/bin` 等常见路径，从 Finder 启动也能找到命令。每个工作目录支持维护**项目长期记忆卡**（隔离存于 `data/memories/<项目名>-<哈希>.md`，绝不污染外部 Git 仓库；若仓库根目录存在手写 `MEMORY.md` 则自动合并读取，总预算 8,000 字符），可在任务表单工作目录旁直接编辑，也可由 AI 通过 MCP `update_project_memory` 追加。
 - **任务导入与导出**：工作台可将当前筛选结果导出为 JSON（保留标签、优先级、依赖链与自治设置）、带 UTF-8 BOM 的 CSV，或 Markdown `- [ ]` 清单；也可从这三种文件批量导回。单文件上限 10MB、单次最多 2000 条。默认跳过与现有任务 ID 或「标题+描述」完全相同的条目，导入后的执行中状态会复位为待办。
-- **司南参谋**：在任务工作台打开记忆与复盘面板，维护个人画像、分层记忆（个人偏好 / 项目约定 / 避坑经验 / 工具路由）与复盘记录。规则扫描可生成主动优化建议；配置云端模型后可做工作复盘，并把知识库文档编码为向量做混合检索。云端密钥只写在本机 `config/cloud_llm.json`（权限 0600），接口返回给界面时不带明文。
+- **司南参谋**：在任务工作台打开记忆与复盘面板，维护个人工作画像（`data/memories/_user_profile.md`，上下文注入预算 1,500 字符）、分层记忆（个人偏好 / 项目约定 / 避坑经验 / 工具路由）与复盘记录。规则扫描可生成主动优化建议；配置云端模型后可做工作复盘，并把知识库文档编码为向量做混合检索。云端密钥只写在本机 `config/cloud_llm.json`（权限 0600），接口返回给界面时不带明文。
 - **任务分组与标签**：列表可按「创建日期」按天分组（今天 / 昨天 / 近一周显示星期几 / 具体日期，同一天的任务归入同一组）、按本地工作目录分组（未指定目录的任务归入「未指定目录」），也可按自定义分类标签分组展示，未打标签的任务归入「未分类」，挂多个标签的任务归入它的第一个标签。标签在新建/编辑任务时可直接输入创建（单个任务最多 6 个、名称最长 16 字符，超出会被前后端同时拦下），颜色由名称哈希决定，无需额外配置；删除标签会同时从所有任务上移除。
 - **产物管理**：产物按 `outputs/<task_id>/` 隔离，清单最多递归 3 层、500 个文件，超限时明确提示「还有更多」而不是假装列全；`RESULT.md` 固定置顶，`run.log`、`AGENTS.md` 等内部文件不混入产物列表。应用内可预览 Markdown / 文本 / 图片（图片 5MB、文本 2MB 上限，超出时提示到目录查看），也可直接打开产物目录。
 - **产物审核闭环**：执行结束后在应用内预览产物（Markdown / 文本 / 图片），支持「通过」或「打回待办」并记录审核备注。桌面工具派发后进度先落在 10%（等待接手），本次执行的 `claimToken` 会写入上下文文件，桌面 AI 可据此通过 MCP `report_progress` 回传真实阶段；未回传时产物落盘会把进度自动推进到 80% / 90%。执行完毕后用「标记桌面执行完成」主动收尾（生成 `RESULT.md` 并转入待审核），不必等 30 分钟的监听窗口超时。
 - **主动工作引擎与定时触发器**：
   - 按设定间隔自动扫描定时触发器与待办任务，按优先级、前置依赖链与并发上限自动派发；桌面与 MCP 外部任务同样占用并发位。支持配置 **FTS5 自动召回文档数**（派发前按任务标题与标签自动补全相关知识/会议文档，默认 3 篇）、**CLI 默认超时熔断**（默认 1800 秒，防止子进程无限挂起，可按工具覆盖）与**新会议纪要自动提取 `- [ ]` 待办**。设置页展示上次巡检、派发数量、跳过原因与下次巡检时间。
-  - **定时触发器（周期自动建单）**：在「系统设置」页创建每日固定时刻（`daily`，`HH:MM`）或固定间隔（`interval`，5–10080 分钟）触发器，任务标题与描述支持 `{date}` 占位符，可配置自动派发、验收命令与自动完成，也支持「立即试跑」随时验证。
-- **知识库（FTS5 全文检索与上下文预算）**：以 Markdown + YAML Frontmatter 沉淀资料，全文检索采用 **SQLite FTS5 + BM25 相关性排序**（内置纯 Rust CJK 预处理，零词典依赖支持单字 / 双字 / 中英混排短语检索，标题 / 标签 / 摘要 / 正文加权排序，无命中时自动回退 `LIKE`）。支持标签筛选、文档重命名（自动同步更新已关联任务的文档引用 ID）、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图，有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（md / txt / csv / Word / Excel 自动转成 Markdown）。派发生成上下文文件时内置**字符预算保护**（总预算 36,000 字符、单篇上限 12,000 字符），超限自动保留标题大纲与截断摘要或降级为索引卡片，引导 AI 通过 MCP 按需精读全文。
+  - **定时触发器（周期自动建单）**：在「系统设置」页创建每日固定时刻（`daily`，`HH:MM`）或固定间隔（`interval`，5–10080 分钟）触发器，任务标题与描述支持 `{date}` 占位符，可绑定关联知识库 / 会议文档（`context_doc_ids`），配置自动派发、验收命令与自动完成，也支持「立即试跑」随时验证。
+- **知识库（FTS5 全文检索与上下文预算）**：以 Markdown + YAML Frontmatter 沉淀资料，全文检索采用 **SQLite FTS5 + BM25 相关性排序**（内置纯 Rust CJK 预处理，零词典依赖支持单字 / 双字 / 中英混排短语检索，标题 / 标签 / 摘要 / 正文加权排序，无命中时自动回退 `LIKE`）。支持标签筛选、文档重命名（自动同步更新已关联任务的文档引用 ID）、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图，有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（md / txt / csv / Word / Excel / PDF 自动转成 Markdown）。派发生成上下文文件时内置**字符预算保护**（总预算 36,000 字符、单篇上限 12,000 字符），超限自动保留标题大纲与截断摘要或降级为索引卡片，引导 AI 通过 MCP 按需精读全文。
 - **会议中心与双目录实时监听**：记录会议纪要，一键把 `- [ ]` 待办项转为任务，并自动关联会议文档作为上下文；同样支持「导入文件 / 导入目录」批量导入已有纪要。`data/meetings/` 与 `data/knowledge/` 两个目录均被实时监听，外部新增或编辑 Markdown 文件会自动同步入库（会议纪要新增时弹出通知，开启 `auto_extract_meeting_todos` 后还会自动提取 `- [ ]` 生成带「会议待办」标签的任务）。
+- **外部监控目录（Watch Folders）**：在「系统设置」页可添加只读外部监控目录（例如微信 / 飞书的本地文件下载目录），内置一键探测本机常见微信（Windows/macOS 3.x 与 4.x）及飞书下载路径，并强制阻止与工作区重叠避免死循环。实时监听经 1500ms 防抖、写入稳定性校验并自动忽略临时/隐藏/Office 锁文件后，自动将 `.md` / `.txt` / `.csv` / `.docx` / `.xlsx` / `.pdf` 转为 Markdown 入库；支持指定目标分类（`knowledge` / `meeting` / `auto` 按文件名会议关键词自动分流）、目标子目录与自动标签。采用 **SHA-256 内容哈希全局去重**（避免多群转发副本重复入库），同路径文件更新时自动覆写原目标文档并在 `document_versions` 留存历史快照，同时支持手动立即扫描与查看同步记录。
 - **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Codex Desktop、Antigravity IDE、Claude Desktop、Gemini Desktop、WorkBuddy、TRAE CN、Cursor 十个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限时若配置了 `fallback_tools` 会**自动降级切换**至可用备用 CLI 并通知，否则拒绝派发；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
-- **本地 MCP Server**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 14 个工具覆盖待办查询、FTS5 知识检索与沉淀、任务领取/进度/完成/失败、子任务拆解、立即派发与产物回收、项目记忆追加、人机澄清提问与参谋建议回写；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **本地 MCP Server 与 Webhook 自动建单**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **18 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问与参谋建议回写；同端口提供 `POST /webhook/task` 自动建单接口（支持 Bearer 令牌或 `X-WorkSinan-Token` 鉴权，方便 CI/CD 或脚本自动建单）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
 - **桌面体验**：单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、浅色 / 深色 / 跟随系统主题、记忆窗口大小与位置；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
 ## 界面导览
 
-左侧导航固定六个入口，覆盖从沉淀、调度到效率复盘的完整链路：
+左侧导航固定八个入口，覆盖从知识沉淀、多员工协作、任务调度到效率复盘的完整链路：
 
 | 页面 | 主要用途 |
 | --- | --- |
-| 任务工作台 | 查看司南主动简报、新建待办或拉起 Playbook 流水线、配置高级自治策略、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
+| 任务工作台 | 查看司南主动简报、新建待办或拉起 Playbook 流水线、指派数字员工、配置高级自治策略与项目记忆卡、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
 | 任务看板 | 按时间、状态、AI 工具、分类标签、工作目录与优先级多维统计任务量、执行时长、交付周期与效率排行 |
-| 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入 |
+| 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、查看实时运行日志与关联任务卡片 |
+| 数字员工 | 管理 AI 员工人设、技能 SOP、执行模式（本地 CLI / 云端模型）、权限级别与 MCP 工具白名单 |
+| 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入（含 PDF） |
 | 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务（或自动提取）、批量导入已有纪要 |
 | 额度与工具监控 | 查看工具在线状态、额度等级、Token / 费用与消耗流水 |
-| 系统设置 | 切换工作区、管理定时触发器、配置主动工作引擎与自治参数、云端模型、回收站、主题、开机自启、`tools.yaml` 与 MCP 接入 |
+| 系统设置 | 切换工作区、管理外部监控目录（Watch Folders）、定时触发器、主动工作引擎与自治参数、云端模型、回收站、主题、开机自启、`tools.yaml`、MCP 与 Webhook 接入 |
 
 任务围绕五个状态流转：
 
@@ -74,7 +79,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 | --- | --- |
 | 桌面框架 | Tauri v2 |
 | 前端 | React 18 · TypeScript · Vite · Tailwind CSS · lucide-react |
-| 后端 | Rust · Tokio · Axum（MCP） · rusqlite（SQLite） · notify（文件监听） |
+| 后端 | Rust · Tokio · Axum（MCP / Webhook） · rusqlite（SQLite FTS5） · notify（文件监听） · pdf-extract · reqwest |
 | 数据格式 | SQLite + Markdown（YAML Frontmatter） |
 
 ## 快速开始
@@ -135,13 +140,13 @@ WorkSinan/
 │   ├── tools.example.yaml       # 工具与调度配置示例（Windows）
 │   ├── tools.macos.example.yaml # macOS 工具配置示例（含 .app 可执行路径写法）
 │   └── mcp_stdio_bridge.js      # MCP stdio ↔ HTTP 桥接器
-├── data/                      # 本地数据：knowledge/ 与 meetings/ 的 Markdown 原文、work_assistant.db、attachments/<task_id>/
-├── outputs/                   # 任务产物，按 outputs/<task_id>/ 隔离（run.log 按轮次追加）
+├── data/                      # 本地数据：knowledge/ 与 meetings/ 的 Markdown 原文、memories/（项目记忆卡与个人画像）、work_assistant.db、attachments/<task_id>/
+├── outputs/                   # 任务产物，按 outputs/<task_id>/ 与 outputs/chat/<group_id>/<message_id>/ 隔离（run.log 按轮次追加）
 ├── trash/                     # 回收站：删除的文档与任务产物，保留原始路径供恢复
 └── logs/                      # 运行日志（app.log 含巡检流水，超过 5MB 轮转为 app.log.1）
 ```
 
-`data/`、`outputs/`、`logs/`、`config/tools.yaml` 属于本地运行数据，已在 `.gitignore` 中排除。
+`data/`、`outputs/`、`logs/`、`config/tools.yaml`、`config/cloud_llm.json` 属于本地运行数据，已在 `.gitignore` 中排除。
 
 知识库与会议文档以 Markdown 原文存放在 `data/knowledge/`、`data/meetings/`，SQLite 只做索引（含 FTS5 全文表）与元数据：两个目录均受实时文件监听，外部新增或修改 Markdown 会自动同步入库，也可手动点「重新扫描」。任务执行日志写在产物目录的 `run.log`（不进入产物清单），应用级日志与调度流水写在 `logs/app.log`。
 
@@ -161,7 +166,7 @@ WorkSinan/
   - `auto_context_limit`：派发前通过 FTS5 自动召回相关知识库 / 会议文档条数（默认 3，0 表示关闭，最大 10）。
   - `default_timeout_seconds`：CLI 任务默认超时熔断时长（默认 1800 秒，0 表示不限）。
   - `auto_extract_meeting_todos`：会议目录新增 Markdown 纪要时是否自动提取 `- [ ]` 待办并创建任务（默认 `false`）。
-- `mcp_server`：`host` 仅允许环回地址（其他地址会回退为 `127.0.0.1`）与 `port`。
+- `mcp_server`：`host` 仅允许环回地址（其他地址会回退为 `127.0.0.1`）、`port` 与可选的 `webhook_token`（配置后启用 `POST /webhook/task` 自动建单鉴权，建议在设置页一键生成）。
 - `tools`：每个 AI 工具的名称、模式（`cli` / `desktop`）、可执行文件、参数模板、上下文文件与额度规则。
   - 参数占位符：`{prompt}`、`{output_dir}`、`{workspace_root}`、`{context_file}`、`{task_id}`、`{title}`、`{work_dir}`；未知占位符会在保存时报错。
   - `fallback_tools`（可选）：该工具额度超限时按顺序自动降级切换的备用 CLI 工具 key 列表（如 `["claude_cli", "antigravity_cli"]`）。
@@ -178,9 +183,9 @@ WorkSinan/
 
 | key | 名称 | 模式 | 默认行为 |
 | --- | --- | --- | --- |
-| `codex_cli` | Codex CLI | `cli` | `codex exec --json`，按增量累加 Token，5 小时 50 次上限，超限自动降级至 `claude_cli` / `antigravity_cli` |
-| `claude_cli` | Claude Code | `cli` | `claude -p --output-format stream-json`，月度预算 100 美元 |
-| `antigravity_cli` | Antigravity CLI | `cli` | `agy run --prompt`，每日 200 次上限 |
+| `codex_cli` | Codex CLI | `cli` | `codex exec --dangerously-bypass-approvals-and-sandbox --json`，按增量累加 Token，5 小时 50 次上限，超限自动降级至 `claude_cli` / `antigravity_cli` |
+| `claude_cli` | Claude Code | `cli` | `claude -p --model deepseek-v4.1-flash --verbose --output-format stream-json --dangerously-skip-permissions`，月度预算 100 美元 |
+| `antigravity_cli` | Antigravity CLI | `cli` | `agy -p --output-format stream-json --dangerously-skip-permissions`，每日 200 次上限 |
 | `codex_desktop` | Codex Desktop | `desktop` | `codex app <工作目录>` 唤起桌面端（未安装时打开安装包），Prompt 与附件进剪贴板 |
 | `antigravity_desktop` | Antigravity IDE | `desktop` | 唤起 IDE（可带本地工作目录），Prompt 与附件进剪贴板 |
 | `claude_desktop` | Claude Desktop | `desktop` | 无 CLI 参数，Prompt 与附件进剪贴板，可配合 MCP 回传进度 |
@@ -189,7 +194,7 @@ WorkSinan/
 | `trae_cn_desktop` | TRAE CN | `desktop` | 以本地工作目录唤起 |
 | `cursor_desktop` | Cursor | `desktop` | 以本地工作目录唤起 |
 
-> 默认 Codex 预设带 `-s danger-full-access`（关闭沙箱，可读写任意路径并联网），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
+> 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`，当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐避免直接失败。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
 
 ### 用量与额度
 
@@ -205,11 +210,11 @@ WorkSinan/
 - **存储**：附件本体复制到 `data/attachments/<task_id>/`，数据库只在 `tasks.attachments` 里存清单（id、名称、相对路径、大小、类型）。同名文件自动追加 `-2`、`-3` 后缀。
 - **限制**：单个文件 ≤ 50MB；预览另有上限（图片 12MB、文本 2MB），超出时提示直接到工作区附件目录查看；任务处于执行中（`running`）时不允许增删附件。
 - **预览与删除**：详情页「附件」页签列出全部附件，图片直接显示、文本显示原文、其他类型提示不可预览；删除附件会同时移除磁盘文件（文件被占用时只更新清单，不阻断操作）。
-- **带进 AI 客户端**：派发时附件绝对路径会写入上下文文件的「任务附件」段，并自动写入系统剪贴板（Windows 下同时放 `CF_HDROP` 文件与 `CF_UNICODETEXT` 路径文本），在 CLI / 桌面 AI 客户端的对话框里 `Ctrl+V` 即可带出文件本体；非 Windows 平台暂不支持复制文件，会退化为复制路径文本。
+- **带进 AI 客户端**：派发时附件绝对路径会写入上下文文件的「任务附件」段，其中 10MB 内的文本类与 `.docx` / `.xlsx` / `.pdf` / `.csv` 附件会自动提取正文内联到上下文中；同时将附件写入系统剪贴板（Windows 下同时放 `CF_HDROP` 文件与 `CF_UNICODETEXT` 路径文本），在 CLI / 桌面 AI 客户端的对话框里 `Ctrl+V` 即可带出文件本体；非 Windows 平台暂不支持复制文件，会退化为复制路径文本。
 
 ### 批量导入
 
-知识库与会议中心共用同一套导入逻辑：工具栏「导入文件」「导入目录」；待办里的关联知识库面板也有「从本地目录导入」，导入后自动勾选新文档。
+知识库、会议中心、外部监控目录（Watch Folders）与 MCP `import_workspace_docs` 共用同一套导入逻辑：工具栏「导入文件」「导入目录」；待办里的关联知识库面板也有「从本地目录导入」，导入后自动勾选新文档。
 
 | 来源格式 | 处理方式 |
 | --- | --- |
@@ -218,11 +223,12 @@ WorkSinan/
 | `.csv` | 转为 Markdown 表格（引号、逗号按 CSV 规则转义） |
 | `.docx` | 解析 `word/document.xml`，保留段落与表格（同一行的单元格用竖线拼接） |
 | `.xlsx` | 读取共享字符串与各工作表，每张表输出一张 Markdown 表格，多张表加二级标题区分 |
+| `.pdf` | 基于纯 Rust `pdf-extract` 提取纯文本层（支持中文 Type0 / ToUnicode CMap），畸形文件异常隔离；扫描件图片型或加密 PDF 明确返回跳过原因 |
 | `.doc` / `.xls` | 不做解析，导入结果中提示「另存为 .docx / .xlsx 后重试」 |
 
-- 每个文件写入带 `title`、`tags`、`summary`、`source`、`importedAt` 的 frontmatter；文件名取文档标题，**重名自动加后缀，不覆盖已有文档**。
+- 每个文件写入带 `title`、`tags`、`summary`、`source`、`importedAt` 的 frontmatter；文件名取文档标题，**重名自动加后缀，不覆盖已有文档**（外部监控目录同路径内容更新时覆写原文档并留存历史版本快照）。
 - 目录会递归扫描，跳过 `.git`、`.svn`、`node_modules`、`target`、`dist`、`__pycache__`、`.idea`、`.vscode`、`trash` 以及所有点开头的目录。
-- 保护性上限：单文件 20MB、单次最多 300 个文件、递归 8 层、正文最多约 40 万字符（超出截断并注明）。
+- 保护性上限：单文件 20MB、单次最多 300 个文件（外部监控目录单次扫描最多 500 个文件）、递归 8 层、正文最多约 40 万字符（超出截断并注明）。
 - 导入结束返回「成功 N 个 / 跳过 M 个」以及前几条跳过原因；新文档通过 `documents-changed` 事件立即出现在列表中。
 
 ## 数据库升级
@@ -233,16 +239,17 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **12**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）。
+当前 schema 版本为 **15**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）。
 
-## MCP 集成
+## MCP 与 Webhook 集成
 
-应用启动后会开启本地 MCP Server：
+应用启动后会开启本地 MCP Server（同端口提供 Webhook 自动建单接口）：
 
 - Streamable HTTP：`http://127.0.0.1:18765/mcp`
+- Webhook 自动建单：`POST /webhook/task`
 - 健康检查：`http://127.0.0.1:18765/health`
 
-提供的工具（共 14 个）：
+提供的工具（共 18 个）：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -260,6 +267,14 @@ WorkSinan/
 | `request_clarification` | 遇需求歧义或高风险决策时携带 `claim_token` 挂起任务、释放并发位并向用户提问；用户回复后任务自动恢复 |
 | `update_project_memory` | 向指定本地工作目录（`work_dir`）的长期项目记忆卡（`MEMORY.md`）追加结构化约定或排障经验，后续任务自动挂载 |
 | `submit_advisor_insights` | 向司南参谋收件箱提交结构化改进建议与长期记忆提案；记忆提案默认进入待用户确认 |
+| `list_workspace_docs` | 按更新时间倒序列出本地知识库与会议纪要清单，支持按类型、标签与更新时间过滤（默认 50 条，最大 200 条），适合全局浏览目录 |
+| `import_workspace_docs` | 将本机指定文件或目录批量转换并导入知识库（`knowledge`）或会议中心（`meeting`），支持 `.md` / `.txt` / `.csv` / `.docx` / `.xlsx` / `.pdf` |
+| `list_tasks` | 查询任意状态任务列表（`all` / `todo` / `running` / `waiting_review` / `done` / `failed` / `closed`），支持按关键词、工作目录、数字员工 ID 或 `@handle` 过滤与分页（默认 30 条，最大 200 条） |
+| `post_task_review_note` | 由代码审查 / 测试数字员工向指定任务回写结构化审查与验证结论（同步写入 `outputs/<task_id>/REVIEW.md` 与任务审核备注）；默认 `comment_only`，任务处于 `waiting_review` 时也可指定 `approve` 或 `reject` |
+
+### Webhook 自动建单
+
+在「系统设置 → 本地 MCP Server」生成 `webhook_token` 后，本地脚本、Git Hook 或 CI 工具可通过 `POST /webhook/task` 自动创建任务（未配置 `webhook_token` 时默认返回 `403`）。请求需携带配置的访问令牌（支持 Bearer 或 `X-WorkSinan-Token` 请求头），请求体支持 `title`（必填）、`description`、`assignedTool`、`autoRun`、`priority`、`dependsOn`、`workDir`、`verifyCmd`、`autoApprove`、`maxRetries`、`tags`（自动附带 `Webhook` 标签），建单成功后返回 `201 Created` 与 `taskId` 并发送桌面通知。
 
 `claim_task` 使用带状态条件的原子更新，同一任务只会被一个客户端领取；`claimToken` 对应该次执行记录，任务重新领取后旧 token 自动失效。
 
@@ -297,26 +312,32 @@ claude mcp add --transport http worksinan http://127.0.0.1:18765/mcp
 
 ```text
 start.bat / start.command          # 一键启动 / 打包脚本（Windows / macOS）
+.githooks/pre-commit               # 本地提交前自动执行 cargo fmt 钩子
 .githooks/pre-push                 # 本地推送前 Rust 格式 / Clippy / 测试校验钩子
 app/src/
 ├── components/                    # 通用 UI、Markdown、ErrorBoundary、ConfirmProvider
 │   └── doc-workbench/             # 知识库与会议共用的文档编辑器、侧栏与弹窗
 ├── lib/                           # Tauri invoke 封装、类型定义、useTauriEvent 与工具函数
 └── views/
-    ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报弹窗、详情页签与表单字段
+    ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片
+    ├── EmployeesView.tsx          # 数字员工管理：人设、技能 SOP、执行模式与权限白名单
+    ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 导入导出弹窗、详情抽屉与表单字段
     ├── board/                     # 任务看板：KPI 指标、趋势图与状态环形图、多维效率矩阵、明细与耗时排行
     ├── monitor/                   # 工具探测、额度卡片与消耗流水
-    └── settings/                  # 主动工作引擎、定时触发器、回收站与 MCP 接入配置
+    └── settings/                  # 外部监控目录、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
-├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor
-├── db/                            # SQLite 模块：migrations / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution
-├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / zip 解析转 Markdown
-├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手与 14 个 tools 实现
+├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
+├── db/                            # SQLite 模块：migrations(v15) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / watch_folders
+├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip 解析转 Markdown
+├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、18 个 tools 与 Webhook 自动建单
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
 ├── attachments.rs                 # 任务附件：落盘、文件名净化、预览读取、写系统剪贴板（CF_HDROP）
-├── cloud_llm.rs                   # OpenAI 兼容云端模型：配置脱敏、对话 JSON 与向量请求
+├── chat_orchestrator.rs           # 多数字员工群聊编排器：@ 解析、串行接力、CLI / Cloud LLM 工具调用与日志流
+├── cloud_llm.rs                   # OpenAI 兼容云端模型：配置脱敏、对话 / Function Calling 与向量请求
+├── memory.rs                      # 项目长期记忆卡（MEMORY.md）与全局个人工作画像
 ├── task_io.rs                     # 任务 JSON / CSV / Markdown 导入导出
+├── watch_folders.rs               # 外部监控目录引擎：目录探测、防抖、稳定性校验与 SHA-256 去重导入
 ├── config.rs                      # tools.yaml 加载、字段级校验与工作区管理
 ├── logging.rs                     # 应用日志写入与轮转
 ├── scheduler.rs                   # 主动工作引擎（定时触发器、优先级/依赖调度）与双目录文件监听
@@ -328,28 +349,30 @@ app/src-tauri/src/
 ## 质量与回归
 
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
-- 本地推送前校验：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-push`，会在 `git push` 前复跑 `cargo fmt`、`cargo clippy` 与 `cargo test`。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3 版本表 / v4 标签 / v5 工作目录 / v6 附件 / v7 FTS5 回填 / v8 自治字段与优先级 / v9 定时触发器与澄清字段）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、上下文预算截断与 FTS5 自动召回/依赖结论/验收命令/澄清回复注入、定时触发器周期校验与到期检出、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / 目录递归跳过）、桌面与 MCP 外部任务重启接管与产物判定、MCP `claim → progress → complete / fail` 闭环及新工具校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
-- 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，以及 `taskFilters`、`views/tasks/helpers` 的状态过滤、分页去重与辅助函数。
+- 本地 Git 钩子：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt`）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy` 与 `cargo test`）。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v15 增量迁移含 FTS5 回填、自治字段、定时触发器、自我进化、向量缓存、数字员工、群聊与外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、上下文预算截断与 FTS5 自动召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、定时触发器周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pdf / 目录递归跳过）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管与产物判定、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、CLI 运行期参数兼容补齐、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，以及 `taskFilters`、`views/tasks/helpers`、`views/board/helpers` 的状态过滤、分页去重与看板统计辅助函数。
 - CSP 回归清单（发布前手动验证一次）：
   1. 浅色 / 深色主题切换正常，状态徽章、审核备注与提示条颜色可读。
   2. 知识库 / 会议全文检索（含中文双字与中英混排）能按相关性命中并显示上下文片段。
   3. Markdown 渲染（表格、代码块、任务列表、链接）正常。
-  4. 任务派发、日志流、产物预览（文本 / 图片）、审核与执行历史可用。
-  5. MCP 健康检查 `GET /health` 正常，`claim_task` → `complete_task`、`search_workspace_docs`、`write_workspace_doc`、`request_clarification` 闭环成功；带外部 `Origin` 的跨域请求被 403 拒绝。
+  4. 任务派发、日志流、产物预览（文本 / 图片）、详情抽屉最大化/还原、审核与执行历史可用。
+  5. MCP 健康检查 `GET /health` 正常，`claim_task` → `complete_task`、`search_workspace_docs`、`write_workspace_doc`、`request_clarification` 等工具及 `POST /webhook/task` 鉴权闭环成功；带外部 `Origin` 的跨域请求被 403 拒绝。
   6. 重复双击启动图标时不再新开进程，而是聚焦已有窗口。
   7. 待办描述框拖入图片 / 粘贴截图 / 「添加附件」三种方式都能落库；详情页「附件」页签可预览图片与文本。
   8. 派发桌面工具后在 AI 客户端对话框 `Ctrl+V` 能带出附件文件本体（或退回路径文本），任务卡片「复制附件」同样生效。
-  9. 知识库与会议中心的「导入文件 / 导入目录」可批量导入 md、txt、csv、docx、xlsx，导入结果提示成功数与跳过原因，同名文档不被覆盖。
+  9. 知识库与会议中心的「导入文件 / 导入目录」可批量导入 md、txt、csv、docx、xlsx、pdf，导入结果提示成功数与跳过原因，同名文档不被覆盖。
   10. 设置页「一键写入」后目标客户端配置出现 `worksinan` 条目、原文件生成 `*.json.bak`；「重启服务」后状态恢复为运行中。
-  11. 任务表单「历史」下拉能选到最近用过的目录，移除后不再出现，重启应用后列表仍在。
+  11. 任务表单「历史」下拉能选到最近用过的目录，移除后不再出现，重启应用后列表仍在；工作目录旁可编辑项目长期记忆卡（`MEMORY.md`）。
   12. 关闭窗口后进程驻留托盘，托盘菜单「退出 WorkSinan」可完全退出；开启开机自启后重新登录会自动拉起。
-  13. 一键拉起 Playbook 流水线能生成带 `depends_on` 依赖链的串联任务，上一步完成后自动解锁下一步并注入前置结论。
+  13. 一键拉起内置或自定义 Playbook 流水线能生成带 `depends_on` 依赖链的串联任务，上一步完成后自动解锁下一步并注入前置结论。
   14. 定时触发器支持「立即试跑」并按 `{date}` 替换生成待办；AI 发起澄清提问后，在司南主动简报或任务卡片回复可恢复执行。
+  15. 数字员工页可增删改人设、技能与权限级别；聊天群组中 `@` 多位数字员工可按顺序串行接力执行并实时展示日志与关联任务卡片。
+  16. 外部监控目录可探测或添加本地外部文件夹，新增文档自动去重入库，同路径修改后覆写并保留文档历史版本。
 
 ## 数据与隐私
 
-任务、文档、日志与产物都保存在本地工作区。MCP Server 仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。界面偏好（主题、任务分组方式、最近使用的工作目录）只写入本机 `localStorage`；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘与向量索引才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
+任务、文档、日志与产物都保存在本地工作区。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。界面偏好（主题、任务分组方式、最近使用的工作目录）只写入本机 `localStorage`；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
 
 ## 许可证
 

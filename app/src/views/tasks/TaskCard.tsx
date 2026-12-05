@@ -1,4 +1,5 @@
 import { memo } from "react";
+import type { MouseEvent } from "react";
 import {
   Bot,
   CheckCheck,
@@ -38,7 +39,7 @@ interface Props {
   onClarify?: (task: TaskItem) => void;
   onCompleteDesktop: (task: TaskItem) => void;
   onCopyAttachments: (task: TaskItem) => void;
-  onOpenDetail: (task: TaskItem, tab: DetailTabKey) => void;
+  onOpenDetail: (task: TaskItem, tab: DetailTabKey, origin?: { x: number; y: number }) => void;
   onOpenOutputDir: (outputDir: string) => void;
 }
 
@@ -61,6 +62,13 @@ export const TaskCard = memo(function TaskCard({
 }: Props) {
   const meta = TASK_STATUS_META[task.status];
   const running = task.status === "running";
+  const triggerDetail = (tab: DetailTabKey, event: MouseEvent<HTMLButtonElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    onOpenDetail(task, tab, {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+    });
+  };
 
   return (
     <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition hover:shadow-card">
@@ -177,7 +185,7 @@ export const TaskCard = memo(function TaskCard({
             {task.attachments.length > 0 ? (
               <button
                 type="button"
-                onClick={() => onOpenDetail(task, "attachments")}
+                onClick={(event) => triggerDetail("attachments", event)}
                 title="查看任务附件"
                 className="inline-flex items-center gap-1 text-slate-500 transition hover:text-indigo-600"
               >
@@ -245,19 +253,19 @@ export const TaskCard = memo(function TaskCard({
           ) : null}
           <IconAction
             title="查看产物"
-            onClick={() => onOpenDetail(task, "artifacts")}
+            onClick={(event) => triggerDetail("artifacts", event)}
           >
             <Package size={15} />
           </IconAction>
           <IconAction
             title="执行历史"
-            onClick={() => onOpenDetail(task, "history")}
+            onClick={(event) => triggerDetail("history", event)}
           >
             <History size={15} />
           </IconAction>
           <IconAction
             title="查看实时日志"
-            onClick={() => onOpenDetail(task, "log")}
+            onClick={(event) => triggerDetail("log", event)}
           >
             <Terminal size={15} />
           </IconAction>

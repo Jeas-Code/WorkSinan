@@ -356,6 +356,7 @@ pub async fn dispatch(
         tool: tool.clone(),
         run_id,
         pid,
+        out_dir: out_dir.clone(),
         run_dir: run_dir.clone(),
         verify_cmd: task.verify_cmd.clone(),
         auto_approve: task.auto_approve,
@@ -383,6 +384,7 @@ struct CliMonitorCtx {
     tool: ToolDef,
     run_id: i64,
     pid: u32,
+    out_dir: PathBuf,
     run_dir: PathBuf,
     verify_cmd: Option<String>,
     auto_approve: bool,
@@ -457,6 +459,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         tool,
         run_id,
         pid,
+        out_dir,
         run_dir,
         verify_cmd,
         auto_approve,
@@ -577,6 +580,22 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         }
     }
 
+    // 有效产物校验：CLI 退出码为 0 时仍须在产物目录留下至少一个非空交付文件（如 RESULT.md），
+    // 防止因权限受阻、环境缺失等静默空跑后误标为「待审核 / 已完成」。
+    let artifact_error: Option<String> = if !aborted
+        && !timed_out
+        && exit_code == 0
+        && verify_error.is_none()
+        && !artifacts::has_deliverable_artifact(&out_dir)
+    {
+        Some(
+            "CLI 退出码为 0，但产物目录未生成任何有效交付文件（如 RESULT.md），判定执行失败，请查看运行日志排查权限或环境问题"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
     let failure_reason: Option<String> = if aborted {
         None
     } else if timed_out {
@@ -586,8 +605,10 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         Some(format!(
             "CLI 执行失败（退出码 {exit_code}），最近日志：\n{tail}"
         ))
-    } else {
+    } else if verify_error.is_some() {
         verify_error
+    } else {
+        artifact_error
     };
 
     let mut will_retry_attempt: Option<i64> = None;
@@ -644,6 +665,13 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 let _ = db::apply_review(&conn, &task_id, true, "自动验收通过");
             } else {
                 let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
+                // 失败时把最新失败原因写入备注，避免卡片残留上一轮重试的过期报错
+                if status == "failed" && !aborted {
+                    if let Some(ref reason) = failure_reason {
+                        let summary_note: String = reason.chars().take(260).collect();
+                        let _ = db::set_task_review_note(&conn, &task_id, &summary_note);
+                    }
+                }
                 // 微反思钩子：CLI 非手动中止且耗尽重试后仍失败时，自动沉淀一条待确认的避坑经验
                 if status == "failed" && !aborted {
                     if let Some(ref reason) = failure_reason {
@@ -865,7 +893,7 @@ mod cli_args_tests {
     fn augments_add_dir_for_data_and_passes_images_to_codex_exec() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let att_dir = root.join("data/attachments/t1");
+        let att_dir = root.join("data").join("attachments").join("t1");
         fs::create_dir_all(&att_dir).unwrap();
         let img = att_dir.join("bug.png");
         fs::write(&img, b"png").unwrap();

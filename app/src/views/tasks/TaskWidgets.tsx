@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { ClipboardCopy, ImagePlus, Paperclip, X } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { formatSize, tagColorClass } from "./helpers";
@@ -26,7 +26,7 @@ export function IconAction({
   disabled,
 }: {
   title: string;
-  onClick: () => void;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
   children: ReactNode;
   danger?: boolean;
   disabled?: boolean;

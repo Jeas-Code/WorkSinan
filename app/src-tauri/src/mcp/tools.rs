@@ -1918,10 +1918,11 @@ mod tests {
             let mut bundle = state.cfg.write().unwrap();
             let (executable, args_template) = if cfg!(target_os = "windows") {
                 (
-                    "cmd".to_string(),
+                    "powershell".to_string(),
                     vec![
-                        "/C".to_string(),
-                        "echo # 交付完成 > \"{output_dir}\\RESULT.md\" && echo detail > \"{output_dir}\\report.md\""
+                        "-NoProfile".to_string(),
+                        "-Command".to_string(),
+                        "[IO.File]::WriteAllText((Join-Path '{output_dir}' 'RESULT.md'), \"# 交付完成`n`n已处理任务\", [Text.UTF8Encoding]::new($false)); [IO.File]::WriteAllText((Join-Path '{output_dir}' 'report.md'), '详细报告', [Text.UTF8Encoding]::new($false)); Write-Output 'done'"
                             .to_string(),
                     ],
                 )

@@ -229,18 +229,103 @@ pub fn app_bundle_from_path(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// macOS / Linux 下为子进程补齐常见工具目录（Homebrew、nvm、npm 全局、~/.local/bin 等），
+/// 防止从 Finder / .app 启动时继承极简 PATH 导致 `lark-cli`、`node` 等命令 `not found`。
+#[cfg(not(target_os = "windows"))]
+fn enhanced_unix_path() -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        let p = PathBuf::from(sys);
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".local/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".bun/bin",
+            ".cargo/bin",
+            "bin",
+        ] {
+            let p = home.join(rel);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        // 兼容 nvm 安装的 Node / 全局 CLI（如 lark-cli），取最新版本 bin 目录
+        let nvm_versions = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+            let mut bins: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            bins.sort();
+            if let Some(latest) = bins.pop() {
+                dirs.push(latest);
+            }
+        }
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    std::env::join_paths(dirs)
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string())
+}
+
+/// 运行期兼容修正：
+/// 1. Claude Code CLI 使用 `-p`/`--print` 搭配 `--output-format stream-json` 时强制要求 `--verbose`；
+/// 2. 非交互模式（`-p`）若未显式声明权限策略，自动补齐 `--dangerously-skip-permissions`，
+///    避免后台无终端审批时所有写文件与命令调用被静默拒绝。
+pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<String> {
+    let mut out = args.to_vec();
+    let exe_stem = Path::new(tool_executable)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_claude = exe_stem == "claude";
+    let has_print = out.iter().any(|a| a == "-p" || a == "--print");
+    let has_stream_json = out.iter().enumerate().any(|(i, a)| {
+        a == "--output-format=stream-json"
+            || (a == "--output-format" && out.get(i + 1).map(String::as_str) == Some("stream-json"))
+    });
+    let has_verbose = out.iter().any(|a| a == "--verbose");
+    if has_print && has_stream_json && !has_verbose {
+        if let Some(pos) = out
+            .iter()
+            .position(|a| a == "--output-format" || a == "--output-format=stream-json")
+        {
+            out.insert(pos, "--verbose".to_string());
+        } else {
+            out.push("--verbose".to_string());
+        }
+    }
+    if is_claude && has_print {
+        let has_perm_policy = out.iter().any(|a| {
+            a == "--dangerously-skip-permissions"
+                || a == "--permission-mode"
+                || a.starts_with("--permission-mode=")
+                || a == "--allowedTools"
+                || a.starts_with("--allowedTools=")
+        });
+        if !has_perm_policy {
+            out.push("--dangerously-skip-permissions".to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand {
+    let effective_args = normalize_cli_args(&tool.executable, args);
     #[cfg(target_os = "windows")]
     {
-        // 背景：不要拼成一行交给 cmd /C 解析。
-        // 中文 Windows 的 cmd 默认代码页是 936(GBK)，而 Rust 传出的命令行是
-        // UTF-8 字节。经 cmd 解析时中文会先被按 GBK 解码成乱码，引号随之失效，
-        // prompt「你是 WorkSinan 派发的执行代理…」被按空格拆成多个参数，
-        // CLI 报 error: unexpected argument 'WorkSinan' found。
-        //
-        // 修法：先解析真实路径，再以参数数组直接传（不经 shell 重新解析）。
-        // 只有 npm 的 .cmd/.bat 包装脚本必须经 cmd，但同样逐参数传入、
-        // 不拼整行字符串。
         let exe = resolve_executable(&tool.executable);
         let lower = exe.to_ascii_lowercase();
         let is_batch = lower.ends_with(".cmd") || lower.ends_with(".bat");
@@ -248,13 +333,13 @@ pub(crate) fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand
         if is_batch {
             let mut cmd = TokioCommand::new("cmd");
             cmd.arg("/C").arg(&exe);
-            cmd.args(args);
+            cmd.args(&effective_args);
             cmd.creation_flags(0x0800_0000);
             return cmd;
         }
 
         let mut cmd = TokioCommand::new(&exe);
-        cmd.args(args);
+        cmd.args(&effective_args);
         cmd.creation_flags(0x0800_0000);
         cmd
     }
@@ -266,11 +351,12 @@ pub(crate) fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand
             "/bin/bash"
         };
         let mut line = quote_arg_unix(&tool.executable);
-        for arg in args {
+        for arg in &effective_args {
             line.push(' ');
             line.push_str(&quote_arg_unix(arg));
         }
         let mut cmd = TokioCommand::new(shell);
+        cmd.env("PATH", enhanced_unix_path());
         cmd.arg("-l").arg("-c").arg(line);
         cmd
     }
@@ -325,6 +411,7 @@ pub fn shell_command(line: &str) -> TokioCommand {
             "/bin/bash"
         };
         let mut cmd = TokioCommand::new(shell);
+        cmd.env("PATH", enhanced_unix_path());
         cmd.arg("-l").arg("-c").arg(line);
         cmd
     }
@@ -360,6 +447,45 @@ mod tests {
             let q = quote_arg_windows(s);
             assert!(q.starts_with('"') && q.ends_with('"'), "{s} 应被加引号");
         }
+    }
+
+    /// Claude Code 使用 -p + stream-json 时必须自动补齐 --verbose 与非交互免审批开关
+    #[test]
+    fn injects_verbose_and_permissions_for_claude_print_stream_json() {
+        let args: Vec<String> = ["-p", "hello", "--output-format", "stream-json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let fixed = super::normalize_cli_args("claude", &args);
+        assert_eq!(
+            fixed,
+            vec![
+                "-p",
+                "hello",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions"
+            ]
+        );
+
+        let already = super::normalize_cli_args("claude", &fixed);
+        assert_eq!(already, fixed, "已有参数时不应重复添加");
+
+        // 若用户显式配置了 --allowedTools，则不强行追加 --dangerously-skip-permissions
+        let scoped: Vec<String> = [
+            "-p",
+            "hello",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--allowedTools",
+            "Read,Write",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::normalize_cli_args("claude", &scoped), scoped);
     }
 
     /// 工具名应能解析到真实可执行文件（npm 的 .cmd 包装脚本）

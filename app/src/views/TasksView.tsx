@@ -86,6 +86,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const [detail, setDetail] = useState<{
     task: TaskItem;
     tab: DetailTabKey;
+    origin?: { x: number; y: number };
   } | null>(null);
   const [reviewTarget, setReviewTarget] = useState<TaskItem | null>(null);
   const [clarifyTarget, setClarifyTarget] = useState<TaskItem | null>(null);
@@ -302,9 +303,12 @@ export default function TasksView({ bootstrap, notify }: Props) {
     [notify],
   );
 
-  const handleOpenDetail = useCallback((task: TaskItem, tab: DetailTabKey) => {
-    setDetail({ task, tab });
-  }, []);
+  const handleOpenDetail = useCallback(
+    (task: TaskItem, tab: DetailTabKey, origin?: { x: number; y: number }) => {
+      setDetail({ task, tab, origin });
+    },
+    [],
+  );
 
   const handleOpenOutputDir = useCallback(
     (outputDir: string) => {
@@ -594,6 +598,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
         <TaskDetailDrawer
           task={detail.task}
           initialTab={detail.tab}
+          origin={detail.origin}
           onClose={() => setDetail(null)}
           onReview={(task) => setReviewTarget(task)}
           onCopyAttachments={(task) => void copyAttachments(task)}

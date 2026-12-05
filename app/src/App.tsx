@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  BarChart3,
   BookOpen,
   CalendarDays,
   CheckCircle2,
@@ -17,12 +18,13 @@ import { cn, errText } from "./lib/utils";
 import { ConfirmProvider } from "./components/ConfirmProvider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import TasksView from "./views/TasksView";
+import BoardView from "./views/BoardView";
 import KnowledgeView from "./views/KnowledgeView";
 import MeetingsView from "./views/MeetingsView";
 import MonitorView from "./views/MonitorView";
 import SettingsView from "./views/SettingsView";
 
-type ViewKey = "tasks" | "knowledge" | "meetings" | "monitor" | "settings";
+type ViewKey = "tasks" | "board" | "knowledge" | "meetings" | "monitor" | "settings";
 
 interface Toast {
   id: number;
@@ -36,6 +38,7 @@ const NAV_ITEMS: Array<{
   icon: typeof LayoutDashboard;
 }> = [
   { key: "tasks", label: "任务工作台", icon: LayoutDashboard },
+  { key: "board", label: "任务看板", icon: BarChart3 },
   { key: "knowledge", label: "知识库", icon: BookOpen },
   { key: "meetings", label: "会议中心", icon: CalendarDays },
   { key: "monitor", label: "额度与工具监控", icon: Activity },
@@ -223,6 +226,9 @@ export default function App() {
               refreshBootstrap={refreshBootstrap}
               notify={notify}
             />
+          )}
+          {view === "board" && (
+            <BoardView bootstrap={bootstrap} notify={notify} />
           )}
           {view === "knowledge" && (
             <KnowledgeView bootstrap={bootstrap} notify={notify} />

@@ -387,7 +387,8 @@ pub fn run() {
             commands::autonomy::get_daily_digest,
             commands::autonomy::get_project_memory,
             commands::autonomy::save_project_memory,
-            commands::system::rotate_webhook_token
+            commands::system::rotate_webhook_token,
+            commands::analytics::get_task_board
         ])
         .run(tauri::generate_context!())
         .expect("启动 WorkSinan 失败");

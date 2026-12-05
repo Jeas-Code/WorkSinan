@@ -407,3 +407,107 @@ export interface ProjectMemory {
   content: string;
   path: string;
 }
+
+export interface TaskBoardFilter {
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  status?: string | null;
+  toolKey?: string | null;
+  tag?: string | null;
+  workDir?: string | null;
+  priority?: number | null;
+  keyword?: string | null;
+}
+
+export interface TaskBoardSummary {
+  totalTasks: number;
+  todoCount: number;
+  runningCount: number;
+  waitingReviewCount: number;
+  doneCount: number;
+  failedCount: number;
+  completionRate: number;
+  firstPassRate: number;
+  autoRunRatio: number;
+  totalRuns: number;
+  totalExecSeconds: number;
+  avgExecSeconds: number;
+  avgLeadSeconds?: number | null;
+  avgRunsPerDone: number;
+  totalTokens: number;
+  totalCostUsd: number;
+}
+
+export interface DimensionStat {
+  key: string;
+  label: string;
+  taskCount: number;
+  todoCount: number;
+  runningCount: number;
+  waitingReviewCount: number;
+  doneCount: number;
+  failedCount: number;
+  runCount: number;
+  totalExecSeconds: number;
+  avgExecSeconds: number;
+  completionRate: number;
+}
+
+export interface ToolDimensionStat extends DimensionStat {
+  mode: string;
+  totalTokens: number;
+  totalCostUsd: number;
+}
+
+export interface DailyTrendPoint {
+  date: string;
+  createdCount: number;
+  doneCount: number;
+  execSeconds: number;
+  runCount: number;
+}
+
+export interface TaskBoardTaskRow {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  priority: number;
+  assignedTool?: string | null;
+  toolName: string;
+  tags: string[];
+  workDir?: string | null;
+  autoRun: boolean;
+  retryCount: number;
+  runCount: number;
+  execSeconds: number;
+  leadSeconds?: number | null;
+  totalTokens: number;
+  costUsd: number;
+  createdAt: string;
+  updatedAt: string;
+  reviewedAt?: string | null;
+}
+
+export interface FilterOption {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface TaskBoardOptions {
+  tools: FilterOption[];
+  tags: FilterOption[];
+  workDirs: FilterOption[];
+}
+
+export interface TaskBoardData {
+  summary: TaskBoardSummary;
+  byStatus: DimensionStat[];
+  byTool: ToolDimensionStat[];
+  byTag: DimensionStat[];
+  byWorkDir: DimensionStat[];
+  byPriority: DimensionStat[];
+  dailyTrend: DailyTrendPoint[];
+  tasks: TaskBoardTaskRow[];
+  options: TaskBoardOptions;
+}

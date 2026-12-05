@@ -1,3 +1,4 @@
+mod analytics;
 mod documents;
 mod migrations;
 mod quota;
@@ -8,6 +9,11 @@ mod triggers;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
+pub use analytics::{
+    get_task_board, DailyTrendPoint, DimensionStat, FilterOption, TaskBoardData, TaskBoardFilter,
+    TaskBoardOptions, TaskBoardSummary, TaskBoardTaskRow, ToolDimensionStat, TAG_UNTAGGED,
+    TOOL_UNASSIGNED,
+};
 pub use documents::{
     all_document_rel_paths, delete_document_by_rel, get_document_by_id, get_document_by_rel,
     list_document_versions, list_documents, read_document_version, record_document_version,

@@ -18,6 +18,8 @@ import type {
   RunPlaybookInput,
   SchedulerStatus,
   TagInfo,
+  TaskBoardData,
+  TaskBoardFilter,
   TaskItem,
   TaskPage,
   TaskRun,
@@ -193,4 +195,6 @@ export const api = {
     invoke<ProjectMemory>("get_project_memory", { workDir }),
   saveProjectMemory: (workDir: string, content: string) =>
     invoke<ProjectMemory>("save_project_memory", { workDir, content }),
+  getTaskBoard: (filter?: TaskBoardFilter) =>
+    invoke<TaskBoardData>("get_task_board", { filter: filter ?? null }),
 };

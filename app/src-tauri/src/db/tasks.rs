@@ -477,6 +477,50 @@ pub fn search_tasks(
     })
 }
 
+/// 按与任务列表一致的过滤条件导出全部匹配任务（不受 500 条分页上限限制）
+pub fn list_tasks_for_export(
+    conn: &Connection,
+    keyword: Option<&str>,
+    status: Option<&str>,
+    work_dir: Option<&str>,
+) -> Result<Vec<Task>, String> {
+    let kw = keyword.unwrap_or("").trim();
+    let pattern = if kw.is_empty() {
+        None
+    } else {
+        let escaped = kw
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        Some(format!("%{escaped}%"))
+    };
+    let status = status
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let work_dir = work_dir.map(str::trim).filter(|s| !s.is_empty());
+
+    let sql = format!(
+        "SELECT {TASK_COLUMNS} FROM tasks
+         WHERE (?1 IS NULL
+                OR (?1 = 'closed' AND status = 'done')
+                OR status = ?1)
+           AND (?2 IS NULL
+                OR title LIKE ?2 ESCAPE '\\'
+                OR COALESCE(description,'') LIKE ?2 ESCAPE '\\'
+                OR COALESCE(assigned_tool,'') LIKE ?2 ESCAPE '\\')
+           AND (?3 IS NULL
+                OR (?3 = '__none__' AND (work_dir IS NULL OR work_dir = ''))
+                OR work_dir = ?3)
+         ORDER BY created_at DESC, rowid DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![status, pattern, work_dir], task_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取待导出任务失败: {e}"))
+}
+
 // ---------------------------------------------------------------- 任务标签
 
 /// 单个标签名的最大字符数

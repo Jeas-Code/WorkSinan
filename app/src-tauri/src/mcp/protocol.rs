@@ -63,7 +63,7 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                         "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkSinan 本地任务与知识库服务。可列出待办、用 search_workspace_docs 检索知识/会议文档、用 read_workspace_doc 精读原文，并领取与完成任务。"
+                    "instructions": "WorkSinan 本地任务与知识库服务。可列出待办、用 search_workspace_docs 检索知识/会议文档、用 read_workspace_doc 精读原文、领取与完成任务；也可作为总控编排器调用 create_subtask 拆解子任务、用 dispatch_task 立即派发给本地 CLI AI 工具，并通过 get_task_result 查询执行状态与回收产物。"
                 }),
             ))
         }
@@ -274,6 +274,87 @@ fn tool_list() -> Value {
                         "section": { "type": "string", "description": "可选：归属二级标题，默认「项目约定与经验」" }
                     },
                     "required": ["work_dir", "entry"]
+                }
+            },
+            {
+                "name": "dispatch_task",
+                "description": "立即把指定任务派发给本地 CLI 模式 AI 工具执行（无需等待后台巡检周期）。支持指定 tool_key 或自动路由首个额度未超限的 CLI 工具，受并发上限与前置依赖链约束",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要派发的任务 ID（通常来自 create_subtask 或 list_pending_tasks）"
+                        },
+                        "tool_key": {
+                            "type": "string",
+                            "description": "可选：指定 CLI 工具 key（如 codex_cli / claude_cli / antigravity_cli）；省略时使用任务已分配工具或自动路由可用 CLI 工具"
+                        }
+                    },
+                    "required": ["task_id"]
+                }
+            },
+            {
+                "name": "get_task_result",
+                "description": "查询任意任务的最新状态、进度、审核备注、澄清问答、执行历史、最近运行日志、产物清单及 RESULT.md 交付内容，也可按 artifact_path 读取指定文本产物",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "任务 ID"
+                        },
+                        "include_log_lines": {
+                            "type": "integer",
+                            "description": "可选：返回最近运行日志末尾行数（0-200，默认 40）"
+                        },
+                        "artifact_path": {
+                            "type": "string",
+                            "description": "可选：读取产物目录下某个交付文件的相对路径（例如 report.md）"
+                        }
+                    },
+                    "required": ["task_id"]
+                }
+            },
+            {
+                "name": "submit_advisor_insights",
+                "description": "向司南（WorkSinan）主动参谋收件箱提交结构化改进建议与长期记忆提案（记忆提案默认进入待用户确认状态）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "insights": {
+                            "type": "array",
+                            "description": "主动改进建议列表（建议每次 2~5 条，宁缺毋滥）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "description": "missing_todo / task_optimize / tool_routing / playbook_suggest / knowledge_conflict / work_rhythm" },
+                                    "severity": { "type": "string", "enum": ["info", "warn", "high"] },
+                                    "title": { "type": "string" },
+                                    "rationale": { "type": "string" },
+                                    "action_type": { "type": "string", "description": "create_task / create_trigger / update_memory / none" },
+                                    "action_payload": { "type": "object" },
+                                    "fingerprint": { "type": "string" }
+                                },
+                                "required": ["title", "rationale"]
+                            }
+                        },
+                        "memories": {
+                            "type": "array",
+                            "description": "提炼出的长期工作偏好、项目约定或避坑经验提案",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "scope": { "type": "string", "enum": ["user_profile", "project", "workflow", "tool_routing"] },
+                                    "scope_key": { "type": "string" },
+                                    "category": { "type": "string" },
+                                    "content": { "type": "string" },
+                                    "confidence": { "type": "number" }
+                                },
+                                "required": ["content"]
+                            }
+                        }
+                    }
                 }
             }
         ]

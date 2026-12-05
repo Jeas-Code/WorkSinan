@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
+  Download,
   FolderTree,
   GitBranch,
   ListTodo,
@@ -10,6 +11,7 @@ import {
   Search,
   Tag as TagIcon,
   Tags,
+  Upload,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useTauriEvent, useTauriEvents } from "../lib/useTauriEvent";
@@ -45,6 +47,8 @@ import {
   DailyDigestBanner,
   PlaybookModal,
 } from "./tasks/AutonomyModals";
+import { AdvisorModal } from "./tasks/AdvisorModal";
+import { TaskExportModal, TaskImportModal } from "./tasks/TaskTransferModals";
 
 interface Props {
   bootstrap: Bootstrap;
@@ -74,6 +78,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [showPlaybook, setShowPlaybook] = useState(false);
+  const [showAdvisor, setShowAdvisor] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [showExport, setShowExport] = useState(false);
   const [editTask, setEditTask] = useState<TaskItem | null>(null);
   const [detail, setDetail] = useState<{
     task: TaskItem;
@@ -189,6 +196,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
     setDigestTick((n) => n + 1);
   }, { debounceMs: 150 });
   useTauriEvent("tags-changed", () => void loadTags());
+  useTauriEvent("insights-changed", () => setDigestTick((n) => n + 1));
 
   const groups = useMemo(
     () => groupTasks(tasks, groupBy, tagOptions),
@@ -378,6 +386,12 @@ export default function TasksView({ bootstrap, notify }: Props) {
             <SecondaryButton onClick={() => void loadTasks()}>
               <RefreshCw size={14} /> 刷新
             </SecondaryButton>
+            <SecondaryButton onClick={() => setShowImport(true)}>
+              <Upload size={14} /> 导入
+            </SecondaryButton>
+            <SecondaryButton onClick={() => setShowExport(true)}>
+              <Download size={14} /> 导出
+            </SecondaryButton>
             <SecondaryButton onClick={() => setShowPlaybook(true)}>
               <GitBranch size={14} /> 流水线
             </SecondaryButton>
@@ -459,6 +473,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
         <DailyDigestBanner
           refreshSignal={digestTick}
           onOpenReviewFilter={() => setFilter("waiting_review")}
+          onOpenAdvisor={() => setShowAdvisor(true)}
+          onTasksMutated={() => void loadTasks()}
+          notify={notify}
           onSelectClarification={(taskId) => {
             const hit = tasks.find((item) => item.id === taskId);
             if (hit) {
@@ -588,6 +605,38 @@ export default function TasksView({ bootstrap, notify }: Props) {
           void loadTasks();
           setDigestTick((n) => n + 1);
         }}
+      />
+
+      <AdvisorModal
+        open={showAdvisor}
+        onClose={() => setShowAdvisor(false)}
+        bootstrap={bootstrap}
+        notify={notify}
+        onChanged={() => {
+          void loadTasks();
+          setDigestTick((n) => n + 1);
+        }}
+      />
+
+      <TaskImportModal
+        open={showImport}
+        onClose={() => setShowImport(false)}
+        notify={notify}
+        onImported={() => {
+          void loadTasks();
+          void loadTags();
+          setDigestTick((n) => n + 1);
+        }}
+      />
+
+      <TaskExportModal
+        open={showExport}
+        onClose={() => setShowExport(false)}
+        filter={filter}
+        keyword={keyword}
+        filteredTotal={total}
+        allTotal={counts.all}
+        notify={notify}
       />
 
       {clarifyTarget ? (

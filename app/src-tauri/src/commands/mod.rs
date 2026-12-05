@@ -1,3 +1,4 @@
+pub mod advisor;
 pub mod analytics;
 pub mod autonomy;
 pub mod docs;

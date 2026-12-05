@@ -1,0 +1,1709 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use chrono::{Duration, Local};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::db::{self, InsightEvidence, ProactiveInsight, Task, Trigger};
+use crate::{memory, workspace};
+
+const INSIGHT_COOLDOWN_DAYS: i64 = 14;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvisorScanResult {
+    pub insights_created: usize,
+    pub active_insights: usize,
+    pub pending_memories: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteInsightResult {
+    pub insight: ProactiveInsight,
+    pub message: String,
+    pub created_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingInsight {
+    pub kind: Option<String>,
+    pub severity: Option<String>,
+    pub title: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub evidence: Vec<InsightEvidence>,
+    pub action_type: Option<String>,
+    #[serde(default)]
+    pub action_payload: Value,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingMemoryProposal {
+    pub scope: Option<String>,
+    pub scope_key: Option<String>,
+    pub category: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    pub confidence: Option<f64>,
+}
+
+fn normalize_title_pattern(title: &str) -> String {
+    let mut out = String::new();
+    let mut in_bracket = false;
+    for ch in title.chars() {
+        if ch == '[' || ch == '【' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' || ch == '】' {
+            in_bracket = false;
+            continue;
+        }
+        if in_bracket {
+            continue;
+        }
+        if ch.is_ascii_digit() || matches!(ch, '-' | '/' | ':' | '.' | ' ' | '\t') {
+            continue;
+        }
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
+fn short_clip(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
+/// 零 Token 本地规则探针：扫描会议遗漏待办、停滞/高频打回任务、重复周期任务、工具失败率异常
+pub fn run_rule_probes(
+    conn: &Connection,
+    workspace_root: &Path,
+) -> Result<AdvisorScanResult, String> {
+    let now = db::now_string();
+    let since_14d = (Local::now() - Duration::days(14))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let since_5d = (Local::now() - Duration::days(5))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let since_30d = (Local::now() - Duration::days(30))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let mut created = 0usize;
+
+    // 预加载近期任务标题（用于去重比对）
+    let recent_tasks = db::search_tasks(conn, None, None, None, 200, 0)?.items;
+    let existing_titles_lower: Vec<String> = recent_tasks
+        .iter()
+        .map(|t| t.title.to_lowercase())
+        .collect();
+
+    // ------------------------------------------------------------------ 探针 1：会议遗漏待办
+    let meetings = db::list_documents(conn, Some("meeting")).unwrap_or_default();
+    let mut missing_todo_added = 0usize;
+    for doc in meetings
+        .into_iter()
+        .filter(|d| d.updated_at >= since_14d)
+        .take(15)
+    {
+        if missing_todo_added >= 3 {
+            break;
+        }
+        let Ok(raw) = workspace::read_document(workspace_root, &doc.rel_path) else {
+            continue;
+        };
+        let todos = workspace::extract_todos(&raw);
+        for todo in todos {
+            if missing_todo_added >= 3 {
+                break;
+            }
+            let needle = todo.text.trim().to_lowercase();
+            if needle.chars().count() < 3 {
+                continue;
+            }
+            let already_tracked = existing_titles_lower
+                .iter()
+                .any(|t| t.contains(&needle) || needle.contains(t.as_str()));
+            if already_tracked {
+                continue;
+            }
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "missing_todo".to_string(),
+                severity: "warn".to_string(),
+                title: format!("会议遗漏待办：{}", short_clip(&todo.text, 34)),
+                rationale: format!(
+                    "会议纪要「{}」第 {} 行记录了未勾选待办，但任务工作台中尚未找到对应任务。",
+                    doc.title, todo.line
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "meeting".to_string(),
+                    label: doc.title.clone(),
+                    target_id: doc.rel_path.clone(),
+                }],
+                action_type: "create_task".to_string(),
+                action_payload: json!({
+                    "title": todo.text,
+                    "description": format!("源自会议纪要「{}」第 {} 行（由司南规则探针发现）", doc.title, todo.line),
+                    "contextDocIds": [doc.id],
+                    "tags": ["会议待办"],
+                    "priority": 1
+                }),
+                fingerprint: format!(
+                    "missing_todo:{}:{}",
+                    doc.id,
+                    normalize_title_pattern(&todo.text)
+                ),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                created += 1;
+                missing_todo_added += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 探针 2：停滞 / 反复打回任务
+    let mut opt_added = 0usize;
+    for task in &recent_tasks {
+        if opt_added >= 2 {
+            break;
+        }
+        let is_repeated_retry = task.status != "done" && task.retry_count >= 2;
+        let is_stale_todo = task.status == "todo" && task.updated_at <= since_5d;
+        if is_repeated_retry {
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "task_optimize".to_string(),
+                severity: "high".to_string(),
+                title: format!("高频重试任务待拆解：{}", short_clip(&task.title, 28)),
+                rationale: format!(
+                    "该任务已自动重试 {} 次仍未闭环{}。建议拆分为更小粒度的前置分析任务，或补充明确的验收命令（verify_cmd）。",
+                    task.retry_count,
+                    task.review_note
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|n| format!("，最近原因：{}", short_clip(n, 48)))
+                        .unwrap_or_default()
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "task".to_string(),
+                    label: task.title.clone(),
+                    target_id: task.id.clone(),
+                }],
+                action_type: "none".to_string(),
+                action_payload: json!({ "taskId": task.id }),
+                fingerprint: format!("retry_stuck:{}:{}", task.id, task.retry_count),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                created += 1;
+                opt_added += 1;
+            }
+        } else if is_stale_todo {
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "task_optimize".to_string(),
+                severity: "info".to_string(),
+                title: format!("待办已停滞超 5 天：{}", short_clip(&task.title, 28)),
+                rationale: format!(
+                    "任务自 {} 起一直处于待办状态。若仍需推进，建议勾选「自动巡检」或拆小第一步；若已过期可直接归档清理。",
+                    &task.updated_at[..task.updated_at.len().min(10)]
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "task".to_string(),
+                    label: task.title.clone(),
+                    target_id: task.id.clone(),
+                }],
+                action_type: "none".to_string(),
+                action_payload: json!({ "taskId": task.id }),
+                fingerprint: format!("stale_todo:{}", task.id),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                created += 1;
+                opt_added += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 探针 3：高频重复任务 → 建议沉淀为定时触发器
+    let existing_triggers = db::list_triggers(conn).unwrap_or_default();
+    let trigger_patterns: Vec<String> = existing_triggers
+        .iter()
+        .map(|tr| normalize_title_pattern(&tr.task_title))
+        .collect();
+    let mut pattern_groups: HashMap<String, Vec<&Task>> = HashMap::new();
+    for task in &recent_tasks {
+        if task.created_at < since_30d {
+            continue;
+        }
+        let pat = normalize_title_pattern(&task.title);
+        if pat.chars().count() < 4 {
+            continue;
+        }
+        pattern_groups.entry(pat).or_default().push(task);
+    }
+    for (pat, group) in pattern_groups {
+        if group.len() < 3 || trigger_patterns.iter().any(|p| p == &pat) {
+            continue;
+        }
+        let sample = group[0];
+        let insight = ProactiveInsight {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: "playbook_suggest".to_string(),
+            severity: "info".to_string(),
+            title: format!("发现高频重复任务：{}", short_clip(&sample.title, 26)),
+            rationale: format!(
+                "近 30 天内你已创建 {} 次相似任务（如「{}」），建议一键沉淀为定时触发器以减少手工重复建单。",
+                group.len(),
+                sample.title
+            ),
+            evidence: group
+                .iter()
+                .take(3)
+                .map(|t| InsightEvidence {
+                    kind: "task".to_string(),
+                    label: t.title.clone(),
+                    target_id: t.id.clone(),
+                })
+                .collect(),
+            action_type: "create_trigger".to_string(),
+            action_payload: json!({
+                "name": format!("自动：{}", short_clip(&sample.title, 18)),
+                "scheduleKind": "daily",
+                "scheduleValue": "09:30",
+                "taskTitle": format!("{} {{date}}", short_clip(&sample.title, 30)),
+                "taskDescription": sample.description,
+                "assignedTool": sample.assigned_tool,
+                "workDir": sample.work_dir,
+                "tags": sample.tags
+            }),
+            fingerprint: format!("repeat_pattern:{pat}"),
+            status: "new".to_string(),
+            user_feedback: None,
+            created_at: now.clone(),
+            resolved_at: None,
+        };
+        if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+            created += 1;
+            break;
+        }
+    }
+
+    // ------------------------------------------------------------------ 探针 4：CLI 工具失败率异常
+    let mut stmt = conn
+        .prepare(
+            "SELECT COALESCE(tool_key, ''), COUNT(1),
+                    SUM(CASE WHEN exit_code IS NOT NULL AND exit_code != 0 THEN 1 ELSE 0 END)
+             FROM task_runs
+             WHERE mode = 'cli' AND started_at >= ?1 AND tool_key IS NOT NULL
+             GROUP BY tool_key",
+        )
+        .map_err(|e| format!("统计工具失败率失败: {e}"))?;
+    let tool_rows = stmt
+        .query_map(params![since_30d], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| format!("读取工具统计失败: {e}"))?;
+    for row in tool_rows.flatten() {
+        let (tool_key, total_runs, failed_runs) = row;
+        if tool_key.is_empty() || total_runs < 3 {
+            continue;
+        }
+        let fail_rate = failed_runs as f64 / total_runs as f64;
+        if fail_rate >= 0.4 {
+            let pct = (fail_rate * 100.0).round() as i64;
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "tool_routing".to_string(),
+                severity: "warn".to_string(),
+                title: format!("工具 {tool_key} 近 30 天失败率偏高（{pct}%）"),
+                rationale: format!(
+                    "工具 {tool_key} 近 30 天共执行 {total_runs} 次，其中 {failed_runs} 次异常退出。建议检查 tools.yaml 参数配置、超时阈值或为其配置 fallback_tools 降级工具。"
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "tool".to_string(),
+                    label: format!("{tool_key} ({failed_runs}/{total_runs})"),
+                    target_id: tool_key.clone(),
+                }],
+                action_type: "none".to_string(),
+                action_payload: json!({ "toolKey": tool_key }),
+                fingerprint: format!("tool_fail_rate:{tool_key}:{pct}"),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                created += 1;
+            }
+        }
+    }
+
+    let active_insights = db::list_insights(conn, Some("new"), 50)?.len();
+    let pending_memories = db::list_memory_items(conn, None, Some("pending_confirm"), 50)?.len();
+    let summary = format!(
+        "规则体检完成：新增 {created} 条建议，当前待处理建议 {active_insights} 条，待确认记忆 {pending_memories} 条"
+    );
+    let _ = db::record_reflection_run(
+        conn,
+        "rule_scan",
+        &now,
+        0,
+        created as i64,
+        0,
+        "done",
+        &summary,
+    );
+
+    Ok(AdvisorScanResult {
+        insights_created: created,
+        active_insights,
+        pending_memories,
+        summary,
+    })
+}
+
+/// 构造一次增量 AI 深度认知复盘任务，喂入自上次游标以来的会议、知识变更、任务成败与用户负反馈约束
+pub fn create_ai_reflection_task(
+    conn: &Connection,
+    workspace_root: &Path,
+    assigned_tool: Option<String>,
+) -> Result<Task, String> {
+    let now = db::now_string();
+    let cursor = db::latest_reflection_cursor(conn, "ai_reflect")?.unwrap_or_else(|| {
+        (Local::now() - Duration::days(7))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    });
+
+    let docs = db::list_documents(conn, None).unwrap_or_default();
+    let recent_docs: Vec<_> = docs
+        .into_iter()
+        .filter(|d| d.updated_at >= cursor)
+        .take(12)
+        .collect();
+    let recent_tasks = db::search_tasks(conn, None, None, None, 40, 0)?.items;
+    let changed_tasks: Vec<_> = recent_tasks
+        .into_iter()
+        .filter(|t| t.updated_at >= cursor)
+        .take(20)
+        .collect();
+    let dismissed = db::list_recent_dismissed_feedback(conn, 10).unwrap_or_default();
+    let user_profile = memory::read_user_profile_for_context(workspace_root);
+
+    let mut desc = String::new();
+    desc.push_str(&format!(
+        "你是 WorkSinan（司南）的个人工作参谋。请基于自 {cursor} 至今的增量工作数据，深度理解用户当前的日常工作重点、卡点与习惯，提出 **2~5 条高价值、具体可落地** 的改进与优化建议，并提炼值得沉淀的长期记忆提案。\n\n"
+    ));
+
+    if !user_profile.is_empty() {
+        desc.push_str("### 已知个人工作画像\n");
+        desc.push_str(&short_clip(&user_profile, 600));
+        desc.push_str("\n\n");
+    }
+
+    desc.push_str("### 近期新增/更新的会议与知识库文档\n");
+    if recent_docs.is_empty() {
+        desc.push_str("（本周期无新增或更新文档）\n");
+    } else {
+        for doc in &recent_docs {
+            desc.push_str(&format!(
+                "- [{}] {}（路径：{}，标签：{}）{}\n",
+                doc.doc_type,
+                doc.title,
+                doc.rel_path,
+                doc.tags,
+                if doc.summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", short_clip(&doc.summary, 80))
+                }
+            ));
+        }
+    }
+
+    desc.push_str("\n### 近期任务动态（含完成、打回、重试与待办）\n");
+    if changed_tasks.is_empty() {
+        desc.push_str("（本周期无任务变更）\n");
+    } else {
+        for t in &changed_tasks {
+            let note = t
+                .review_note
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" | 审核备注: {}", short_clip(s, 60)))
+                .unwrap_or_default();
+            desc.push_str(&format!(
+                "- [{}] {}（工具: {}, 重试: {}, 标签: {}）{}\n",
+                t.status,
+                t.title,
+                t.assigned_tool.as_deref().unwrap_or("未指定"),
+                t.retry_count,
+                t.tags.join("/"),
+                note
+            ));
+        }
+    }
+
+    if !dismissed.is_empty() {
+        desc.push_str("\n### 负反馈约束（用户曾忽略或纠正，请避免重复提出同类建议）\n");
+        for (title, reason) in dismissed {
+            if reason.is_empty() {
+                desc.push_str(&format!("- 忽略过：{title}\n"));
+            } else {
+                desc.push_str(&format!("- 忽略过：{title}（用户反馈：{reason}）\n"));
+            }
+        }
+    }
+
+    desc.push_str(
+        "\n### 输出要求（重要）\n\
+         1. 如需阅读某篇会议或知识库正文，请调用 MCP `read_workspace_doc`。\n\
+         2. 分析完成后，**务必调用 MCP `submit_advisor_insights`** 将结构化建议与记忆提案写回司南（建议控制 2~5 条，宁缺毋滥；每条必须说明具体依据与可执行动作，如 `create_task` / `create_trigger` / `update_memory` / `none`）。\n\
+         3. 同时在产物目录的 `RESULT.md` 中输出一份简明可读的《司南工作复盘与改进建议》。\n",
+    );
+
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let doc_ids: Vec<String> = recent_docs.iter().take(6).map(|d| d.id.clone()).collect();
+    let mut task = Task::new(
+        format!("[司南认知复盘 {today}] 工作洞察与优化建议"),
+        desc,
+        assigned_tool,
+        true,
+        doc_ids,
+    );
+    task.priority = 1;
+    task.tags = vec!["司南复盘".to_string()];
+    task.auto_approve = true;
+    db::insert_task(conn, &task)?;
+
+    let _ = db::record_reflection_run(
+        conn,
+        "ai_reflect",
+        &now,
+        0,
+        0,
+        0,
+        "done",
+        &format!("已生成增量 AI 认知复盘任务（覆盖 {cursor} 至今）"),
+    );
+
+    Ok(task)
+}
+
+/// 批量写入外部 AI / MCP 提交的建议与待确认记忆提案
+pub fn submit_advisor_payload(
+    conn: &Connection,
+    insights: Vec<IncomingInsight>,
+    memories: Vec<IncomingMemoryProposal>,
+) -> Result<(usize, usize), String> {
+    let now = db::now_string();
+    let mut insights_created = 0usize;
+    for item in insights.into_iter().take(8) {
+        let title = item.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let fp = item
+            .fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ai_insight:{}", normalize_title_pattern(title)));
+        let record = ProactiveInsight {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: item
+                .kind
+                .as_deref()
+                .unwrap_or("task_optimize")
+                .trim()
+                .to_string(),
+            severity: item
+                .severity
+                .as_deref()
+                .unwrap_or("info")
+                .trim()
+                .to_string(),
+            title: title.to_string(),
+            rationale: item.rationale.trim().to_string(),
+            evidence: item.evidence,
+            action_type: item
+                .action_type
+                .as_deref()
+                .unwrap_or("none")
+                .trim()
+                .to_string(),
+            action_payload: if item.action_payload.is_null() {
+                json!({})
+            } else {
+                item.action_payload
+            },
+            fingerprint: fp,
+            status: "new".to_string(),
+            user_feedback: None,
+            created_at: now.clone(),
+            resolved_at: None,
+        };
+        if db::upsert_insight_with_cooldown(conn, &record, INSIGHT_COOLDOWN_DAYS)? {
+            insights_created += 1;
+        }
+    }
+
+    let mut memories_created = 0usize;
+    for prop in memories.into_iter().take(8) {
+        if prop.content.trim().is_empty() {
+            continue;
+        }
+        let (_item, created) = db::upsert_memory_item(
+            conn,
+            prop.scope.as_deref().unwrap_or("workflow"),
+            prop.scope_key.as_deref().unwrap_or(""),
+            prop.category.as_deref().unwrap_or("AI 提炼"),
+            &prop.content,
+            prop.evidence_refs,
+            prop.confidence.unwrap_or(0.75),
+            "pending_confirm",
+        )?;
+        if created {
+            memories_created += 1;
+        }
+    }
+
+    let _ = db::record_reflection_run(
+        conn,
+        "mcp_submit",
+        &now,
+        0,
+        insights_created as i64,
+        memories_created as i64,
+        "done",
+        &format!("AI 写入 {insights_created} 条建议与 {memories_created} 条待确认记忆"),
+    );
+
+    Ok((insights_created, memories_created))
+}
+
+/// 一键采纳并执行建议对应的落地动作
+pub fn execute_insight_action(
+    conn: &Connection,
+    workspace_root: &Path,
+    insight_id: &str,
+) -> Result<ExecuteInsightResult, String> {
+    let insight =
+        db::get_insight(conn, insight_id)?.ok_or_else(|| "建议不存在或已删除".to_string())?;
+    let payload = &insight.action_payload;
+    let mut created_task_id = None;
+    let message: String;
+
+    match insight.action_type.as_str() {
+        "create_task" => {
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&insight.title)
+                .to_string();
+            let description = payload
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&insight.rationale)
+                .to_string();
+            let context_doc_ids = payload
+                .get("contextDocIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let tags = payload
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let mut task = Task::new(title.clone(), description, None, false, context_doc_ids);
+            task.tags = db::normalize_tags(&tags).unwrap_or_default();
+            if let Some(p) = payload.get("priority").and_then(Value::as_i64) {
+                task.priority = p.clamp(0, 2);
+            }
+            if let Some(wd) = payload
+                .get("workDir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                task.work_dir = Some(wd.trim().to_string());
+            }
+            db::insert_task(conn, &task)?;
+            created_task_id = Some(task.id);
+            message = format!("已根据建议创建待办「{title}」");
+        }
+        "create_trigger" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&insight.title)
+                .to_string();
+            let schedule_kind = payload
+                .get("scheduleKind")
+                .and_then(Value::as_str)
+                .unwrap_or("daily")
+                .to_string();
+            let schedule_value = payload
+                .get("scheduleValue")
+                .and_then(Value::as_str)
+                .unwrap_or("09:30")
+                .to_string();
+            let task_title = payload
+                .get("taskTitle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&insight.title)
+                .to_string();
+            let task_description = payload
+                .get("taskDescription")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let next_run_at = db::compute_next_run(&schedule_kind, &schedule_value)?;
+            let now = db::now_string();
+            let trigger = Trigger {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.clone(),
+                enabled: true,
+                schedule_kind,
+                schedule_value,
+                task_title,
+                task_description,
+                assigned_tool: payload
+                    .get("assignedTool")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                work_dir: payload
+                    .get("workDir")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                verify_cmd: None,
+                auto_run: false,
+                auto_approve: false,
+                max_retries: 1,
+                priority: 0,
+                tags: payload
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                context_doc_ids: Vec::new(),
+                last_run_at: None,
+                next_run_at: Some(next_run_at),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            db::insert_trigger(conn, &trigger)?;
+            message = format!("已创建定时触发器「{name}」");
+        }
+        "update_memory" => {
+            let content = payload
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&insight.rationale);
+            let scope = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("workflow");
+            let scope_key = payload
+                .get("scopeKey")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let category = payload
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("司南沉淀");
+            let _ = db::upsert_memory_item(
+                conn,
+                scope,
+                scope_key,
+                category,
+                content,
+                vec![insight.id.clone()],
+                0.85,
+                "active",
+            )?;
+            if scope == "project" && !scope_key.trim().is_empty() {
+                let _ = memory::append_project_memory(
+                    workspace_root,
+                    scope_key,
+                    content,
+                    Some(category),
+                );
+            }
+            message = "已将该条经验沉淀至长期记忆库".to_string();
+        }
+        "create_playbook" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&insight.title)
+                .to_string();
+            let description = payload
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&insight.rationale)
+                .to_string();
+            let steps: Vec<db::CustomPlaybookStep> = payload
+                .get("steps")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .filter(|v: &Vec<db::CustomPlaybookStep>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        db::CustomPlaybookStep {
+                            title: "阶段 1：分析与准备".to_string(),
+                            role: "方案梳理".to_string(),
+                            prompt_template: String::new(),
+                            auto_approve: true,
+                        },
+                        db::CustomPlaybookStep {
+                            title: "阶段 2：执行与交付".to_string(),
+                            role: "核心实现".to_string(),
+                            prompt_template: String::new(),
+                            auto_approve: false,
+                        },
+                    ]
+                });
+            let tags: Vec<String> = payload
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let now = db::now_string();
+            let pb = db::CustomPlaybook {
+                id: format!("custom_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                name: name.clone(),
+                description,
+                steps,
+                tags,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            db::insert_custom_playbook(conn, &pb)?;
+            message = format!("已沉淀自定义流水线「{name}」，可在任务工作台「流水线」中一键拉起");
+        }
+        _ => {
+            message = "已标记采纳该建议".to_string();
+        }
+    }
+
+    let resolved = db::resolve_insight(conn, insight_id, "accepted", None)?;
+    Ok(ExecuteInsightResult {
+        insight: resolved,
+        message,
+        created_task_id,
+    })
+}
+
+// ------------------------------------------------------------------ Phase 2: 会议语义提取 & 数据驱动工具智能路由
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingIngestResult {
+    pub insights_created: usize,
+    pub memories_created: usize,
+}
+
+fn strip_frontmatter_for_meeting(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---") {
+            return rest[end + 4..].trim_start_matches(['\n', '\r']);
+        }
+    }
+    trimmed
+}
+
+fn clean_bullet_line(line: &str) -> String {
+    let s = line
+        .trim()
+        .trim_start_matches(['-', '*', '•', '·', '>'])
+        .trim();
+    // 去掉常见有序列表前缀，如 "1. " / "2、"
+    let mut chars = s.chars().peekable();
+    let mut digit_bytes = 0usize;
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            digit_bytes += c.len_utf8();
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if digit_bytes > 0 {
+        let rest = &s[digit_bytes..];
+        if let Some(after) = rest
+            .strip_prefix('.')
+            .or_else(|| rest.strip_prefix('、'))
+            .or_else(|| rest.strip_prefix(')'))
+        {
+            return after.trim().to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// 会议纪要语义提取器：从非 `- [ ]` 正文中识别隐性待办、关键决策约定与风险卡点
+pub fn ingest_meeting_document(
+    conn: &Connection,
+    workspace_root: &Path,
+    doc: &db::Document,
+) -> Result<MeetingIngestResult, String> {
+    if doc.doc_type != "meeting" {
+        return Ok(MeetingIngestResult::default());
+    }
+    let Ok(raw) = workspace::read_document(workspace_root, &doc.rel_path) else {
+        return Ok(MeetingIngestResult::default());
+    };
+    let body = strip_frontmatter_for_meeting(&raw);
+    let now = db::now_string();
+
+    let recent_tasks = db::search_tasks(conn, None, None, None, 200, 0)
+        .map(|p| p.items)
+        .unwrap_or_default();
+    let existing_titles: Vec<String> = recent_tasks
+        .iter()
+        .map(|t| t.title.to_lowercase())
+        .collect();
+
+    let decision_markers = [
+        "决定",
+        "确认采用",
+        "统一使用",
+        "定为",
+        "原则上",
+        "约定",
+        "规范为",
+        "最终方案",
+    ];
+    let risk_markers = ["风险", "阻塞", "延期", "卡点", "隐患", "无法按期"];
+    let action_markers = [
+        "需要",
+        "尽快",
+        "负责",
+        "跟进",
+        "本周完成",
+        "下周",
+        "待确认",
+        "安排",
+        "排期",
+        "补充",
+    ];
+
+    let mut insights_created = 0usize;
+    let mut memories_created = 0usize;
+    let mut implicit_actions = 0usize;
+    let mut decisions = 0usize;
+    let mut risks = 0usize;
+    let mut in_fence = false;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("- [ ]")
+            || trimmed.starts_with("- [x]")
+            || trimmed.starts_with("- [X]")
+            || trimmed.starts_with("* [ ]")
+        {
+            continue;
+        }
+        let clean = clean_bullet_line(trimmed);
+        let char_len = clean.chars().count();
+        if !(6..=160).contains(&char_len) {
+            continue;
+        }
+
+        // 1. 关键决策/规范 → 待确认长期记忆
+        if decisions < 2 && decision_markers.iter().any(|m| clean.contains(m)) {
+            let scope_key = doc
+                .tags
+                .split(',')
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let content = format!("会议「{}」决策：{}", doc.title, clean);
+            if let Ok((_, true)) = db::upsert_memory_item(
+                conn,
+                "workflow",
+                scope_key,
+                "会议决策",
+                &content,
+                vec![doc.id.clone()],
+                0.75,
+                "pending_confirm",
+            ) {
+                memories_created += 1;
+                decisions += 1;
+            }
+            continue;
+        }
+
+        // 2. 风险/阻塞信号 → 主动告警建议
+        if risks < 1 && risk_markers.iter().any(|m| clean.contains(m)) {
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "work_rhythm".to_string(),
+                severity: "warn".to_string(),
+                title: format!("会议风险提醒：{}", short_clip(&clean, 32)),
+                rationale: format!(
+                    "会议纪要「{}」提及潜在风险或阻塞：{}。建议提前建单跟进或评估缓解方案。",
+                    doc.title, clean
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "meeting".to_string(),
+                    label: doc.title.clone(),
+                    target_id: doc.rel_path.clone(),
+                }],
+                action_type: "create_task".to_string(),
+                action_payload: json!({
+                    "title": format!("跟进风险：{}", short_clip(&clean, 40)),
+                    "description": format!("源自会议纪要「{}」风险识别：{}", doc.title, clean),
+                    "contextDocIds": [doc.id],
+                    "tags": ["风险跟进"],
+                    "priority": 2
+                }),
+                fingerprint: format!(
+                    "meeting_risk:{}:{}",
+                    doc.id,
+                    normalize_title_pattern(&clean)
+                ),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                insights_created += 1;
+                risks += 1;
+            }
+            continue;
+        }
+
+        // 3. 隐性行动项 → 建议一键建待办
+        if implicit_actions < 2 && action_markers.iter().any(|m| clean.contains(m)) {
+            let needle = clean.to_lowercase();
+            let already_tracked = existing_titles
+                .iter()
+                .any(|t| t.contains(&needle) || needle.contains(t.as_str()));
+            if already_tracked {
+                continue;
+            }
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "missing_todo".to_string(),
+                severity: "info".to_string(),
+                title: format!("识别隐性待办：{}", short_clip(&clean, 32)),
+                rationale: format!(
+                    "会议纪要「{}」中存在口语化行动承诺（未写复选框）：{}。",
+                    doc.title, clean
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "meeting".to_string(),
+                    label: doc.title.clone(),
+                    target_id: doc.rel_path.clone(),
+                }],
+                action_type: "create_task".to_string(),
+                action_payload: json!({
+                    "title": short_clip(&clean, 50),
+                    "description": format!("源自会议纪要「{}」隐性待办提取：{}", doc.title, clean),
+                    "contextDocIds": [doc.id],
+                    "tags": ["会议待办"],
+                    "priority": 1
+                }),
+                fingerprint: format!(
+                    "meeting_implicit:{}:{}",
+                    doc.id,
+                    normalize_title_pattern(&clean)
+                ),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                insights_created += 1;
+                implicit_actions += 1;
+            }
+        }
+    }
+
+    Ok(MeetingIngestResult {
+        insights_created,
+        memories_created,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRecommendation {
+    pub tool_key: String,
+    pub tool_name: String,
+    pub score: f64,
+    pub pass_rate: f64,
+    pub avg_exec_seconds: f64,
+    pub sample_count: i64,
+    pub scope_label: String,
+    pub reason: String,
+}
+
+struct ToolPerf {
+    total: i64,
+    passed: i64,
+    total_exec_secs: f64,
+    timed_runs: i64,
+}
+
+fn score_tool_perf(perf: &ToolPerf) -> (f64, f64, f64) {
+    let pass_rate = if perf.total > 0 {
+        perf.passed as f64 / perf.total as f64
+    } else {
+        0.0
+    };
+    let avg_exec = if perf.timed_runs > 0 {
+        perf.total_exec_secs / perf.timed_runs as f64
+    } else {
+        120.0
+    };
+    // 综合分：通过率占 75 分 + 速度奖励最高 15 分 + 样本置信度最高 10 分
+    let speed_bonus = (15.0 * (1.0 / (1.0 + avg_exec / 180.0))).clamp(0.0, 15.0);
+    let sample_bonus = ((perf.total as f64).min(10.0) / 10.0) * 10.0;
+    let score = pass_rate * 75.0 + speed_bonus + sample_bonus;
+    (score, pass_rate, avg_exec)
+}
+
+/// 基于近 60 天历史任务通过率与执行耗时，按「同目录 → 同标签 → 全局」三层回退推荐最优可用 CLI 工具
+pub fn recommend_tool_for_task(
+    conn: &Connection,
+    ordered_cli_tools: &[(String, crate::config::ToolDef)],
+    work_dir: Option<&str>,
+    tags: &[String],
+) -> Option<ToolRecommendation> {
+    let available: Vec<&(String, crate::config::ToolDef)> = ordered_cli_tools
+        .iter()
+        .filter(|(key, tool)| {
+            tool.mode == "cli"
+                && db::evaluate_quota(conn, key, tool)
+                    .map(|q| q.level != "exceeded")
+                    .unwrap_or(true)
+        })
+        .collect();
+    if available.is_empty() {
+        return None;
+    }
+
+    let since_60d = (Local::now() - Duration::days(60))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let available_keys: std::collections::HashSet<&str> =
+        available.iter().map(|(k, _)| k.as_str()).collect();
+    let wd_norm = work_dir
+        .map(|w| w.trim().replace('\\', "/"))
+        .filter(|w| !w.is_empty());
+    let tag_set: std::collections::HashSet<String> = tags
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut dir_stats: HashMap<String, ToolPerf> = HashMap::new();
+    let mut tag_stats: HashMap<String, ToolPerf> = HashMap::new();
+    let mut global_stats: HashMap<String, ToolPerf> = HashMap::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT t.assigned_tool, t.status, COALESCE(t.work_dir, ''), COALESCE(t.tags, '[]'),
+                (SELECT AVG(CASE
+                    WHEN r.started_at IS NOT NULL AND r.finished_at IS NOT NULL
+                    THEN MAX(1.0, (julianday(r.finished_at) - julianday(r.started_at)) * 86400.0)
+                    ELSE NULL END)
+                 FROM task_runs r WHERE r.task_id = t.id AND r.mode = 'cli')
+         FROM tasks t
+         WHERE t.assigned_tool IS NOT NULL
+           AND t.status IN ('done', 'failed')
+           AND t.updated_at >= ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![since_60d], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (tool_key, status, row_wd, row_tags_json, avg_secs) = row;
+                if !available_keys.contains(tool_key.as_str()) {
+                    continue;
+                }
+                let passed = i64::from(status == "done");
+                let update_bucket = |map: &mut HashMap<String, ToolPerf>| {
+                    let entry = map.entry(tool_key.clone()).or_insert(ToolPerf {
+                        total: 0,
+                        passed: 0,
+                        total_exec_secs: 0.0,
+                        timed_runs: 0,
+                    });
+                    entry.total += 1;
+                    entry.passed += passed;
+                    if let Some(secs) = avg_secs {
+                        entry.total_exec_secs += secs;
+                        entry.timed_runs += 1;
+                    }
+                };
+                update_bucket(&mut global_stats);
+                if let Some(ref target_wd) = wd_norm {
+                    if row_wd.trim().replace('\\', "/") == *target_wd {
+                        update_bucket(&mut dir_stats);
+                    }
+                }
+                if !tag_set.is_empty() {
+                    if let Ok(row_tags) = serde_json::from_str::<Vec<String>>(&row_tags_json) {
+                        if row_tags
+                            .iter()
+                            .any(|t| tag_set.contains(&t.trim().to_lowercase()))
+                        {
+                            update_bucket(&mut tag_stats);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pick_from = |bucket: &HashMap<String, ToolPerf>,
+                     label: &str|
+     -> Option<ToolRecommendation> {
+        let total_samples: i64 = bucket.values().map(|p| p.total).sum();
+        if total_samples < 2 {
+            return None;
+        }
+        let mut best: Option<ToolRecommendation> = None;
+        for (key, tool) in &available {
+            let Some(perf) = bucket.get(key.as_str()) else {
+                continue;
+            };
+            if perf.total == 0 {
+                continue;
+            }
+            let (score, pass_rate, avg_exec) = score_tool_perf(perf);
+            let better = best.as_ref().map(|b| score > b.score).unwrap_or(true);
+            if better {
+                let pct = (pass_rate * 100.0).round() as i64;
+                let secs = avg_exec.round() as i64;
+                best = Some(ToolRecommendation {
+                    tool_key: key.clone(),
+                    tool_name: tool.name.clone(),
+                    score,
+                    pass_rate,
+                    avg_exec_seconds: avg_exec,
+                    sample_count: perf.total,
+                    scope_label: label.to_string(),
+                    reason: format!("{label} {} 次任务通过率 {pct}%，均耗时 {secs}s", perf.total),
+                });
+            }
+        }
+        best
+    };
+
+    if let Some(rec) = pick_from(&dir_stats, "同目录") {
+        return Some(rec);
+    }
+    if let Some(rec) = pick_from(&tag_stats, "同标签") {
+        return Some(rec);
+    }
+    if let Some(rec) = pick_from(&global_stats, "近 60 天全局") {
+        return Some(rec);
+    }
+
+    let (key, tool) = available[0];
+    Some(ToolRecommendation {
+        tool_key: key.clone(),
+        tool_name: tool.name.clone(),
+        score: 0.0,
+        pass_rate: 0.0,
+        avg_exec_seconds: 0.0,
+        sample_count: 0,
+        scope_label: "默认".to_string(),
+        reason: "暂无历史执行样本，默认推荐首个额度可用 CLI 工具".to_string(),
+    })
+}
+
+// ------------------------------------------------------------------ Phase 3: 云端大模型直接认知复盘 & 增量语义向量索引
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudReflectionResult {
+    pub insights_created: usize,
+    pub memories_created: usize,
+    pub total_tokens: i64,
+    pub model: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingSyncResult {
+    pub newly_indexed: usize,
+    pub skipped_unchanged: usize,
+    pub total_indexed: usize,
+    pub total_docs: usize,
+    pub model: String,
+}
+
+fn content_hash_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 构造云端认知复盘所需增量工作上下文（不持有锁，便于在异步网络请求前一次性收集）
+pub fn collect_cloud_reflection_prompt(
+    conn: &Connection,
+    workspace_root: &Path,
+) -> Result<(String, String), String> {
+    let cursor = db::latest_reflection_cursor(conn, "cloud_reflect")?.unwrap_or_else(|| {
+        (Local::now() - Duration::days(7))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    });
+    let docs = db::list_documents(conn, None).unwrap_or_default();
+    let recent_docs: Vec<_> = docs
+        .into_iter()
+        .filter(|d| d.updated_at >= cursor)
+        .take(15)
+        .collect();
+    let recent_tasks = db::search_tasks(conn, None, None, None, 50, 0)?.items;
+    let changed_tasks: Vec<_> = recent_tasks
+        .into_iter()
+        .filter(|t| t.updated_at >= cursor)
+        .take(25)
+        .collect();
+    let dismissed = db::list_recent_dismissed_feedback(conn, 10).unwrap_or_default();
+    let active_memories = db::list_memory_items(conn, None, Some("active"), 15).unwrap_or_default();
+    let user_profile = memory::read_user_profile_for_context(workspace_root);
+
+    let mut user_prompt = String::new();
+    user_prompt.push_str(&format!("分析时间窗口：{cursor} 至今\n\n"));
+    if !user_profile.is_empty() {
+        user_prompt.push_str("## 个人工作画像\n");
+        user_prompt.push_str(&short_clip(&user_profile, 800));
+        user_prompt.push_str("\n\n");
+    }
+    if !active_memories.is_empty() {
+        user_prompt.push_str("## 已有长期记忆（避免重复提炼）\n");
+        for m in &active_memories {
+            user_prompt.push_str(&format!(
+                "- [{}] {}\n",
+                m.category,
+                short_clip(&m.content, 80)
+            ));
+        }
+        user_prompt.push('\n');
+    }
+    user_prompt.push_str("## 近期会议与知识库文档\n");
+    if recent_docs.is_empty() {
+        user_prompt.push_str("（无新增文档）\n");
+    } else {
+        for doc in &recent_docs {
+            let excerpt = workspace::read_document(workspace_root, &doc.rel_path)
+                .map(|raw| short_clip(strip_frontmatter_for_meeting(&raw), 320))
+                .unwrap_or_else(|_| doc.summary.clone());
+            user_prompt.push_str(&format!(
+                "- [{}] {}（{}，标签：{}）：{}\n",
+                doc.doc_type, doc.title, doc.rel_path, doc.tags, excerpt
+            ));
+        }
+    }
+    user_prompt.push_str("\n## 近期任务与执行结果\n");
+    if changed_tasks.is_empty() {
+        user_prompt.push_str("（无任务变更）\n");
+    } else {
+        for t in &changed_tasks {
+            let note = t
+                .review_note
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" | 备注: {}", short_clip(s, 70)))
+                .unwrap_or_default();
+            user_prompt.push_str(&format!(
+                "- [{}] {}（工具:{}, 重试:{}, 标签:{}）{}\n",
+                t.status,
+                t.title,
+                t.assigned_tool.as_deref().unwrap_or("未指定"),
+                t.retry_count,
+                t.tags.join("/"),
+                note
+            ));
+        }
+    }
+    if !dismissed.is_empty() {
+        user_prompt.push_str("\n## 用户曾忽略或纠正的建议（负约束，请勿再提同类）\n");
+        for (title, reason) in dismissed {
+            user_prompt.push_str(&format!("- {}（{}）\n", title, reason));
+        }
+    }
+
+    Ok((cursor, user_prompt))
+}
+
+/// 调用用户自行配置的云端 OpenAI 兼容模型，直接完成增量认知复盘并落库建议与记忆提案
+pub async fn run_cloud_reflection(
+    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
+    workspace_root: &Path,
+    cfg: &crate::cloud_llm::CloudLlmConfig,
+) -> Result<CloudReflectionResult, String> {
+    let (cursor, user_prompt) = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        collect_cloud_reflection_prompt(&conn, workspace_root)?
+    };
+
+    let system_prompt = r#"你是 WorkSinan（司南）的个人工作参谋。请基于用户的增量会议、知识库与任务记录，提炼 2~5 条真正有价值的改进建议（insights）与值得长期记住的工作偏好/规范/避坑经验（memories）。
+必须严格输出纯 JSON 对象，不要包含额外解释，结构如下：
+{
+  "insights": [
+    {
+      "kind": "missing_todo | task_optimize | tool_routing | playbook_suggest | knowledge_conflict | work_rhythm",
+      "severity": "info | warn | high",
+      "title": "简明建议标题（≤32字）",
+      "rationale": "具体原因与可落地建议",
+      "actionType": "create_task | create_trigger | create_playbook | update_memory | none",
+      "actionPayload": {}
+    }
+  ],
+  "memories": [
+    {
+      "scope": "user_profile | project | workflow | tool_routing",
+      "scopeKey": "适用目录或标签，可为空",
+      "category": "分类标签",
+      "content": "一句清晰可复用的长期规则或偏好",
+      "confidence": 0.8
+    }
+  ]
+}
+说明：若发现用户经常重复执行多步骤同类工作，可输出 actionType="create_playbook"，并在 actionPayload 中提供 {"name", "description", "steps": [{"title", "role", "promptTemplate", "autoApprove"}], "tags": []}。"#;
+
+    let chat = crate::cloud_llm::chat_json(cfg, system_prompt, &user_prompt).await?;
+    let insights: Vec<IncomingInsight> = chat
+        .value
+        .get("insights")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let memories: Vec<IncomingMemoryProposal> = chat
+        .value
+        .get("memories")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let now = db::now_string();
+    let (ins_cnt, mem_cnt) = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        let res = submit_advisor_payload(&conn, insights, memories)?;
+        let summary = format!(
+            "云端模型（{}）复盘完成（{cursor} 至今）：新增 {} 条建议、{} 条待确认记忆，消耗 {} tokens",
+            cfg.model, res.0, res.1, chat.total_tokens
+        );
+        let _ = db::record_reflection_run(
+            &conn,
+            "cloud_reflect",
+            &now,
+            chat.total_tokens,
+            res.0 as i64,
+            res.1 as i64,
+            "done",
+            &summary,
+        );
+        res
+    };
+
+    Ok(CloudReflectionResult {
+        insights_created: ins_cnt,
+        memories_created: mem_cnt,
+        total_tokens: chat.total_tokens,
+        model: cfg.model.clone(),
+        summary: format!(
+            "云端复盘完成（{}）：新增 {ins_cnt} 条优化建议、{mem_cnt} 条待确认记忆",
+            cfg.model
+        ),
+    })
+}
+
+/// 增量构建所有知识库与会议文档的云端语义向量索引（内容未变自动跳过）
+pub async fn sync_doc_embeddings(
+    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
+    workspace_root: &Path,
+    cfg: &crate::cloud_llm::CloudLlmConfig,
+) -> Result<EmbeddingSyncResult, String> {
+    if !cfg.is_embedding_ready() {
+        return Err("请先在系统设置中配置云端向量模型名称与访问密钥".to_string());
+    }
+    let model = cfg.embedding_model.trim().to_string();
+    let docs = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_documents(&conn, None)?
+    };
+    let total_docs = docs.len();
+    let mut pending: Vec<(String, String, String)> = Vec::new();
+    let mut skipped_unchanged = 0usize;
+
+    for doc in docs {
+        let body = workspace::read_document(workspace_root, &doc.rel_path)
+            .map(|raw| short_clip(strip_frontmatter_for_meeting(&raw), 2400))
+            .unwrap_or_else(|_| doc.summary.clone());
+        let text = format!("{}\n标签：{}\n{}", doc.title, doc.tags, body);
+        let hash = content_hash_hex(&text);
+        let existing_hash = {
+            let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            db::get_doc_embedding_hash(&conn, &doc.id, &model)?
+        };
+        if existing_hash.as_deref() == Some(hash.as_str()) {
+            skipped_unchanged += 1;
+        } else {
+            pending.push((doc.id, hash, text));
+        }
+    }
+
+    let mut newly_indexed = 0usize;
+    for chunk in pending.chunks(8) {
+        let inputs: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
+        let vectors = crate::cloud_llm::embed_texts(cfg, &inputs).await?;
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        for ((doc_id, hash, _), vec) in chunk.iter().zip(vectors.iter()) {
+            db::upsert_doc_embedding(&conn, doc_id, &model, hash, vec)?;
+            newly_indexed += 1;
+        }
+    }
+
+    let status = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::embedding_index_status(&conn, &model)?
+    };
+    Ok(EmbeddingSyncResult {
+        newly_indexed,
+        skipped_unchanged,
+        total_indexed: status.indexed_docs,
+        total_docs,
+        model,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn rule_probes_detect_missing_meeting_todo_and_execute_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/meetings")).unwrap();
+        fs::write(
+            root.join("data/meetings/sync.md"),
+            "---\ntitle: 周一产品同步会\n---\n\n- [ ] 补齐发票核销导出接口单测\n",
+        )
+        .unwrap();
+
+        let conn = db::init(&root.join("data/test.db")).unwrap();
+        workspace::sync_documents(&conn, root).unwrap();
+
+        let scan = run_rule_probes(&conn, root).unwrap();
+        assert_eq!(scan.insights_created, 1);
+
+        let insights = db::list_insights(&conn, Some("new"), 10).unwrap();
+        assert_eq!(insights.len(), 1);
+        assert_eq!(insights[0].kind, "missing_todo");
+        assert_eq!(insights[0].action_type, "create_task");
+
+        // 采纳建议自动建待办
+        let exec = execute_insight_action(&conn, root, &insights[0].id).unwrap();
+        assert!(exec.created_task_id.is_some());
+        assert_eq!(exec.insight.status, "accepted");
+
+        let task = db::get_task(&conn, exec.created_task_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.title, "补齐发票核销导出接口单测");
+        assert_eq!(task.tags, vec!["会议待办".to_string()]);
+    }
+
+    #[test]
+    fn meeting_semantic_ingest_extracts_decisions_risks_and_implicit_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/meetings")).unwrap();
+        fs::write(
+            root.join("data/meetings/arch.md"),
+            "---\ntitle: 财务模块架构评审\ntags: [ERP, 财务]\n---\n\n\
+             - 确认采用 Decimal 类型统一处理所有发票金额字段\n\
+             - 第三方开票接口存在高峰期超时风险\n\
+             - 小王本周完成对账脚本压测并补充报告\n",
+        )
+        .unwrap();
+
+        let conn = db::init(&root.join("data/test.db")).unwrap();
+        let docs = workspace::sync_documents(&conn, root).unwrap();
+        let res = ingest_meeting_document(&conn, root, &docs[0]).unwrap();
+        assert_eq!(res.memories_created, 1, "应提取 1 条会议决策记忆");
+        assert_eq!(res.insights_created, 2, "应提取 1 条风险与 1 条隐性待办");
+
+        let mems = db::list_memory_items(&conn, None, Some("pending_confirm"), 10).unwrap();
+        assert_eq!(mems.len(), 1);
+        assert!(mems[0].content.contains("Decimal"));
+    }
+
+    #[test]
+    fn recommend_tool_prefers_higher_pass_rate_in_same_work_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = db::init(&root.join("data/test.db")).unwrap();
+        let bundle = crate::config::load_config(root).unwrap();
+        let cli_tools: Vec<(String, crate::config::ToolDef)> =
+            crate::config::ordered_tool_keys(&bundle.tools.tools)
+                .into_iter()
+                .filter_map(|k| {
+                    bundle
+                        .tools
+                        .tools
+                        .get(&k)
+                        .filter(|t| t.mode == "cli")
+                        .map(|t| (k, t.clone()))
+                })
+                .collect();
+
+        for i in 0..3 {
+            let mut t = Task::new(
+                format!("成功任务 {i}"),
+                String::new(),
+                Some("claude_cli".to_string()),
+                false,
+                vec![],
+            );
+            t.status = "done".to_string();
+            t.work_dir = Some("/tmp/erp-repo".to_string());
+            db::insert_task(&conn, &t).unwrap();
+        }
+        for i in 0..2 {
+            let mut t = Task::new(
+                format!("失败任务 {i}"),
+                String::new(),
+                Some("codex_cli".to_string()),
+                false,
+                vec![],
+            );
+            t.status = "failed".to_string();
+            t.work_dir = Some("/tmp/erp-repo".to_string());
+            db::insert_task(&conn, &t).unwrap();
+        }
+
+        let rec = recommend_tool_for_task(&conn, &cli_tools, Some("/tmp/erp-repo"), &[])
+            .expect("应返回推荐工具");
+        assert_eq!(rec.tool_key, "claude_cli");
+        assert_eq!(rec.scope_label, "同目录");
+        assert_eq!(rec.sample_count, 3);
+    }
+
+    #[test]
+    fn consolidate_memories_merges_redundant_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("mem.db")).unwrap();
+
+        db::upsert_memory_item(
+            &conn,
+            "workflow",
+            "ERP",
+            "规范",
+            "金额统一使用 Decimal 保留两位小数",
+            vec![],
+            0.9,
+            "active",
+        )
+        .unwrap();
+        db::upsert_memory_item(
+            &conn,
+            "workflow",
+            "ERP",
+            "规范",
+            "金额统一使用 Decimal 保留两位小数，禁止浮点",
+            vec![],
+            0.7,
+            "active",
+        )
+        .unwrap();
+
+        let res = db::consolidate_memories(&conn).unwrap();
+        assert_eq!(res.merged_count, 1);
+        assert_eq!(res.active_remaining, 1);
+    }
+}

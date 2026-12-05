@@ -95,7 +95,7 @@ pub fn start_scheduler(
                                 desc,
                                 trigger.assigned_tool.clone(),
                                 trigger.auto_run,
-                                Vec::new(),
+                                trigger.context_doc_ids.clone(),
                             );
                             task.work_dir = trigger.work_dir.clone();
                             task.verify_cmd = trigger.verify_cmd.clone();
@@ -179,14 +179,15 @@ pub fn start_scheduler(
 
                     match task.assigned_tool.clone() {
                         None => {
-                            // 智能路由：未指定工具时自动挑选第一个额度未超限的 CLI 工具
+                            // 数据驱动智能路由：优先按同目录/同标签/全局历史通过率与耗时挑选最优可用 CLI 工具
                             let auto_key = db.lock().ok().and_then(|conn| {
-                                ordered_cli_tools.iter().find_map(|(key, tool)| {
-                                    db::evaluate_quota(&conn, key, tool)
-                                        .ok()
-                                        .filter(|q| q.level != "exceeded")
-                                        .map(|_| key.clone())
-                                })
+                                crate::advisor::recommend_tool_for_task(
+                                    &conn,
+                                    &ordered_cli_tools,
+                                    task.work_dir.as_deref(),
+                                    &task.tags,
+                                )
+                                .map(|rec| rec.tool_key)
                             });
                             match auto_key {
                                 Some(key) => candidates.push((task, Some(key))),
@@ -354,12 +355,19 @@ pub fn start_meeting_watcher(
             match workspace::sync_documents(&conn, &root) {
                 Ok(added) => {
                     let mut created_todos = 0usize;
+                    let mut advisor_hits = 0usize;
                     for doc in added {
                         if doc.doc_type == "meeting" {
                             let _ = app.emit(
                                 "meeting-added",
                                 json!({ "title": doc.title, "relPath": doc.rel_path }),
                             );
+                            if let Ok(ingested) =
+                                crate::advisor::ingest_meeting_document(&conn, &root, &doc)
+                            {
+                                advisor_hits +=
+                                    ingested.insights_created + ingested.memories_created;
+                            }
                             if auto_extract {
                                 if let Ok(raw) = workspace::read_document(&root, &doc.rel_path) {
                                     let todos = workspace::extract_todos(&raw);
@@ -384,6 +392,12 @@ pub fn start_meeting_watcher(
                         let _ = app.emit(
                             "tasks-changed",
                             json!({ "reason": "meeting-auto-extract", "count": created_todos }),
+                        );
+                    }
+                    if advisor_hits > 0 {
+                        let _ = app.emit(
+                            "insights-changed",
+                            json!({ "reason": "meeting-semantic-ingest", "count": advisor_hits }),
                         );
                     }
                     let _ = app.emit("documents-changed", json!({}));

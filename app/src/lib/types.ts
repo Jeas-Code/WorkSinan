@@ -227,6 +227,32 @@ export interface NewTaskInput {
   maxRetries?: number;
 }
 
+export type TaskExportFormat = "json" | "csv" | "markdown";
+
+export interface TaskExportResult {
+  path: string;
+  format: TaskExportFormat | string;
+  exportedCount: number;
+}
+
+export interface TaskImportOptions {
+  skipDuplicates?: boolean;
+  preserveStatus?: boolean;
+}
+
+export interface TaskImportSkipped {
+  index: number;
+  title: string;
+  reason: string;
+}
+
+export interface TaskImportResult {
+  format: string;
+  total: number;
+  imported: number;
+  skipped: TaskImportSkipped[];
+}
+
 export interface TagInfo {
   name: string;
   /** 挂在当前标签下的任务数 */
@@ -330,6 +356,7 @@ export interface TriggerItem {
   maxRetries: number;
   priority: number;
   tags: string[];
+  contextDocIds?: string[];
   lastRunAt?: string | null;
   nextRunAt?: string | null;
   createdAt: string;
@@ -351,6 +378,7 @@ export interface TriggerInput {
   maxRetries?: number;
   priority?: number;
   tags?: string[];
+  contextDocIds?: string[];
 }
 
 export interface PlaybookStep {
@@ -363,6 +391,7 @@ export interface PlaybookItem {
   name: string;
   description: string;
   steps: PlaybookStep[];
+  custom?: boolean;
 }
 
 export interface RunPlaybookInput {
@@ -510,4 +539,141 @@ export interface TaskBoardData {
   dailyTrend: DailyTrendPoint[];
   tasks: TaskBoardTaskRow[];
   options: TaskBoardOptions;
+}
+
+export interface MemoryItem {
+  id: string;
+  scope: "user_profile" | "project" | "workflow" | "tool_routing" | string;
+  scopeKey: string;
+  category: string;
+  content: string;
+  evidenceRefs: string[];
+  confidence: number;
+  hitCount: number;
+  status: "active" | "pending_confirm" | "archived" | string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveMemoryInput {
+  id?: string | null;
+  scope: string;
+  scopeKey?: string | null;
+  category?: string | null;
+  content: string;
+  status?: string | null;
+}
+
+export interface InsightEvidence {
+  kind: string;
+  label: string;
+  targetId: string;
+}
+
+export interface ProactiveInsight {
+  id: string;
+  kind: string;
+  severity: "info" | "warn" | "high" | string;
+  title: string;
+  rationale: string;
+  evidence: InsightEvidence[];
+  actionType: "create_task" | "create_trigger" | "update_memory" | "none" | string;
+  actionPayload: Record<string, unknown>;
+  fingerprint: string;
+  status: "new" | "accepted" | "dismissed" | "snoozed" | string;
+  userFeedback?: string | null;
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface ReflectionRun {
+  id: number;
+  kind: string;
+  cursorAt: string;
+  tokensUsed: number;
+  insightsCreated: number;
+  memoriesUpdated: number;
+  status: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface AdvisorScanResult {
+  insightsCreated: number;
+  activeInsights: number;
+  pendingMemories: number;
+  summary: string;
+}
+
+export interface ExecuteInsightResult {
+  insight: ProactiveInsight;
+  message: string;
+  createdTaskId?: string | null;
+}
+
+export interface UserProfileMemory {
+  content: string;
+  path: string;
+}
+
+export interface ToolRecommendation {
+  toolKey: string;
+  toolName: string;
+  score: number;
+  passRate: number;
+  avgExecSeconds: number;
+  sampleCount: number;
+  scopeLabel: string;
+  reason: string;
+}
+
+export interface MemoryConsolidateResult {
+  mergedCount: number;
+  archivedStaleCount: number;
+  activeRemaining: number;
+}
+
+export interface CloudLlmConfig {
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  embeddingModel: string;
+  configured: boolean;
+}
+
+export interface SaveCloudLlmInput {
+  baseUrl: string;
+  model: string;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+  embeddingModel?: string | null;
+}
+
+export interface CloudLlmTestResult {
+  ok: boolean;
+  latencyMs: number;
+  reply: string;
+  model: string;
+}
+
+export interface CloudReflectionResult {
+  insightsCreated: number;
+  memoriesCreated: number;
+  totalTokens: number;
+  model: string;
+  summary: string;
+}
+
+export interface EmbeddingIndexStatus {
+  indexedDocs: number;
+  totalDocs: number;
+  model: string;
+}
+
+export interface EmbeddingSyncResult {
+  newlyIndexed: number;
+  skippedUnchanged: number;
+  totalIndexed: number;
+  totalDocs: number;
+  model: string;
 }

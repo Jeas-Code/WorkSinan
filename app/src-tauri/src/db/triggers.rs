@@ -23,16 +23,18 @@ pub struct Trigger {
     pub max_retries: i64,
     pub priority: i64,
     pub tags: Vec<String>,
+    pub context_doc_ids: Vec<String>,
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-const TRIGGER_COLUMNS: &str = "id, name, enabled, schedule_kind, schedule_value, task_title, COALESCE(task_description,''), assigned_tool, work_dir, verify_cmd, auto_run, auto_approve, COALESCE(max_retries,0), COALESCE(priority,0), COALESCE(tags,'[]'), last_run_at, next_run_at, COALESCE(created_at,''), COALESCE(updated_at,'')";
+const TRIGGER_COLUMNS: &str = "id, name, enabled, schedule_kind, schedule_value, task_title, COALESCE(task_description,''), assigned_tool, work_dir, verify_cmd, auto_run, auto_approve, COALESCE(max_retries,0), COALESCE(priority,0), COALESCE(tags,'[]'), last_run_at, next_run_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(context_doc_ids,'[]')";
 
 fn trigger_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trigger> {
     let tags_raw: String = row.get(14)?;
+    let docs_raw: String = row.get(19)?;
     Ok(Trigger {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -49,6 +51,7 @@ fn trigger_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trigger> {
         max_retries: row.get(12)?,
         priority: row.get(13)?,
         tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+        context_doc_ids: serde_json::from_str(&docs_raw).unwrap_or_default(),
         last_run_at: row.get(15)?,
         next_run_at: row.get(16)?,
         created_at: row.get(17)?,
@@ -115,9 +118,11 @@ pub fn get_trigger(conn: &Connection, id: &str) -> Result<Option<Trigger>, Strin
 
 pub fn insert_trigger(conn: &Connection, trigger: &Trigger) -> Result<(), String> {
     let tags_json = serde_json::to_string(&trigger.tags).unwrap_or_else(|_| "[]".to_string());
+    let docs_json =
+        serde_json::to_string(&trigger.context_doc_ids).unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "INSERT INTO triggers (id, name, enabled, schedule_kind, schedule_value, task_title, task_description, assigned_tool, work_dir, verify_cmd, auto_run, auto_approve, max_retries, priority, tags, last_run_at, next_run_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        "INSERT INTO triggers (id, name, enabled, schedule_kind, schedule_value, task_title, task_description, assigned_tool, work_dir, verify_cmd, auto_run, auto_approve, max_retries, priority, tags, last_run_at, next_run_at, created_at, updated_at, context_doc_ids)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             trigger.id,
             trigger.name,
@@ -137,7 +142,8 @@ pub fn insert_trigger(conn: &Connection, trigger: &Trigger) -> Result<(), String
             trigger.last_run_at,
             trigger.next_run_at,
             trigger.created_at,
-            trigger.updated_at
+            trigger.updated_at,
+            docs_json
         ],
     )
     .map_err(|e| format!("创建定时触发器失败: {e}"))?;
@@ -146,8 +152,10 @@ pub fn insert_trigger(conn: &Connection, trigger: &Trigger) -> Result<(), String
 
 pub fn update_trigger(conn: &Connection, trigger: &Trigger) -> Result<(), String> {
     let tags_json = serde_json::to_string(&trigger.tags).unwrap_or_else(|_| "[]".to_string());
+    let docs_json =
+        serde_json::to_string(&trigger.context_doc_ids).unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE triggers SET name=?1, enabled=?2, schedule_kind=?3, schedule_value=?4, task_title=?5, task_description=?6, assigned_tool=?7, work_dir=?8, verify_cmd=?9, auto_run=?10, auto_approve=?11, max_retries=?12, priority=?13, tags=?14, next_run_at=?15, updated_at=?16 WHERE id=?17",
+        "UPDATE triggers SET name=?1, enabled=?2, schedule_kind=?3, schedule_value=?4, task_title=?5, task_description=?6, assigned_tool=?7, work_dir=?8, verify_cmd=?9, auto_run=?10, auto_approve=?11, max_retries=?12, priority=?13, tags=?14, next_run_at=?15, updated_at=?16, context_doc_ids=?17 WHERE id=?18",
         params![
             trigger.name,
             if trigger.enabled { 1 } else { 0 },
@@ -165,6 +173,7 @@ pub fn update_trigger(conn: &Connection, trigger: &Trigger) -> Result<(), String
             tags_json,
             trigger.next_run_at,
             now_string(),
+            docs_json,
             trigger.id
         ],
     )
@@ -255,6 +264,7 @@ mod tests {
             max_retries: 1,
             priority: 1,
             tags: vec!["定时任务".to_string()],
+            context_doc_ids: vec!["doc-1".to_string()],
             last_run_at: None,
             next_run_at: Some("2026-12-05 09:00:00".to_string()),
             created_at: now.clone(),

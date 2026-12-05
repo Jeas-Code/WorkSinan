@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Brain,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   GitBranch,
+  Lightbulb,
   Loader2,
   MessageSquareMore,
+  Radar,
   Sparkles,
+  X,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   Bootstrap,
   DailyDigest,
   PlaybookItem,
+  ProactiveInsight,
   TaskItem,
   ToastTone,
 } from "../../lib/types";
@@ -29,21 +35,58 @@ import {
   Toggle,
 } from "../../components/ui";
 
+const INSIGHT_KIND_LABELS: Record<string, string> = {
+  missing_todo: "会议遗漏",
+  task_optimize: "任务优化",
+  tool_routing: "工具路由",
+  playbook_suggest: "流程沉淀",
+  knowledge_conflict: "知识治理",
+  work_rhythm: "节奏复盘",
+};
+
+const INSIGHT_ACTION_LABELS: Record<string, string> = {
+  create_task: "一键建待办",
+  create_trigger: "一键建触发器",
+  create_playbook: "一键沉淀流水线",
+  update_memory: "写入记忆",
+  none: "采纳",
+};
+
 export function DailyDigestBanner({
   refreshSignal,
   onSelectClarification,
   onOpenReviewFilter,
+  onOpenAdvisor,
+  onTasksMutated,
+  notify,
 }: {
   refreshSignal: number;
   onSelectClarification: (taskId: string) => void;
   onOpenReviewFilter: () => void;
+  onOpenAdvisor: () => void;
+  onTasksMutated: () => void;
+  notify: (message: string, tone?: ToastTone) => void;
 }) {
   const [digest, setDigest] = useState<DailyDigest | null>(null);
+  const [insights, setInsights] = useState<ProactiveInsight[]>([]);
+  const [pendingMemories, setPendingMemories] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [reflecting, setReflecting] = useState(false);
+  const [busyInsightId, setBusyInsightId] = useState("");
+  const [dismissTargetId, setDismissTargetId] = useState<string | null>(null);
+  const [dismissFeedback, setDismissFeedback] = useState("");
 
   const load = useCallback(async () => {
     try {
-      setDigest(await api.getDailyDigest());
+      const [d, ins, mems] = await Promise.all([
+        api.getDailyDigest(),
+        api.listInsights("new", 5),
+        api.listMemoryItems(null, "pending_confirm", 30),
+      ]);
+      setDigest(d);
+      setInsights(ins);
+      setPendingMemories(mems.length);
     } catch {
       // 简报加载失败不阻断任务工作台
     }
@@ -53,22 +96,80 @@ export function DailyDigestBanner({
     void load();
   }, [load, refreshSignal]);
 
+  const handleScan = async () => {
+    setScanning(true);
+    try {
+      const res = await api.runAdvisorScan();
+      notify(res.summary, res.insightsCreated > 0 ? "success" : "info");
+      await load();
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleAiReflect = async () => {
+    setReflecting(true);
+    try {
+      const cloudCfg = await api.getCloudLlmConfig();
+      if (cloudCfg.configured) {
+        const res = await api.runCloudReflection();
+        notify(res.summary, "success");
+        await load();
+      } else {
+        const task = await api.triggerAiReflection(null);
+        notify(`未配置云端模型，已改为创建本机 CLI 复盘任务「${task.title}」`, "info");
+        onTasksMutated();
+        await load();
+      }
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setReflecting(false);
+    }
+  };
+
+  const handleAcceptInsight = async (item: ProactiveInsight) => {
+    setBusyInsightId(item.id);
+    try {
+      const res = await api.resolveInsight(item.id, "accept");
+      notify(res.message, "success");
+      if (res.createdTaskId) {
+        onTasksMutated();
+      }
+      await load();
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusyInsightId("");
+    }
+  };
+
+  const handleDismissInsight = async (id: string) => {
+    setBusyInsightId(id);
+    try {
+      const res = await api.resolveInsight(id, "dismiss", dismissFeedback.trim() || null);
+      notify(res.message, "info");
+      setDismissTargetId(null);
+      setDismissFeedback("");
+      await load();
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusyInsightId("");
+    }
+  };
+
   if (!digest) return null;
   const clarificationItems = digest.waitingAction.filter(
     (item) => Boolean(item.clarificationQuestion),
   );
-  const hasContent =
-    digest.completed24h.length > 0 ||
-    digest.waitingAction.length > 0 ||
-    digest.quotaAlerts.length > 0 ||
-    digest.activeTriggers > 0 ||
-    digest.failedCount > 0;
-  if (!hasContent) return null;
 
   return (
-    <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/70 via-white to-slate-50/70 px-4 py-3 shadow-sm">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 text-xs">
+    <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/70 via-white to-slate-50/70 px-4 py-3 shadow-sm dark:border-indigo-500/30 dark:from-indigo-950/60 dark:via-slate-900 dark:to-slate-900/90">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700">
             <Sparkles size={14} /> 司南主动简报
           </span>
@@ -89,10 +190,15 @@ export function DailyDigestBanner({
               <MessageSquareMore size={11} /> AI 提问 {clarificationItems.length}
             </span>
           ) : null}
+          {insights.length > 0 ? (
+            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+              <Lightbulb size={11} /> 优化建议 {insights.length}
+            </span>
+          ) : null}
           {digest.activeTriggers > 0 ? (
             <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-              <Clock size={11} /> 定时触发器 {digest.activeTriggers}
-              {digest.nextTriggerAt ? `（下次 ${digest.nextTriggerAt.slice(5, 16)}）` : ""}
+              <Clock size={11} /> 触发器 {digest.activeTriggers}
+              {digest.nextTriggerAt ? `（${digest.nextTriggerAt.slice(5, 16)}）` : ""}
             </span>
           ) : null}
           {digest.quotaAlerts.length > 0 ? (
@@ -101,63 +207,199 @@ export function DailyDigestBanner({
             </span>
           ) : null}
         </div>
-        <button
-          type="button"
-          onClick={() => setCollapsed((v) => !v)}
-          className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-          title={collapsed ? "展开简报" : "收起简报"}
-        >
-          {collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleScan()}
+            disabled={scanning}
+            title="运行零 Token 本地规则探针，扫描会议遗漏待办、停滞任务与重复模式"
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50"
+          >
+            {scanning ? <Loader2 size={11} className="animate-spin" /> : <Radar size={11} />}
+            立即体检
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleAiReflect()}
+            disabled={reflecting}
+            title="创建增量 AI 认知复盘任务，深度分析近期会议与待办并提出优化建议"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+          >
+            {reflecting ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+            AI 复盘
+          </button>
+          <button
+            type="button"
+            onClick={onOpenAdvisor}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50"
+          >
+            <Brain size={11} />
+            成长与记忆
+            {pendingMemories > 0 ? (
+              <span className="rounded-full bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800">
+                {pendingMemories}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            title={collapsed ? "展开简报" : "收起简报"}
+          >
+            {collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+          </button>
+        </div>
       </div>
 
       {!collapsed ? (
-        <div className="mt-2.5 grid gap-2 border-t border-indigo-100 pt-2.5 text-[11.5px] md:grid-cols-2">
-          {clarificationItems.length > 0 ? (
-            <div className="space-y-1">
-              <p className="font-medium text-amber-800">需要你回复的 AI 提问</p>
-              {clarificationItems.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between gap-2 rounded-lg bg-amber-50/90 px-2.5 py-1.5"
-                >
-                  <span className="truncate text-amber-900">
-                    「{item.title}」：{item.clarificationQuestion}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onSelectClarification(item.id)}
-                    className="shrink-0 rounded bg-amber-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-amber-700"
+        <div className="mt-2.5 space-y-2.5 border-t border-indigo-100 pt-2.5 text-[11.5px]">
+          {insights.length > 0 ? (
+            <div className="space-y-1.5">
+              <p className="font-medium text-indigo-800">司南主动优化建议</p>
+              <div className="grid gap-2 md:grid-cols-2">
+                {insights.map((item) => {
+                  const busy = busyInsightId === item.id;
+                  const isDismissing = dismissTargetId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className={cn(
+                        "rounded-xl border bg-white/95 p-2.5 shadow-sm",
+                        item.severity === "high"
+                          ? "border-rose-200"
+                          : item.severity === "warn"
+                            ? "border-amber-200"
+                            : "border-indigo-100",
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                                item.severity === "high"
+                                  ? "bg-rose-100 text-rose-700"
+                                  : item.severity === "warn"
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-indigo-50 text-indigo-700",
+                              )}
+                            >
+                              {INSIGHT_KIND_LABELS[item.kind] ?? "工作洞察"}
+                            </span>
+                            <span className="font-semibold text-slate-800">{item.title}</span>
+                          </div>
+                          <p className="leading-4 text-slate-600">{item.rationale}</p>
+                          {item.evidence.length > 0 ? (
+                            <p className="truncate text-[10px] text-slate-400">
+                              依据：{item.evidence.map((e) => e.label).join("、")}
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleAcceptInsight(item)}
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[10.5px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                          >
+                            {busy ? (
+                              <Loader2 size={10} className="animate-spin" />
+                            ) : (
+                              <Check size={10} />
+                            )}
+                            {INSIGHT_ACTION_LABELS[item.actionType] ?? "采纳"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setDismissTargetId(isDismissing ? null : item.id);
+                              setDismissFeedback("");
+                            }}
+                            title="忽略并告诉司南原因（用于自我优化）"
+                            className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                      {isDismissing ? (
+                        <div className="mt-2 flex items-center gap-1.5 border-t border-slate-100 pt-2">
+                          <input
+                            value={dismissFeedback}
+                            onChange={(e) => setDismissFeedback(e.target.value)}
+                            placeholder="可选：为什么忽略？（如 已线下处理 / 不重要）"
+                            className={cn(inputClass, "h-7 py-1 text-[11px]")}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void handleDismissInsight(item.id);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleDismissInsight(item.id)}
+                            className="shrink-0 rounded-md bg-slate-800 px-2 py-1 text-[10.5px] font-medium text-white hover:bg-slate-900"
+                          >
+                            确认忽略
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="grid gap-2 md:grid-cols-2">
+            {clarificationItems.length > 0 ? (
+              <div className="space-y-1">
+                <p className="font-medium text-amber-800">需要你回复的 AI 提问</p>
+                {clarificationItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-amber-50/90 px-2.5 py-1.5"
                   >
-                    回复
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
+                    <span className="truncate text-amber-900">
+                      「{item.title}」：{item.clarificationQuestion}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectClarification(item.id)}
+                      className="shrink-0 rounded bg-amber-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-amber-700"
+                    >
+                      回复
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
 
-          {digest.completed24h.length > 0 ? (
-            <div className="space-y-1">
-              <p className="font-medium text-slate-700">最近 24 小时交付成果</p>
-              {digest.completed24h.slice(0, 3).map((item) => (
-                <p key={item.id} className="truncate text-slate-500">
-                  · <span className="text-slate-700">{item.title}</span>
-                  {item.summary ? ` — ${item.summary}` : ""}
-                </p>
-              ))}
-            </div>
-          ) : null}
+            {digest.completed24h.length > 0 ? (
+              <div className="space-y-1">
+                <p className="font-medium text-slate-700">最近 24 小时交付成果</p>
+                {digest.completed24h.slice(0, 3).map((item) => (
+                  <p key={item.id} className="truncate text-slate-500">
+                    · <span className="text-slate-700">{item.title}</span>
+                    {item.summary ? ` — ${item.summary}` : ""}
+                  </p>
+                ))}
+              </div>
+            ) : null}
 
-          {digest.quotaAlerts.length > 0 ? (
-            <div className="space-y-1">
-              <p className="font-medium text-rose-700">工具额度提醒</p>
-              {digest.quotaAlerts.map((alert) => (
-                <p key={alert.toolKey} className="truncate text-rose-600">
-                  · {alert.toolName}：{alert.message}
-                </p>
-              ))}
-            </div>
-          ) : null}
+            {digest.quotaAlerts.length > 0 ? (
+              <div className="space-y-1">
+                <p className="font-medium text-rose-700">工具额度提醒</p>
+                {digest.quotaAlerts.map((alert) => (
+                  <p key={alert.toolKey} className="truncate text-rose-600">
+                    · {alert.toolName}：{alert.message}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
       ) : null}
     </div>

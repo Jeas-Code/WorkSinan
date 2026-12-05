@@ -40,6 +40,11 @@ pub(crate) const CONTEXT_DOCS_MAX_CHARS: usize = 36_000;
 pub(crate) const SINGLE_DOC_MAX_CHARS: usize = 12_000;
 const MIN_INLINE_DOC_CHARS: usize = 400;
 
+/// 可读附件（文本 / CSV / Word / Excel）内联写入上下文文件的字符预算。
+pub(crate) const ATTACHMENTS_MAX_CHARS: usize = 24_000;
+pub(crate) const SINGLE_ATTACHMENT_MAX_CHARS: usize = 8_000;
+const MIN_INLINE_ATTACHMENT_CHARS: usize = 400;
+
 fn strip_frontmatter(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     if let Some(rest) = trimmed.strip_prefix("---\n") {
@@ -232,6 +237,14 @@ pub(crate) fn build_context_content(
         }
         None => out.push_str("（本次任务未指定本地工作目录）\n"),
     }
+    if let Some(root) = workspace_root {
+        let profile = crate::memory::read_user_profile_for_context(root);
+        if !profile.is_empty() {
+            out.push_str("\n## 个人工作画像与偏好（全局）\n\n");
+            out.push_str(&profile);
+            out.push('\n');
+        }
+    }
     out.push_str("\n## 关联知识库 / 会议文档\n\n");
     if docs.is_empty() {
         out.push_str(
@@ -293,7 +306,8 @@ pub(crate) fn build_context_content(
     if task.attachments.is_empty() {
         out.push_str("（本次任务没有附件）\n");
     } else {
-        out.push_str("用户在任务描述里上传了以下图片 / 文件，可直接按路径读取：\n\n");
+        out.push_str("用户在任务描述里上传了以下图片 / 文件，可直接按路径读取（文本及 Word/Excel 附件已自动内联预览）：\n\n");
+        let mut remaining_att_chars = ATTACHMENTS_MAX_CHARS;
         for attachment in &task.attachments {
             let path = workspace_root
                 .map(|root| {
@@ -316,6 +330,37 @@ pub(crate) fn build_context_content(
                 },
                 path
             ));
+            if !missing && workspace_root.is_some() {
+                if let Some(extracted) =
+                    crate::import::extract_attachment_text(Path::new(&path), &attachment.kind)
+                {
+                    let trimmed = extracted.trim();
+                    if !trimmed.is_empty() {
+                        let total_chars = trimmed.chars().count();
+                        if remaining_att_chars < MIN_INLINE_ATTACHMENT_CHARS {
+                            out.push_str(&format!(
+                                "  - 正文预览: （受附件内联总预算上限 {ATTACHMENTS_MAX_CHARS} 字符限制，共 {total_chars} 字符，请按上方路径直接读取。）\n"
+                            ));
+                        } else if total_chars <= SINGLE_ATTACHMENT_MAX_CHARS
+                            && total_chars <= remaining_att_chars
+                        {
+                            out.push_str("\n~~~~\n");
+                            out.push_str(trimmed);
+                            out.push_str("\n~~~~\n\n");
+                            remaining_att_chars = remaining_att_chars.saturating_sub(total_chars);
+                        } else {
+                            let allowed = remaining_att_chars.min(SINGLE_ATTACHMENT_MAX_CHARS);
+                            let excerpt: String = trimmed.chars().take(allowed).collect();
+                            out.push_str("\n~~~~\n");
+                            out.push_str(&excerpt);
+                            out.push_str(&format!(
+                                "\n~~~~\n\n…（附件正文已按预算截断，保留前 {allowed} / {total_chars} 字符；完整内容请按上方路径直接读取。）\n\n"
+                            ));
+                            remaining_att_chars = remaining_att_chars.saturating_sub(allowed);
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(cmd) = task
@@ -495,11 +540,15 @@ fn prompt_hint(label: &str, value: &str) -> String {
     }
 }
 
-pub(crate) fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) -> String {
+pub(crate) fn build_prompt(
+    task: &Task,
+    context_path: &Path,
+    output_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> String {
     let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    // 任务描述、标签、上次打回原因都必须直接出现在 prompt 里：
-    // 桌面工具从剪贴板粘贴时，用户/AI 第一眼看到的就是这段文字，
-    // 不能只把它们藏在上下文文件里。
+    // 任务描述、标签、上次打回原因、附件路径都必须直接出现在 prompt 里：
+    // 无论 CLI 还是桌面工具，AI 第一眼就能看到完整线索，不会漏看附件。
     let description_hint = prompt_hint("任务描述", &task.description);
     let tags_hint = if task.tags.is_empty() {
         String::new()
@@ -518,8 +567,31 @@ pub(crate) fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) 
         .filter(|dir| !dir.is_empty())
         .map(|dir| format!("本地工作目录：{dir}。"))
         .unwrap_or_default();
+    let attachments_hint = if task.attachments.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = task
+            .attachments
+            .iter()
+            .map(|att| {
+                let p = workspace_root
+                    .map(|root| {
+                        crate::attachments::absolute_path(root, att)
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| att.rel_path.clone());
+                format!("{}（{}）", att.name, p)
+            })
+            .collect();
+        format!(
+            "任务附件（共 {} 个，请务必查阅勿遗漏）：{}。",
+            list.len(),
+            list.join("；")
+        )
+    };
     format!(
-        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{review_hint}{work_dir_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单）已写入 {}，请先阅读该文件并按其要求执行。如需查阅更多历史知识库或会议纪要，可先通过 MCP search_workspace_docs 检索，再用 read_workspace_doc 读取原文。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
+        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{review_hint}{work_dir_hint}{attachments_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单与内联预览）已写入 {}，请先阅读该文件并按其要求执行。如需查阅更多历史知识库或会议纪要，可先通过 MCP search_workspace_docs 检索，再用 read_workspace_doc 读取原文。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
         context_path.display(),
         output_dir.display()
     )
@@ -574,7 +646,19 @@ pub fn prepare_context_with_limit(
         task,
         auto_context_limit,
     ));
-    let context = build_context_content(task, &docs, Some(workspace_root));
+    let mut context = build_context_content(task, &docs, Some(workspace_root));
+    // 注入与当前任务高度相关的结构化工作流/避坑记忆（最多 3 条）
+    let mut terms: Vec<String> = task.tags.clone();
+    terms.push(task.title.clone());
+    let recalled_memories = db::recall_relevant_memories(conn, task.work_dir.as_deref(), &terms, 3);
+    if !recalled_memories.is_empty() {
+        let hit_ids: Vec<String> = recalled_memories.iter().map(|m| m.id.clone()).collect();
+        db::bump_memory_hits(conn, &hit_ids);
+        context.push_str("\n## 历史沉淀经验与避坑约束（司南自动召回）\n\n");
+        for mem in recalled_memories {
+            context.push_str(&format!("- [{}] {}\n", mem.category, mem.content));
+        }
+    }
     let context_path = out_dir.join(context_file);
     fs::write(&context_path, context).map_err(|e| format!("写入上下文文件失败: {e}"))?;
     Ok((out_dir, context_path))
@@ -702,7 +786,7 @@ mod tests {
         let mut task = sample_task(out.clone());
         task.work_dir = Some(dir.path().to_string_lossy().to_string());
 
-        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out, Some(dir.path()));
         assert!(prompt.contains(dir.path().to_string_lossy().as_ref()));
         assert!(prompt.contains("本地工作目录文件清单"));
         assert!(prompt.contains("关联知识库 / 会议文档正文"));
@@ -716,7 +800,7 @@ mod tests {
         let mut task = sample_task(out.clone());
         task.description = "额度与工具监控很多数据项不准确，需要修正完善功能。".to_string();
 
-        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out, Some(dir.path()));
         assert!(
             prompt.contains("额度与工具监控很多数据项不准确，需要修正完善功能。"),
             "任务描述必须直接出现在 Prompt 里: {prompt}"
@@ -729,7 +813,7 @@ mod tests {
         let out = dir.path().join("out");
         let task = sample_task(out.clone());
 
-        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out, Some(dir.path()));
         assert!(!prompt.contains("任务描述："), "没有描述时不应出现空字段");
     }
 
@@ -741,9 +825,64 @@ mod tests {
         task.tags = vec!["紧急".to_string(), "后端".to_string()];
         task.review_note = Some("缺少数据来源".to_string());
 
-        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out);
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out, Some(dir.path()));
         assert!(prompt.contains("任务标签：紧急 / 后端。"));
         assert!(prompt.contains("上次审核意见（打回原因）：缺少数据来源。"));
+    }
+
+    #[test]
+    fn context_inlines_text_attachments_and_prompt_lists_attachment_paths() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let root = dir.path();
+        let att_dir = root.join("data/attachments/task-1");
+        fs::create_dir_all(&att_dir).unwrap();
+        fs::write(
+            att_dir.join("notes.txt"),
+            "客户要求：导出报表必须含税额列。",
+        )
+        .unwrap();
+        fs::write(att_dir.join("shot.png"), b"fake-png").unwrap();
+
+        let mut task = sample_task(root.join("out"));
+        task.attachments = vec![
+            crate::db::Attachment {
+                id: "a1".to_string(),
+                name: "notes.txt".to_string(),
+                rel_path: "data/attachments/task-1/notes.txt".to_string(),
+                size: 42,
+                kind: "text".to_string(),
+            },
+            crate::db::Attachment {
+                id: "a2".to_string(),
+                name: "shot.png".to_string(),
+                rel_path: "data/attachments/task-1/shot.png".to_string(),
+                size: 8,
+                kind: "image".to_string(),
+            },
+        ];
+
+        let context = build_context_content(&task, &[], Some(root));
+        assert!(
+            context.contains("导出报表必须含税额列"),
+            "文本附件内容必须内联写入上下文文件: {context}"
+        );
+        assert!(
+            context.contains("shot.png"),
+            "图片附件路径必须保留在上下文中"
+        );
+
+        let prompt = build_prompt(
+            &task,
+            &root.join("out/AGENTS.md"),
+            &root.join("out"),
+            Some(root),
+        );
+        assert!(
+            prompt.contains("任务附件（共 2 个"),
+            "Prompt 应明确列出附件数量: {prompt}"
+        );
+        assert!(prompt.contains("notes.txt"));
+        assert!(prompt.contains("shot.png"));
     }
 
     #[test]

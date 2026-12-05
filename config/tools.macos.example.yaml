@@ -46,7 +46,7 @@ tools:
     executable: "codex"
     # danger-full-access 会关闭 Codex 沙箱（可读写任意路径、可联网）。
     # 只在信任任务来源时使用；需要收紧时换成 -s workspace-write，并只挂载 {work_dir}。
-    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{output_dir}", "{prompt}"]
+    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "{prompt}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
     usage_format: "json"
@@ -62,7 +62,7 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{prompt}", "--output-format", "stream-json", "--add-dir", "{output_dir}"]
+    args_template: ["-p", "{prompt}", "--output-format", "stream-json", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data"]
     context_file: "CLAUDE.md"
     mcp_enabled: true
     usage_format: "json"
@@ -76,7 +76,7 @@ tools:
     mode: "cli"
     # 若 agy 不在 PATH 中，请改成绝对路径，例如 /Users/<用户名>/.antigravity/bin/agy
     executable: "agy"
-    args_template: ["--print", "{prompt}"]
+    args_template: ["run", "--prompt", "{prompt}"]
     context_file: "GEMINI.md"
     mcp_enabled: true
     quota:
@@ -135,6 +135,14 @@ tools:
     mode: "desktop"
     # 国际版通常为 /Applications/Trae.app/Contents/MacOS/Trae
     executable: "/Applications/Trae CN.app/Contents/MacOS/Trae CN"
+    args_template: ["{work_dir}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+
+  cursor_desktop:
+    name: "Cursor"
+    mode: "desktop"
+    executable: "/Applications/Cursor.app/Contents/MacOS/Cursor"
     args_template: ["{work_dir}"]
     context_file: "AGENTS.md"
     mcp_enabled: true

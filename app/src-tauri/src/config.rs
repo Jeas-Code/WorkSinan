@@ -250,7 +250,7 @@ tools:
     executable: "codex"
     # danger-full-access 会关闭 Codex 沙箱（可读写任意路径、可联网），
     # 只在信任任务来源时使用；需要收紧时换成 -s workspace-write。
-    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{{output_dir}}", "{{prompt}}"]
+    args_template: ["exec", "-s", "danger-full-access", "--json", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "{{prompt}}"]
     context_file: "AGENTS.md"
     usage_format: "json"
     usage_aggregate: "sum"
@@ -263,7 +263,7 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{{prompt}}", "--output-format", "stream-json", "--add-dir", "{{output_dir}}"]
+    args_template: ["-p", "{{prompt}}", "--output-format", "stream-json", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data"]
     context_file: "CLAUDE.md"
     usage_format: "json"
     usage_aggregate: "last"
@@ -320,6 +320,13 @@ tools:
     name: "TRAE CN"
     mode: "desktop"
     executable: "trae-cn"
+    args_template: ["{{work_dir}}"]
+    context_file: "AGENTS.md"
+    mcp_enabled: true
+  cursor_desktop:
+    name: "Cursor"
+    mode: "desktop"
+    executable: "cursor"
     args_template: ["{{work_dir}}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
@@ -637,7 +644,7 @@ pub fn sanitize_mcp_host(host: &str) -> String {
 
 /// 常用工具的展示顺序，未列出的按名称排序追加
 pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
-    const PREFERRED: [&str; 9] = [
+    const PREFERRED: [&str; 10] = [
         "codex_cli",
         "claude_cli",
         "antigravity_cli",
@@ -647,6 +654,7 @@ pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
         "gemini_desktop",
         "workbuddy_desktop",
         "trae_cn_desktop",
+        "cursor_desktop",
     ];
     let mut keys: Vec<String> = Vec::new();
     for k in PREFERRED {

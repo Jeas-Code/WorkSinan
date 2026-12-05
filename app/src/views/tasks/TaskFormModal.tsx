@@ -4,7 +4,7 @@ import type {
   DragEvent as ReactDragEvent,
 } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { Loader2, Paperclip, Play } from "lucide-react";
+import { Loader2, Paperclip, Play, Sparkles } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   Attachment,
@@ -15,6 +15,7 @@ import type {
   TagInfo,
   TaskItem,
   ToastTone,
+  ToolRecommendation,
 } from "../../lib/types";
 import { cn, errText } from "../../lib/utils";
 import {
@@ -83,6 +84,7 @@ export function TaskFormModal({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
+  const [toolRec, setToolRec] = useState<ToolRecommendation | null>(null);
   /** 新建流程中已落库的任务 ID：附件上传失败后重试时复用，避免重复建任务 */
   const createdTaskId = useRef<string | null>(null);
 
@@ -132,6 +134,23 @@ export function TaskFormModal({
     setDragActive(false);
     createdTaskId.current = null;
   }, [open, task, defaultTool]);
+
+  // 根据工作目录与标签实时拉取司南工具智能路由推荐
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    api
+      .recommendTool(workDir.trim() || null, selectedTags)
+      .then((rec) => {
+        if (!cancelled) setToolRec(rec);
+      })
+      .catch(() => {
+        if (!cancelled) setToolRec(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, workDir, selectedTags]);
 
   /** 粘贴 / 拖拽进来的 File 先读成 data URL，落库时再交给后端解码 */
   const addBrowserFiles = async (files: File[]) => {
@@ -501,6 +520,27 @@ export function TaskFormModal({
                   ))}
               </optgroup>
             </select>
+            {toolRec && toolRec.sampleCount > 0 ? (
+              <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-indigo-50/70 px-2 py-1 text-[10.5px] text-indigo-700">
+                <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                  <Sparkles size={11} className="shrink-0" />
+                  <span className="truncate">
+                    推荐 {toolRec.toolName}（{toolRec.reason}）
+                  </span>
+                </span>
+                {tool !== toolRec.toolKey ? (
+                  <button
+                    type="button"
+                    onClick={() => setTool(toolRec.toolKey)}
+                    className="shrink-0 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-indigo-700"
+                  >
+                    采用
+                  </button>
+                ) : (
+                  <span className="shrink-0 text-[10px] text-emerald-700">已选用</span>
+                )}
+              </div>
+            ) : null}
           </Field>
           <div className="flex flex-col justify-end pb-2">
             <Toggle

@@ -3,7 +3,13 @@ import { Clock, Loader2, Play, Plus, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useTauriEvent } from "../../lib/useTauriEvent";
 import { useConfirm } from "../../lib/confirm";
-import type { Bootstrap, ToastTone, TriggerInput, TriggerItem } from "../../lib/types";
+import type {
+  Bootstrap,
+  DocumentItem,
+  ToastTone,
+  TriggerInput,
+  TriggerItem,
+} from "../../lib/types";
 import { errText } from "../../lib/utils";
 import {
   Field,
@@ -25,6 +31,7 @@ export function TriggersSection({
 }) {
   const confirm = useConfirm();
   const [triggers, setTriggers] = useState<TriggerItem[]>([]);
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [busyId, setBusyId] = useState("");
@@ -37,6 +44,7 @@ export function TriggersSection({
   const [assignedTool, setAssignedTool] = useState("");
   const [workDir, setWorkDir] = useState("");
   const [verifyCmd, setVerifyCmd] = useState("");
+  const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
   const [autoRun, setAutoRun] = useState(true);
   const [autoApprove, setAutoApprove] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -53,6 +61,10 @@ export function TriggersSection({
 
   useEffect(() => {
     void loadTriggers();
+    api
+      .listDocuments()
+      .then(setDocuments)
+      .catch(() => setDocuments([]));
   }, [loadTriggers]);
 
   useTauriEvent("triggers-changed", () => void loadTriggers());
@@ -66,6 +78,7 @@ export function TriggersSection({
     setAssignedTool("");
     setWorkDir("");
     setVerifyCmd("");
+    setSelectedDocs([]);
     setAutoRun(true);
     setAutoApprove(false);
   };
@@ -92,6 +105,7 @@ export function TriggersSection({
         maxRetries: 1,
         priority: 0,
         tags: ["定时任务"],
+        contextDocIds: selectedDocs,
       };
       await api.createTrigger(input);
       notify("定时触发器已创建", "success");
@@ -123,6 +137,7 @@ export function TriggersSection({
         maxRetries: item.maxRetries,
         priority: item.priority,
         tags: item.tags,
+        contextDocIds: item.contextDocIds ?? [],
       });
       await loadTriggers();
     } catch (error) {
@@ -212,6 +227,11 @@ export function TriggersSection({
                     {item.autoRun ? (
                       <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] text-teal-700">
                         自动执行
+                      </span>
+                    ) : null}
+                    {(item.contextDocIds?.length ?? 0) > 0 ? (
+                      <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700">
+                        关联文档 {item.contextDocIds?.length}
                       </span>
                     ) : null}
                   </div>
@@ -350,6 +370,36 @@ export function TriggersSection({
               className={inputClass}
             />
           </Field>
+          {documents.length > 0 ? (
+            <Field label={`关联知识库 / 会议文档（可选，已选 ${selectedDocs.length} 篇）`}>
+              <div className="max-h-32 space-y-1 overflow-y-auto rounded-lg border border-slate-200 p-2">
+                {documents.map((doc) => {
+                  const checked = selectedDocs.includes(doc.id);
+                  return (
+                    <label
+                      key={doc.id}
+                      className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedDocs((prev) =>
+                            checked ? prev.filter((id) => id !== doc.id) : [...prev, doc.id],
+                          )
+                        }
+                        className="rounded border-slate-300 text-indigo-600"
+                      />
+                      <span className="truncate">{doc.title}</span>
+                      <span className="ml-auto shrink-0 text-[10px] text-slate-400">
+                        {doc.docType === "meeting" ? "会议" : "知识库"}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </Field>
+          ) : null}
           <div className="flex flex-wrap gap-6 pt-1">
             <Toggle
               checked={autoRun}

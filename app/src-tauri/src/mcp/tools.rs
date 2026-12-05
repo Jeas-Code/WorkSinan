@@ -231,6 +231,24 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "dispatch_task" => match dispatch_task_impl(state, arguments).await {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "get_task_result" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match get_task_result_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "submit_advisor_insights" => match submit_advisor_insights_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
         _ => tool_error(format!("未知工具: {name}")),
     }
 }
@@ -779,6 +797,284 @@ fn update_project_memory_impl(
     }))
 }
 
+fn submit_advisor_insights_impl(
+    state: &Arc<McpShared>,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let insights: Vec<crate::advisor::IncomingInsight> = arguments
+        .get("insights")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("insights 参数格式错误: {e}"))?
+        .unwrap_or_default();
+    let memories: Vec<crate::advisor::IncomingMemoryProposal> = arguments
+        .get("memories")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("memories 参数格式错误: {e}"))?
+        .unwrap_or_default();
+    if insights.is_empty() && memories.is_empty() {
+        return Err("请至少提供 insights 或 memories 之一".to_string());
+    }
+    let (ins_cnt, mem_cnt) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        crate::advisor::submit_advisor_payload(&conn, insights, memories)?
+    };
+    if ins_cnt > 0 || mem_cnt > 0 {
+        state.sink.notify(
+            "司南参谋收到新洞察",
+            &format!("新增 {ins_cnt} 条优化建议、{mem_cnt} 条待确认记忆"),
+        );
+    }
+    Ok(json!({
+        "insightsCreated": ins_cnt,
+        "memoriesCreated": mem_cnt
+    }))
+}
+
+const MCP_TEXT_CHAR_LIMIT: usize = 60_000;
+
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        (text.to_string(), false)
+    } else {
+        (text.chars().take(max_chars).collect(), true)
+    }
+}
+
+async fn dispatch_task_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let task_id = require_task_id(arguments)?;
+    let tool_key_arg = arguments
+        .get("tool_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let bundle = state
+        .cfg
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .clone();
+    let max_concurrency = bundle.tools.scheduler.max_concurrency.max(1);
+
+    if let Ok(map) = state.running.lock() {
+        if map.contains_key(&task_id) {
+            return Err("该任务已在执行中".to_string());
+        }
+        if map.len() >= max_concurrency {
+            return Err(format!(
+                "当前并发已达上限（{}），请等待运行中任务完成后再派发",
+                max_concurrency
+            ));
+        }
+    }
+
+    let (task_title, resolved_tool_key) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task =
+            db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        if task.status == "running" {
+            return Err("该任务正在执行中".to_string());
+        }
+        if task.status == "done" {
+            return Err("该任务已完成，无需重复派发".to_string());
+        }
+
+        if !task.depends_on.is_empty() {
+            let mut waiting = Vec::new();
+            let mut failed_deps = Vec::new();
+            for dep_id in &task.depends_on {
+                match db::get_task(&conn, dep_id).ok().flatten() {
+                    Some(dep) if dep.status == "done" => {}
+                    Some(dep) if dep.status == "failed" => failed_deps.push(dep.title),
+                    Some(dep) => waiting.push(dep.title),
+                    None => waiting.push(dep_id.clone()),
+                }
+            }
+            if !failed_deps.is_empty() {
+                return Err(format!(
+                    "前置任务已失败，无法派发：{}",
+                    failed_deps.join("、")
+                ));
+            }
+            if !waiting.is_empty() {
+                return Err(format!(
+                    "前置任务尚未完成，无法派发：{}",
+                    waiting.join("、")
+                ));
+            }
+        }
+
+        let candidate = tool_key_arg.or_else(|| task.assigned_tool.clone());
+        let chosen = match candidate {
+            Some(key) => {
+                let tool = bundle
+                    .tools
+                    .tools
+                    .get(&key)
+                    .ok_or_else(|| format!("工具配置不存在: {key}"))?;
+                if tool.mode != "cli" {
+                    return Err(format!(
+                        "MCP dispatch_task 仅支持 CLI 模式工具；{}（{key}）为 {} 模式",
+                        tool.name, tool.mode
+                    ));
+                }
+                key
+            }
+            None => crate::config::ordered_tool_keys(&bundle.tools.tools)
+                .into_iter()
+                .find(|key| {
+                    bundle
+                        .tools
+                        .tools
+                        .get(key)
+                        .filter(|tool| tool.mode == "cli")
+                        .and_then(|tool| db::evaluate_quota(&conn, key, tool).ok())
+                        .is_some_and(|q| q.level != "exceeded")
+                })
+                .ok_or_else(|| "未指定工具，且当前没有额度可用的 CLI 工具".to_string())?,
+        };
+        (task.title, chosen)
+    };
+
+    runner::dispatch(
+        state.db.clone(),
+        state.cfg.clone(),
+        state.running.clone(),
+        task_id.clone(),
+        Some(resolved_tool_key.clone()),
+        state.sink.clone(),
+    )
+    .await?;
+
+    let actual_tool_key = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_task(&conn, &task_id).ok().flatten())
+        .and_then(|task| task.assigned_tool)
+        .unwrap_or(resolved_tool_key);
+
+    Ok(json!({
+        "taskId": task_id,
+        "title": task_title,
+        "toolKey": actual_tool_key,
+        "status": "running",
+        "dispatched": true
+    }))
+}
+
+fn get_task_result_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let task_id = require_task_id(arguments)?;
+    let include_log_lines = arguments
+        .get("include_log_lines")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(40)
+        .clamp(0, 200) as usize;
+    let artifact_path = arguments
+        .get("artifact_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (task, runs) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task =
+            db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        let runs = db::list_task_runs(&conn, &task_id)?;
+        (task, runs)
+    };
+
+    let listing = runner::list_artifacts(root, &task).unwrap_or_default();
+    let (result_markdown, result_truncated) = if listing
+        .items
+        .iter()
+        .any(|item| item.rel_path == "RESULT.md")
+    {
+        match runner::read_artifact(root, &task, "RESULT.md") {
+            Ok(text) => {
+                let (clipped, truncated) = truncate_chars(&text, MCP_TEXT_CHAR_LIMIT);
+                (Some(clipped), truncated)
+            }
+            Err(_) => (None, false),
+        }
+    } else {
+        (None, false)
+    };
+
+    let (artifact_content, artifact_truncated) = match artifact_path {
+        Some(rel) => {
+            let text = runner::read_artifact(root, &task, rel)?;
+            let (clipped, truncated) = truncate_chars(&text, MCP_TEXT_CHAR_LIMIT);
+            (Some(clipped), truncated)
+        }
+        None => (None, false),
+    };
+
+    let recent_log = if include_log_lines > 0 {
+        let full_log = runner::read_task_log(root, &task);
+        let lines: Vec<&str> = full_log.lines().collect();
+        let start = lines.len().saturating_sub(include_log_lines);
+        lines[start..].join("\n")
+    } else {
+        String::new()
+    };
+
+    let artifacts: Vec<Value> = listing
+        .items
+        .into_iter()
+        .map(|item| {
+            json!({
+                "relPath": item.rel_path,
+                "size": item.size,
+                "kind": item.kind,
+                "modifiedAt": item.modified_at
+            })
+        })
+        .collect();
+
+    let mut payload = json!({
+        "taskId": task.id,
+        "title": task.title,
+        "status": task.status,
+        "progress": task.progress,
+        "assignedTool": task.assigned_tool,
+        "priority": task.priority,
+        "autoRun": task.auto_run,
+        "dependsOn": task.depends_on,
+        "workDir": task.work_dir,
+        "verifyCmd": task.verify_cmd,
+        "autoApprove": task.auto_approve,
+        "retryCount": task.retry_count,
+        "maxRetries": task.max_retries,
+        "reviewNote": task.review_note,
+        "clarificationQuestion": task.clarification_question,
+        "clarificationAnswer": task.clarification_answer,
+        "outputDir": task.output_dir,
+        "createdAt": task.created_at,
+        "updatedAt": task.updated_at,
+        "resultMarkdown": result_markdown,
+        "resultTruncated": result_truncated,
+        "artifacts": artifacts,
+        "artifactsTruncated": listing.truncated,
+        "recentLog": recent_log,
+        "runs": runs
+    });
+    if let Some(content) = artifact_content {
+        payload["artifactPath"] = json!(artifact_path);
+        payload["artifactContent"] = json!(content);
+        payload["artifactTruncated"] = json!(artifact_truncated);
+    }
+    Ok(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1439,197 @@ mod tests {
             task.clarification_question.as_deref(),
             Some("采用方案 A 还是方案 B？")
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_task_enforces_status_dependencies_mode_and_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        // 1. 不存在的任务应拒绝
+        assert!(dispatch_task_impl(&state, &json!({ "task_id": "missing" }))
+            .await
+            .is_err());
+
+        // 2. 已完成的任务不能重复派发
+        let done_id = seed_task(&state, "已完成任务");
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &done_id, "done", Some(100)).unwrap();
+        }
+        assert!(dispatch_task_impl(&state, &json!({ "task_id": done_id }))
+            .await
+            .is_err());
+
+        // 3. 前置依赖未完成时应拒绝派发
+        let dep_id = seed_task(&state, "前置任务");
+        let child = create_subtask_impl(
+            &state,
+            &json!({
+                "title": "下游任务",
+                "depends_on": [dep_id]
+            }),
+        )
+        .unwrap();
+        let child_id = child["taskId"].as_str().unwrap().to_string();
+        let dep_err = dispatch_task_impl(&state, &json!({ "task_id": child_id }))
+            .await
+            .unwrap_err();
+        assert!(dep_err.contains("前置任务尚未完成"));
+
+        // 4. 桌面工具不可通过 MCP dispatch_task 派发
+        let desktop_task = seed_task(&state, "桌面任务");
+        let mode_err = dispatch_task_impl(
+            &state,
+            &json!({ "task_id": desktop_task, "tool_key": "claude_desktop" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(mode_err.contains("仅支持 CLI 模式"));
+
+        // 5. 达到并发上限时拒绝派发
+        {
+            let mut map = state.running.lock().unwrap();
+            map.insert(
+                "busy-1".to_string(),
+                RunningProc::new(0, "codex_cli".to_string(), runner::RunKind::Cli),
+            );
+            map.insert(
+                "busy-2".to_string(),
+                RunningProc::new(0, "codex_cli".to_string(), runner::RunKind::Cli),
+            );
+        }
+        let cap_err = dispatch_task_impl(&state, &json!({ "task_id": desktop_task }))
+            .await
+            .unwrap_err();
+        assert!(cap_err.contains("并发已达上限"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_task_and_get_task_result_close_orchestration_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        // 注入一个轻量级测试 CLI 工具，把交付产物直接写入 {output_dir}
+        {
+            let mut bundle = state.cfg.write().unwrap();
+            let (executable, args_template) = if cfg!(target_os = "windows") {
+                (
+                    "cmd".to_string(),
+                    vec![
+                        "/C".to_string(),
+                        "echo # 交付完成 > \"{output_dir}\\RESULT.md\" && echo detail > \"{output_dir}\\report.md\""
+                            .to_string(),
+                    ],
+                )
+            } else {
+                (
+                    "/bin/sh".to_string(),
+                    vec![
+                        "-c".to_string(),
+                        "printf '# 交付完成\\n\\n已处理任务' > \"$1/RESULT.md\" && printf '详细报告' > \"$1/report.md\" && echo done"
+                            .to_string(),
+                        "_".to_string(),
+                        "{output_dir}".to_string(),
+                    ],
+                )
+            };
+            bundle.tools.tools.insert(
+                "mock_cli".to_string(),
+                config::ToolDef {
+                    name: "Mock CLI".to_string(),
+                    mode: "cli".to_string(),
+                    executable,
+                    args_template,
+                    context_file: Some("AGENTS.md".to_string()),
+                    quota: Some(config::QuotaRule {
+                        quota_type: "daily_limit".to_string(),
+                        max_requests_per_5h: None,
+                        monthly_budget_usd: None,
+                        max_requests_per_day: Some(100),
+                        warn_threshold: 0.8,
+                    }),
+                    mcp_enabled: false,
+                    usage_format: None,
+                    usage_aggregate: None,
+                    fallback_tools: Vec::new(),
+                    timeout_seconds: Some(30),
+                },
+            );
+        }
+
+        let created = create_subtask_impl(
+            &state,
+            &json!({
+                "title": "总控编排测试",
+                "description": "生成交付报告",
+                "assigned_tool": "mock_cli",
+                "auto_approve": true
+            }),
+        )
+        .expect("创建子任务");
+        let task_id = created["taskId"].as_str().unwrap().to_string();
+
+        let dispatched = dispatch_task_impl(&state, &json!({ "task_id": task_id }))
+            .await
+            .expect("应成功派发 CLI 任务");
+        assert_eq!(dispatched["dispatched"], true);
+        assert_eq!(dispatched["toolKey"], "mock_cli");
+
+        // 等待后台 monitor_cli 收尾（最多 5 秒）
+        let mut final_res = Value::Null;
+        for _ in 0..50 {
+            let res = get_task_result_impl(
+                &state,
+                root,
+                &json!({ "task_id": task_id, "include_log_lines": 20 }),
+            )
+            .expect("查询结果应成功");
+            if res["status"] == "done" || res["status"] == "waiting_review" {
+                final_res = res;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        assert_eq!(
+            final_res["status"], "done",
+            "auto_approve 任务应自动流转 done"
+        );
+        assert!(
+            final_res["resultMarkdown"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("交付完成"),
+            "应返回 RESULT.md 内容"
+        );
+        assert!(
+            final_res["runs"]
+                .as_array()
+                .is_some_and(|runs| !runs.is_empty()),
+            "应包含执行历史"
+        );
+
+        // 按 artifact_path 读取指定交付文件，并验证越权路径被拒绝
+        let with_artifact = get_task_result_impl(
+            &state,
+            root,
+            &json!({ "task_id": task_id, "artifact_path": "report.md" }),
+        )
+        .expect("读取指定产物应成功");
+        assert!(with_artifact["artifactContent"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("详细报告"));
+        assert!(get_task_result_impl(
+            &state,
+            root,
+            &json!({ "task_id": task_id, "artifact_path": "../secret.txt" }),
+        )
+        .is_err());
     }
 }

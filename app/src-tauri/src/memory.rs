@@ -104,6 +104,46 @@ pub fn save_project_memory(
     Ok(path)
 }
 
+const USER_PROFILE_MAX_CHARS: usize = 1_500;
+
+/// 全局个人工作画像路径（跨项目通用偏好、核心职责、输出风格与工作习惯）
+pub fn user_profile_path(workspace_root: &Path) -> PathBuf {
+    workspace_root
+        .join("data")
+        .join("memories")
+        .join("_user_profile.md")
+}
+
+/// 读取个人工作画像原文（供前端编辑）
+pub fn read_user_profile_raw(workspace_root: &Path) -> String {
+    fs::read_to_string(user_profile_path(workspace_root)).unwrap_or_default()
+}
+
+/// 读取个人工作画像用于注入任务上下文（自动按字符预算截断）
+pub fn read_user_profile_for_context(workspace_root: &Path) -> String {
+    let raw = read_user_profile_raw(workspace_root);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().count() > USER_PROFILE_MAX_CHARS {
+        let clipped: String = trimmed.chars().take(USER_PROFILE_MAX_CHARS).collect();
+        format!("{clipped}\n\n（……个人画像已按预算截断）")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 保存个人工作画像全文
+pub fn save_user_profile(workspace_root: &Path, content: &str) -> Result<PathBuf, String> {
+    let path = user_profile_path(workspace_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建记忆目录失败: {e}"))?;
+    }
+    fs::write(&path, content).map_err(|e| format!("保存个人工作画像失败: {e}"))?;
+    Ok(path)
+}
+
 /// 向指定工作目录的项目记忆卡追加一条带日期的结构化经验/约定（供 MCP 工具调用）
 pub fn append_project_memory(
     workspace_root: &Path,

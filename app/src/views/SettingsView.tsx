@@ -23,6 +23,7 @@ import { TrashSection } from "./settings/TrashSection";
 import { SchedulerSection } from "./settings/SchedulerSection";
 import { TriggersSection } from "./settings/TriggersSection";
 import { McpSection } from "./settings/McpSection";
+import { CloudLlmSection } from "./settings/CloudLlmSection";
 
 interface Props {
   bootstrap: Bootstrap;
@@ -220,6 +221,8 @@ export default function SettingsView({
               </div>
             </div>
           </SectionCard>
+
+          <CloudLlmSection notify={notify} />
 
           <SchedulerSection
             bootstrap={bootstrap}

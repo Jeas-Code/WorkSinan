@@ -251,6 +251,37 @@ fn read_text(path: &Path) -> Result<String, String> {
     }
 }
 
+/// 附件正文内联读取的体积上限（10 MB），避免超大文件拖慢派发
+const MAX_INLINE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// 从任务附件中提取可读文本供上下文内联：
+/// - 文本类（md/txt/csv/json/yaml/代码等）直接读取（csv 转为 Markdown 表格）；
+/// - Office 文档（.docx / .xlsx）复用导入解析器提取正文；
+/// - 图片与其它二进制文件返回 None，由上下文与 Prompt 保留绝对路径（Codex 等 CLI 还会透传图片参数）。
+pub(crate) fn extract_attachment_text(path: &Path, kind: &str) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INLINE_ATTACHMENT_BYTES {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "docx" => {
+            let bytes = fs::read(path).ok()?;
+            docx_to_markdown(&bytes).ok()
+        }
+        "xlsx" => {
+            let bytes = fs::read(path).ok()?;
+            xlsx_to_markdown(&bytes).ok()
+        }
+        "csv" => read_text(path).ok().map(|raw| csv_to_markdown(&raw)),
+        _ if kind == "text" => read_text(path).ok(),
+        _ => None,
+    }
+}
+
 pub(super) fn summary_of(body: &str) -> String {
     for line in body.lines() {
         let raw = line.trim();

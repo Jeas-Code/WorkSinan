@@ -1,4 +1,6 @@
+pub mod advisor;
 pub mod attachments;
+pub mod cloud_llm;
 pub mod commands;
 pub mod config;
 pub mod db;
@@ -8,6 +10,7 @@ pub mod mcp;
 pub mod memory;
 pub mod runner;
 pub mod scheduler;
+pub mod task_io;
 pub mod workspace;
 
 use std::collections::HashMap;
@@ -331,6 +334,8 @@ pub fn run() {
             commands::tasks::list_tasks,
             commands::tasks::create_task,
             commands::tasks::create_tasks_from_todos,
+            commands::tasks::export_tasks,
+            commands::tasks::import_tasks,
             commands::tasks::update_task,
             commands::tasks::delete_task,
             commands::tasks::save_task_attachments,
@@ -388,7 +393,28 @@ pub fn run() {
             commands::autonomy::get_project_memory,
             commands::autonomy::save_project_memory,
             commands::system::rotate_webhook_token,
-            commands::analytics::get_task_board
+            commands::analytics::get_task_board,
+            commands::advisor::run_advisor_scan,
+            commands::advisor::trigger_ai_reflection,
+            commands::advisor::list_insights,
+            commands::advisor::resolve_insight,
+            commands::advisor::list_memory_items,
+            commands::advisor::save_memory_item,
+            commands::advisor::confirm_memory_item,
+            commands::advisor::delete_memory_item,
+            commands::advisor::get_user_profile_memory,
+            commands::advisor::save_user_profile_memory,
+            commands::advisor::list_reflection_runs,
+            commands::advisor::recommend_tool,
+            commands::advisor::consolidate_memories,
+            commands::advisor::get_cloud_llm_config,
+            commands::advisor::save_cloud_llm_config,
+            commands::advisor::test_cloud_llm_connection,
+            commands::advisor::run_cloud_reflection,
+            commands::advisor::get_embedding_status,
+            commands::advisor::sync_doc_embeddings,
+            commands::advisor::hybrid_search_documents,
+            commands::advisor::delete_custom_playbook
         ])
         .run(tauri::generate_context!())
         .expect("启动 WorkSinan 失败");

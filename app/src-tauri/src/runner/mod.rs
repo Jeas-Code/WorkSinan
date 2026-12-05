@@ -237,12 +237,13 @@ pub async fn dispatch(
             tool.mode
         ),
     );
-    let prompt = build_prompt(&task, &context_path, &out_dir);
+    let prompt = build_prompt(&task, &context_path, &out_dir, Some(&workspace_root));
     let vars = TemplateVars {
         prompt: prompt.clone(),
         output_dir: out_dir.to_string_lossy().to_string(),
         workspace_root: workspace_root.to_string_lossy().to_string(),
-        context_file: context_file.clone(),
+        // 与配置文档约定保持一致：{context_file} 展开为上下文文件的绝对路径
+        context_file: context_path.to_string_lossy().to_string(),
         task_id: task.id.clone(),
         title: task.title.clone(),
         // 未指定本地目录时回退到产物目录，保证模板里的 {work_dir} 永远指向有效路径
@@ -299,11 +300,17 @@ pub async fn dispatch(
         )?
     };
 
-    let args: Vec<String> = tool
+    let base_args: Vec<String> = tool
         .args_template
         .iter()
         .map(|a| substitute(a, &vars))
         .collect();
+    let args = augment_cli_args(
+        &tool.executable,
+        base_args,
+        &workspace_root,
+        &task.attachments,
+    );
     let mut cmd = build_cli_command(&tool, &args);
     // 指定了本地工作目录时，让 AI 工具直接以该项目为工作根目录，才能按任务读写代码
     cmd.current_dir(&run_dir)
@@ -634,6 +641,35 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 let _ = db::apply_review(&conn, &task_id, true, "自动验收通过");
             } else {
                 let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
+                // 微反思钩子：CLI 非手动中止且耗尽重试后仍失败时，自动沉淀一条待确认的避坑经验
+                if status == "failed" && !aborted {
+                    if let Some(ref reason) = failure_reason {
+                        let first_line = reason
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("执行异常")
+                            .trim();
+                        let clipped: String = first_line.chars().take(120).collect();
+                        let scope_key = db::get_task(&conn, &task_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.work_dir.or_else(|| t.tags.into_iter().next()))
+                            .unwrap_or_default();
+                        let entry = format!(
+                            "任务「{title}」使用 {tool_key} 执行失败（{clipped}），下次执行前需先核对环境或拆小步骤"
+                        );
+                        let _ = db::upsert_memory_item(
+                            &conn,
+                            "workflow",
+                            &scope_key,
+                            "执行失败教训",
+                            &entry,
+                            vec![task_id.clone()],
+                            0.7,
+                            "pending_confirm",
+                        );
+                    }
+                }
             }
         }
         db::evaluate_quota(&conn, &tool_key, &tool).ok()
@@ -760,5 +796,134 @@ pub(crate) fn notify_quota_threshold(
                 check.message
             ),
         );
+    }
+}
+
+/// 派发 CLI 前自动补齐两项防遗漏参数：
+/// 1. 对于支持 `--add-dir` 的 CLI（如 Codex / Claude Code），自动挂载 `{workspace_root}/data`
+///    （包含附件目录 `data/attachments` 与知识库/会议原文），即使老的 tools.yaml 未显式配置也不受跨目录权限阻拦；
+/// 2. 对于 `codex exec`，自动以 `-i <path>` 透传存在的图片附件，让模型直接视觉读取截图。
+pub(crate) fn augment_cli_args(
+    executable: &str,
+    mut args: Vec<String>,
+    workspace_root: &Path,
+    attachments: &[db::Attachment],
+) -> Vec<String> {
+    let data_dir = workspace_root.join("data").to_string_lossy().to_string();
+    let data_dir_norm = data_dir.replace('\\', "/");
+    if let Some(add_dir_idx) = args.iter().position(|a| a == "--add-dir") {
+        let already_granted = args
+            .windows(2)
+            .any(|pair| pair[0] == "--add-dir" && pair[1].replace('\\', "/") == data_dir_norm);
+        if !already_granted {
+            let insert_at = (add_dir_idx + 2).min(args.len());
+            args.insert(insert_at, data_dir);
+            args.insert(insert_at, "--add-dir".to_string());
+        }
+    }
+
+    let exe_stem = Path::new(executable)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if exe_stem == "codex" && args.first().map(String::as_str) == Some("exec") {
+        let image_paths: Vec<String> = attachments
+            .iter()
+            .filter(|att| att.kind == "image")
+            .map(|att| crate::attachments::absolute_path(workspace_root, att))
+            .filter(|path| path.is_file())
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        if !image_paths.is_empty() {
+            let mut insert_at = 1usize;
+            for img in image_paths {
+                let already_passed = args
+                    .windows(2)
+                    .any(|pair| (pair[0] == "-i" || pair[0] == "--image") && pair[1] == img);
+                if !already_passed {
+                    args.insert(insert_at, "-i".to_string());
+                    args.insert(insert_at + 1, img);
+                    insert_at += 2;
+                }
+            }
+        }
+    }
+
+    args
+}
+
+#[cfg(test)]
+mod cli_args_tests {
+    use super::augment_cli_args;
+    use crate::db::Attachment;
+    use std::fs;
+
+    #[test]
+    fn augments_add_dir_for_data_and_passes_images_to_codex_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let att_dir = root.join("data/attachments/t1");
+        fs::create_dir_all(&att_dir).unwrap();
+        let img = att_dir.join("bug.png");
+        fs::write(&img, b"png").unwrap();
+
+        let attachments = vec![
+            Attachment {
+                id: "1".to_string(),
+                name: "bug.png".to_string(),
+                rel_path: "data/attachments/t1/bug.png".to_string(),
+                size: 3,
+                kind: "image".to_string(),
+            },
+            Attachment {
+                id: "2".to_string(),
+                name: "missing.png".to_string(),
+                rel_path: "data/attachments/t1/missing.png".to_string(),
+                size: 3,
+                kind: "image".to_string(),
+            },
+        ];
+
+        let codex_args = augment_cli_args(
+            "codex",
+            vec![
+                "exec".into(),
+                "--add-dir".into(),
+                root.join("outputs/t1").to_string_lossy().to_string(),
+                "prompt".into(),
+            ],
+            root,
+            &attachments,
+        );
+        assert_eq!(codex_args[0], "exec");
+        assert_eq!(codex_args[1], "-i");
+        assert_eq!(codex_args[2], img.to_string_lossy());
+        assert!(
+            codex_args
+                .windows(2)
+                .any(|p| p[0] == "--add-dir" && p[1] == root.join("data").to_string_lossy()),
+            "应自动补齐 --add-dir data: {codex_args:?}"
+        );
+        assert!(
+            !codex_args.iter().any(|a| a.contains("missing.png")),
+            "不存在的图片不应注入 -i"
+        );
+
+        // Claude Code 同样自动补齐 --add-dir data，但不注入 codex 专属的 -i
+        let claude_args = augment_cli_args(
+            "claude",
+            vec![
+                "-p".into(),
+                "prompt".into(),
+                "--add-dir".into(),
+                root.join("outputs/t1").to_string_lossy().to_string(),
+            ],
+            root,
+            &attachments,
+        );
+        assert!(claude_args
+            .windows(2)
+            .any(|p| p[0] == "--add-dir" && p[1] == root.join("data").to_string_lossy()));
+        assert!(!claude_args.iter().any(|a| a == "-i"));
     }
 }

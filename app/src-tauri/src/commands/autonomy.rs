@@ -29,6 +29,7 @@ pub struct TriggerInputDto {
     pub max_retries: Option<i64>,
     pub priority: Option<i64>,
     pub tags: Option<Vec<String>>,
+    pub context_doc_ids: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -51,6 +52,10 @@ pub fn create_trigger(
     let next_run_at = db::compute_next_run(&input.schedule_kind, &input.schedule_value)?;
     let now = db::now_string();
     let tags = db::normalize_tags(&input.tags.unwrap_or_default())?;
+    let mut context_doc_ids = input.context_doc_ids.unwrap_or_default();
+    context_doc_ids.retain(|id| !id.trim().is_empty());
+    context_doc_ids.sort();
+    context_doc_ids.dedup();
     let trigger = Trigger {
         id: uuid::Uuid::new_v4().to_string(),
         name,
@@ -71,6 +76,7 @@ pub fn create_trigger(
         max_retries: input.max_retries.unwrap_or(1).clamp(0, 5),
         priority: input.priority.unwrap_or(0).clamp(0, 2),
         tags,
+        context_doc_ids,
         last_run_at: None,
         next_run_at: Some(next_run_at),
         created_at: now.clone(),
@@ -102,6 +108,10 @@ pub fn update_trigger(
     }
     let next_run_at = db::compute_next_run(&input.schedule_kind, &input.schedule_value)?;
     let tags = db::normalize_tags(&input.tags.unwrap_or_default())?;
+    let mut context_doc_ids = input.context_doc_ids.unwrap_or(existing.context_doc_ids);
+    context_doc_ids.retain(|id| !id.trim().is_empty());
+    context_doc_ids.sort();
+    context_doc_ids.dedup();
     let updated = Trigger {
         id: existing.id,
         name,
@@ -125,6 +135,7 @@ pub fn update_trigger(
             .clamp(0, 5),
         priority: input.priority.unwrap_or(existing.priority).clamp(0, 2),
         tags,
+        context_doc_ids,
         last_run_at: existing.last_run_at,
         next_run_at: Some(next_run_at),
         created_at: existing.created_at,
@@ -171,7 +182,7 @@ pub fn run_trigger_now(
             desc,
             trigger.assigned_tool.clone(),
             trigger.auto_run,
-            Vec::new(),
+            trigger.context_doc_ids.clone(),
         );
         task.work_dir = trigger.work_dir.clone();
         task.verify_cmd = trigger.verify_cmd.clone();
@@ -249,11 +260,12 @@ pub struct PlaybookDto {
     pub name: String,
     pub description: String,
     pub steps: Vec<PlaybookStepDto>,
+    pub custom: bool,
 }
 
 #[tauri::command]
-pub fn list_playbooks() -> Vec<PlaybookDto> {
-    vec![
+pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
+    let mut list = vec![
         PlaybookDto {
             id: "code_fix_pipeline".to_string(),
             name: "代码修复与单测流水线".to_string(),
@@ -274,6 +286,7 @@ pub fn list_playbooks() -> Vec<PlaybookDto> {
                     role: "Diff Review + 交付摘要".to_string(),
                 },
             ],
+            custom: false,
         },
         PlaybookDto {
             id: "deep_research_pipeline".to_string(),
@@ -291,6 +304,7 @@ pub fn list_playbooks() -> Vec<PlaybookDto> {
                     role: "报告交付 + 知识反哺".to_string(),
                 },
             ],
+            custom: false,
         },
         PlaybookDto {
             id: "daily_digest_pipeline".to_string(),
@@ -301,8 +315,30 @@ pub fn list_playbooks() -> Vec<PlaybookDto> {
                 title: "汇总当日变更与会议待办并输出日报".to_string(),
                 role: "自动巡检 + 汇总交付".to_string(),
             }],
+            custom: false,
         },
-    ]
+    ];
+    if let Ok(conn) = state.db.lock() {
+        if let Ok(customs) = db::list_custom_playbooks(&conn) {
+            for pb in customs {
+                list.push(PlaybookDto {
+                    id: pb.id,
+                    name: pb.name,
+                    description: pb.description,
+                    steps: pb
+                        .steps
+                        .into_iter()
+                        .map(|s| PlaybookStepDto {
+                            title: s.title,
+                            role: s.role,
+                        })
+                        .collect(),
+                    custom: true,
+                });
+            }
+        }
+    }
+    list
 }
 
 #[derive(Deserialize)]
@@ -428,7 +464,51 @@ pub fn run_playbook(
             t1.tags = vec!["日报".to_string()];
             created.push(t1);
         }
-        other => return Err(format!("未知 Playbook 模板: {other}")),
+        other => {
+            let custom_pb = {
+                let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+                db::get_custom_playbook(&conn, other)?
+            }
+            .ok_or_else(|| format!("未知 Playbook 模板: {other}"))?;
+            let total = custom_pb.steps.len().max(1);
+            let mut prev_id: Option<String> = None;
+            for (idx, step) in custom_pb.steps.iter().enumerate() {
+                let step_title = if step.title.contains("{topic}") {
+                    step.title.replace("{topic}", topic)
+                } else {
+                    format!("[{}/{} {}] {topic}", idx + 1, total, step.title)
+                };
+                let desc = if step.prompt_template.trim().is_empty() {
+                    format!(
+                        "围绕「{topic}」完成阶段「{}」（{}），将结论写入 RESULT.md。",
+                        step.title, step.role
+                    )
+                } else {
+                    step.prompt_template.replace("{topic}", topic)
+                };
+                let mut t = Task::new(
+                    step_title,
+                    desc,
+                    assigned_tool.clone(),
+                    auto_run,
+                    Vec::new(),
+                );
+                t.work_dir = work_dir.clone();
+                if let Some(pid) = prev_id.clone() {
+                    t.depends_on = vec![pid];
+                }
+                if idx + 1 == total {
+                    t.verify_cmd = verify_cmd.clone();
+                }
+                t.auto_approve = step.auto_approve;
+                t.priority = 1;
+                let mut tags = vec!["流水线".to_string()];
+                tags.extend(custom_pb.tags.clone());
+                t.tags = db::normalize_tags(&tags).unwrap_or_else(|_| vec!["流水线".to_string()]);
+                prev_id = Some(t.id.clone());
+                created.push(t);
+            }
+        }
     }
 
     {

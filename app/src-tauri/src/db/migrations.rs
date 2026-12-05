@@ -18,10 +18,13 @@ const MIGRATIONS: &[Migration] = &[
     (7, migrate_documents_fts),
     (8, migrate_task_autonomy),
     (9, migrate_triggers_and_clarification),
+    (10, migrate_trigger_context_docs),
+    (11, migrate_self_evolution),
+    (12, migrate_embeddings_and_playbooks),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 9;
+pub const LATEST_VERSION: i64 = 12;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -414,6 +417,104 @@ fn migrate_triggers_and_clarification(conn: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(|e| format!("创建定时触发器表失败: {e}"))
+}
+
+/// v10：定时触发器支持绑定关联知识库 / 会议文档 ID 清单
+fn migrate_trigger_context_docs(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "triggers", "context_doc_ids", "TEXT DEFAULT '[]'")
+}
+
+/// v11：自我进化闭环三表（分层记忆 memory_items、主动建议 proactive_insights、复盘游标 reflection_runs）
+fn migrate_self_evolution(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS memory_items (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL DEFAULT 'workflow'
+                CHECK(scope IN ('user_profile','project','workflow','tool_routing')),
+            scope_key TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '经验',
+            content TEXT NOT NULL,
+            evidence_refs TEXT NOT NULL DEFAULT '[]',
+            confidence REAL NOT NULL DEFAULT 0.7,
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active','pending_confirm','archived')),
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_items_scope
+            ON memory_items(scope, scope_key, status);
+        CREATE INDEX IF NOT EXISTS idx_memory_items_status
+            ON memory_items(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS proactive_insights (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'task_optimize',
+            severity TEXT NOT NULL DEFAULT 'info'
+                CHECK(severity IN ('info','warn','high')),
+            title TEXT NOT NULL,
+            rationale TEXT NOT NULL DEFAULT '',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            action_type TEXT NOT NULL DEFAULT 'none',
+            action_payload TEXT NOT NULL DEFAULT '{}',
+            fingerprint TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'new'
+                CHECK(status IN ('new','accepted','dismissed','snoozed')),
+            user_feedback TEXT,
+            created_at DATETIME NOT NULL,
+            resolved_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_insights_status
+            ON proactive_insights(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_insights_fingerprint
+            ON proactive_insights(fingerprint, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS reflection_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            cursor_at DATETIME NOT NULL,
+            tokens_used INTEGER NOT NULL DEFAULT 0,
+            insights_created INTEGER NOT NULL DEFAULT 0,
+            memories_updated INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'done',
+            summary TEXT NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_reflection_runs_kind
+            ON reflection_runs(kind, id DESC);
+        "#,
+    )
+    .map_err(|e| format!("创建自我进化表失败: {e}"))
+}
+
+/// v12：云端语义向量缓存表（doc_embeddings）与自定义 Playbook 模板表（custom_playbooks）
+fn migrate_embeddings_and_playbooks(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS doc_embeddings (
+            doc_id TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            vector_blob BLOB NOT NULL,
+            dims INTEGER NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_doc_embeddings_model
+            ON doc_embeddings(model);
+
+        CREATE TABLE IF NOT EXISTS custom_playbooks (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            steps_json TEXT NOT NULL DEFAULT '[]',
+            tags TEXT NOT NULL DEFAULT '[]',
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        "#,
+    )
+    .map_err(|e| format!("创建向量与自定义 Playbook 表失败: {e}"))
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{self, Task};
-use crate::{attachments, logging, runner, workspace, AppSink, AppState};
+use crate::{attachments, logging, runner, task_io, workspace, AppSink, AppState};
 
 use super::{resolve_task_output, task_root, NewTaskDto};
 
@@ -441,6 +442,25 @@ pub fn review_task(
             return Err(format!("任务状态为 {}，当前不可审核", task.status));
         }
         db::apply_review(&conn, &id, approved, &note)?;
+        // 微反思钩子：任务被审核打回且写有具体原因时，自动沉淀一条待确认的避坑经验
+        if !approved && !note.is_empty() {
+            let scope_key = task
+                .work_dir
+                .clone()
+                .or_else(|| task.tags.first().cloned())
+                .unwrap_or_default();
+            let entry = format!("任务「{}」审核打回教训：{}", task.title, note);
+            let _ = db::upsert_memory_item(
+                &conn,
+                "workflow",
+                &scope_key,
+                "审核打回教训",
+                &entry,
+                vec![task.id.clone()],
+                0.75,
+                "pending_confirm",
+            );
+        }
         let task = resolve_task_output(task);
         let dir = runner::artifact_dir(&root, &task);
         let _ = fs::create_dir_all(&dir);
@@ -529,4 +549,68 @@ pub fn get_task_log(state: State<'_, AppState>, id: String) -> Result<String, St
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
     Ok(runner::read_task_log(&root, &resolve_task_output(task)))
+}
+
+/// 导出待办任务到本地文件（支持 JSON / CSV / Markdown）
+#[tauri::command]
+pub fn export_tasks(
+    state: State<'_, AppState>,
+    path: String,
+    format: Option<String>,
+    keyword: Option<String>,
+    status: Option<String>,
+    work_dir: Option<String>,
+) -> Result<task_io::TaskExportResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请先选择导出文件路径".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    let fmt = task_io::TaskExportFormat::from_hint(format.as_deref(), &target)?;
+    let tasks = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_tasks_for_export(
+            &conn,
+            keyword.as_deref(),
+            status.as_deref(),
+            work_dir.as_deref(),
+        )?
+    };
+    task_io::export_tasks_to_file(&tasks, &target, fmt)
+}
+
+/// 从本地文件批量导入待办任务（支持 JSON / CSV / Markdown）
+#[tauri::command]
+pub fn import_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    options: Option<task_io::TaskImportOptions>,
+) -> Result<task_io::TaskImportResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请先选择要导入的文件".to_string());
+    }
+    let available_tools: HashSet<String> = {
+        let bundle = state
+            .config
+            .read()
+            .map_err(|_| "读取配置失败".to_string())?;
+        bundle.tools.tools.keys().cloned().collect()
+    };
+    let opts = options.unwrap_or_default();
+    let (result, has_tags) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        task_io::import_tasks_from_file(&conn, &PathBuf::from(trimmed), &available_tools, &opts)?
+    };
+    if result.imported > 0 {
+        let _ = app.emit(
+            "tasks-changed",
+            json!({ "reason": "imported", "count": result.imported }),
+        );
+        if has_tags {
+            let _ = app.emit("tags-changed", json!({ "reason": "imported" }));
+        }
+    }
+    Ok(result)
 }

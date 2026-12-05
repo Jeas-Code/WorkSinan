@@ -1,34 +1,53 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AdvisorScanResult,
   ArtifactListing,
   AttachmentInput,
   Bootstrap,
+  CloudLlmConfig,
+  CloudLlmTestResult,
+  CloudReflectionResult,
   DailyDigest,
   DocumentHit,
   DocumentItem,
   DocumentVersion,
+  EmbeddingIndexStatus,
+  EmbeddingSyncResult,
+  ExecuteInsightResult,
   ImportResult,
   McpClient,
   McpSnippet,
   McpStatus,
+  MemoryConsolidateResult,
+  MemoryItem,
   NewTaskInput,
   PlaybookItem,
+  ProactiveInsight,
   ProjectMemory,
   QuotaLog,
+  ReflectionRun,
   RunPlaybookInput,
+  SaveCloudLlmInput,
+  SaveMemoryInput,
   SchedulerStatus,
   TagInfo,
   TaskBoardData,
   TaskBoardFilter,
+  TaskExportFormat,
+  TaskExportResult,
+  TaskImportOptions,
+  TaskImportResult,
   TaskItem,
   TaskPage,
   TaskRun,
   ToolProbe,
   ToolQuota,
+  ToolRecommendation,
   TodoItem,
   TrashItem,
   TriggerInput,
   TriggerItem,
+  UserProfileMemory,
 } from "./types";
 
 export interface TaskQuery {
@@ -86,6 +105,25 @@ export const api = {
   createTask: (input: NewTaskInput) => invoke<TaskItem>("create_task", { input }),
   createTasksFromTodos: (inputs: NewTaskInput[]) =>
     invoke<TaskItem[]>("create_tasks_from_todos", { inputs }),
+  exportTasks: (params: {
+    path: string;
+    format: TaskExportFormat;
+    keyword?: string;
+    status?: string;
+    workDir?: string;
+  }) =>
+    invoke<TaskExportResult>("export_tasks", {
+      path: params.path,
+      format: params.format,
+      keyword: params.keyword ?? null,
+      status: params.status ?? null,
+      workDir: params.workDir ?? null,
+    }),
+  importTasks: (path: string, options?: TaskImportOptions) =>
+    invoke<TaskImportResult>("import_tasks", {
+      path,
+      options: options ?? null,
+    }),
   updateTask: (id: string, input: NewTaskInput) =>
     invoke<TaskItem>("update_task", { id, input }),
   /** 追加任务附件（图片 / 文件），返回带最新附件清单的任务 */
@@ -197,4 +235,68 @@ export const api = {
     invoke<ProjectMemory>("save_project_memory", { workDir, content }),
   getTaskBoard: (filter?: TaskBoardFilter) =>
     invoke<TaskBoardData>("get_task_board", { filter: filter ?? null }),
+
+  runAdvisorScan: () => invoke<AdvisorScanResult>("run_advisor_scan"),
+  triggerAiReflection: (assignedTool?: string | null) =>
+    invoke<TaskItem>("trigger_ai_reflection", { assignedTool: assignedTool ?? null }),
+  listInsights: (status?: string | null, limit?: number) =>
+    invoke<ProactiveInsight[]>("list_insights", {
+      status: status ?? null,
+      limit: limit ?? null,
+    }),
+  resolveInsight: (
+    id: string,
+    action: "accept" | "dismiss" | "snooze",
+    feedback?: string | null,
+  ) =>
+    invoke<ExecuteInsightResult>("resolve_insight", {
+      id,
+      action,
+      feedback: feedback ?? null,
+    }),
+  listMemoryItems: (scope?: string | null, status?: string | null, limit?: number) =>
+    invoke<MemoryItem[]>("list_memory_items", {
+      scope: scope ?? null,
+      status: status ?? null,
+      limit: limit ?? null,
+    }),
+  saveMemoryItem: (input: SaveMemoryInput) =>
+    invoke<MemoryItem>("save_memory_item", { input }),
+  confirmMemoryItem: (id: string) =>
+    invoke<MemoryItem>("confirm_memory_item", { id }),
+  deleteMemoryItem: (id: string) =>
+    invoke<void>("delete_memory_item", { id }),
+  getUserProfileMemory: () =>
+    invoke<UserProfileMemory>("get_user_profile_memory"),
+  saveUserProfileMemory: (content: string) =>
+    invoke<UserProfileMemory>("save_user_profile_memory", { content }),
+  listReflectionRuns: (limit?: number) =>
+    invoke<ReflectionRun[]>("list_reflection_runs", { limit: limit ?? null }),
+  recommendTool: (workDir?: string | null, tags?: string[]) =>
+    invoke<ToolRecommendation | null>("recommend_tool", {
+      workDir: workDir ?? null,
+      tags: tags ?? null,
+    }),
+  consolidateMemories: () =>
+    invoke<MemoryConsolidateResult>("consolidate_memories"),
+
+  getCloudLlmConfig: () => invoke<CloudLlmConfig>("get_cloud_llm_config"),
+  saveCloudLlmConfig: (input: SaveCloudLlmInput) =>
+    invoke<CloudLlmConfig>("save_cloud_llm_config", { input }),
+  testCloudLlmConnection: () =>
+    invoke<CloudLlmTestResult>("test_cloud_llm_connection"),
+  runCloudReflection: () =>
+    invoke<CloudReflectionResult>("run_cloud_reflection"),
+  getEmbeddingStatus: () =>
+    invoke<EmbeddingIndexStatus>("get_embedding_status"),
+  syncDocEmbeddings: () =>
+    invoke<EmbeddingSyncResult>("sync_doc_embeddings"),
+  hybridSearchDocuments: (keyword: string, docType?: string, limit?: number) =>
+    invoke<DocumentHit[]>("hybrid_search_documents", {
+      keyword,
+      docType: docType ?? null,
+      limit: limit ?? null,
+    }),
+  deleteCustomPlaybook: (id: string) =>
+    invoke<void>("delete_custom_playbook", { id }),
 };

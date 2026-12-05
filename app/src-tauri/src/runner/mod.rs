@@ -31,9 +31,12 @@ pub use usage::{
     UsageParser,
 };
 
-use context::{append_log, build_prompt, context_file_name, substitute, TemplateVars};
+pub(crate) use context::{
+    append_log, build_prompt, context_file_name, format_employee_context_section, substitute,
+    TemplateVars,
+};
 use desktop::{launch_desktop, release_desktop_slot, DesktopLaunchCtx};
-use process::{build_cli_command, kill_pid};
+pub(crate) use process::{build_cli_command, kill_pid};
 use usage::{estimate_progress, parse_progress, publish_progress};
 
 /// 后端向前端/系统推送事件的抽象，便于桌面端与命令行自检共用同一套执行器

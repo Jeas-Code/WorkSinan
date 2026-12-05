@@ -120,6 +120,12 @@ export interface TaskItem {
   clarificationQuestion?: string | null;
   /** 用户对澄清问题的最新回复 */
   clarificationAnswer?: string | null;
+  /** 指派的数字员工 ID */
+  employeeId?: string | null;
+  /** 由聊天群组发起时的来源群组 ID */
+  sourceGroupId?: string | null;
+  /** 由聊天群组发起时的来源消息 ID */
+  sourceMessageId?: string | null;
   outputDir?: string | null;
   progress: number;
   reviewNote?: string | null;
@@ -225,6 +231,7 @@ export interface NewTaskInput {
   verifyCmd?: string | null;
   autoApprove?: boolean;
   maxRetries?: number;
+  employeeId?: string | null;
 }
 
 export type TaskExportFormat = "json" | "csv" | "markdown";
@@ -676,4 +683,160 @@ export interface EmbeddingSyncResult {
   totalIndexed: number;
   totalDocs: number;
   model: string;
+}
+
+export type EmployeeRuntimeMode = "cli_agent" | "cloud_llm";
+export type EmployeePermissionLevel = "readonly" | "workspace" | "full_local";
+
+export interface EmployeeSkill {
+  name: string;
+  description: string;
+  instructions: string;
+}
+
+export interface DigitalEmployee {
+  id: string;
+  name: string;
+  handle: string;
+  role: string;
+  avatarColor: string;
+  bio: string;
+  personaPrompt: string;
+  skills: EmployeeSkill[];
+  runtimeMode: EmployeeRuntimeMode | string;
+  toolKey?: string | null;
+  defaultWorkDir?: string | null;
+  defaultVerifyCmd?: string | null;
+  permissionLevel: EmployeePermissionLevel | string;
+  allowedMcpTools: string[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmployeeInput {
+  name: string;
+  handle: string;
+  role?: string;
+  avatarColor?: string;
+  bio?: string;
+  personaPrompt?: string;
+  skills?: EmployeeSkill[];
+  runtimeMode?: EmployeeRuntimeMode;
+  toolKey?: string | null;
+  defaultWorkDir?: string | null;
+  defaultVerifyCmd?: string | null;
+  permissionLevel?: EmployeePermissionLevel;
+  allowedMcpTools?: string[];
+  enabled?: boolean;
+}
+
+export interface ChatGroup {
+  id: string;
+  name: string;
+  description: string;
+  defaultWorkDir?: string | null;
+  memberIds: string[];
+  pinned: boolean;
+  contextMessageLimit: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatGroupInput {
+  name: string;
+  description?: string;
+  defaultWorkDir?: string | null;
+  memberIds?: string[];
+  pinned?: boolean;
+  contextMessageLimit?: number;
+}
+
+export interface ChatToolCallLog {
+  tool: string;
+  summary: string;
+  status: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  groupId: string;
+  senderType: "user" | "employee" | "system" | string;
+  senderId: string;
+  content: string;
+  mentions: string[];
+  replyToId?: string | null;
+  linkedTaskIds: string[];
+  toolCallsLog: ChatToolCallLog[];
+  status: "done" | "streaming" | "running" | "failed" | "cancelled" | string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SendChatMessageResult {
+  userMessage: ChatMessage;
+  triggeredEmployeeIds: string[];
+}
+
+export type WatchFolderDocType = "knowledge" | "meeting" | "auto";
+
+export interface WatchFolder {
+  id: string;
+  name: string;
+  path: string;
+  enabled: boolean;
+  recursive: boolean;
+  targetDocType: WatchFolderDocType | string;
+  targetSubdir: string;
+  autoTags: string[];
+  extensions: string[];
+  importExisting: boolean;
+  lastSyncAt?: string | null;
+  lastError?: string | null;
+  importedCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WatchFolderInput {
+  name: string;
+  path: string;
+  enabled?: boolean;
+  recursive?: boolean;
+  targetDocType?: WatchFolderDocType;
+  targetSubdir?: string;
+  autoTags?: string[];
+  extensions?: string[];
+  importExisting?: boolean;
+}
+
+export interface WatchFolderRecord {
+  id: number;
+  folderId: string;
+  sourcePath: string;
+  fileSize: number;
+  mtimeSecs: number;
+  contentHash: string;
+  targetRelPath?: string | null;
+  status: "imported" | "updated" | "dedup_skipped" | "failed" | string;
+  note: string;
+  syncedAt: string;
+}
+
+export interface WatchScanResult {
+  folderId: string;
+  scanned: number;
+  imported: number;
+  updated: number;
+  dedupSkipped: number;
+  failed: number;
+}
+
+export interface DetectedWatchDir {
+  kind: "wechat" | "feishu" | string;
+  name: string;
+  path: string;
+  suggestedSubdir: string;
+  suggestedTags: string[];
+  hint: string;
 }

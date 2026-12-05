@@ -244,6 +244,17 @@ pub async fn set_workspace(
         state.config.clone(),
         state.watcher.clone(),
     )?;
+    if let Err(e) = crate::watch_folders::reload_external_watchers(
+        app.clone(),
+        state.db.clone(),
+        state.config.clone(),
+        state.ext_watcher.clone(),
+    ) {
+        crate::logging::append_app_log(
+            &new_root,
+            &format!("[watch-folders] 切换工作区后重载外部监听器失败: {e}"),
+        );
+    }
     restart_mcp(&app, &state).await?;
     let _ = app.emit(
         "workspace-changed",

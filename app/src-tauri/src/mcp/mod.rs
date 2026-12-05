@@ -22,6 +22,24 @@ use crate::runner::{EventSink, RunningProc};
 
 use self::protocol::{process_message, rpc_error};
 
+pub(crate) use self::protocol::openai_tool_definitions;
+
+/// 进程内直接执行 MCP 工具并返回 `(文本结果, 是否错误)`，供云端模型 Function Calling 复用
+pub(crate) async fn execute_tool_in_process(
+    state: &Arc<McpShared>,
+    name: &str,
+    arguments: &Value,
+) -> (String, bool) {
+    let res = tools::call_tool(state, name, arguments).await;
+    let is_error = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
+    let text = res
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    (text, is_error)
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatus {

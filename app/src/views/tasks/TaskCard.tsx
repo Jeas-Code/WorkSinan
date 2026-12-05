@@ -1,5 +1,6 @@
 import { memo } from "react";
 import {
+  Bot,
   CheckCheck,
   ClipboardCopy,
   FolderOpen,
@@ -16,7 +17,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import type { TaskItem } from "../../lib/types";
+import type { DigitalEmployee, TaskItem } from "../../lib/types";
 import { cn, TASK_STATUS_META } from "../../lib/utils";
 import { ProgressBar } from "../../components/ui";
 import { progressStage, workDirLabel } from "./helpers";
@@ -27,6 +28,7 @@ interface Props {
   task: TaskItem;
   toolName: string;
   toolMode?: string;
+  employee?: DigitalEmployee;
   busy: boolean;
   onDispatch: (task: TaskItem) => void;
   onAbort: (task: TaskItem) => void;
@@ -44,6 +46,7 @@ export const TaskCard = memo(function TaskCard({
   task,
   toolName,
   toolMode,
+  employee,
   busy,
   onDispatch,
   onAbort,
@@ -74,6 +77,20 @@ export const TaskCard = memo(function TaskCard({
             >
               {meta.label}
             </span>
+            {employee ? (
+              <span
+                title={
+                  employee.role
+                    ? `${employee.name}（@${employee.handle}）· ${employee.role}`
+                    : `${employee.name}（@${employee.handle}）`
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 ring-1 ring-inset ring-violet-200"
+              >
+                <Bot size={10} className="shrink-0" />
+                <span>{employee.name}</span>
+                <span className="font-mono text-violet-500">@{employee.handle}</span>
+              </span>
+            ) : null}
             {task.autoRun ? (
               <span className="rounded-md bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 ring-1 ring-inset ring-teal-200">
                 主动执行

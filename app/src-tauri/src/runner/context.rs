@@ -618,6 +618,47 @@ pub(crate) fn substitute(template: &str, vars: &TemplateVars) -> String {
         .replace("{work_dir}", &vars.work_dir)
 }
 
+/// 将指派的数字员工人设、技能 SOP 与权限级别格式化为上下文段落
+pub(crate) fn format_employee_context_section(emp: &db::DigitalEmployee) -> String {
+    let mut out = String::new();
+    out.push_str("\n## 指派数字员工人设与技能\n\n");
+    if emp.role.trim().is_empty() {
+        out.push_str(&format!("- 身份: {}（@{}）\n", emp.name, emp.handle));
+    } else {
+        out.push_str(&format!(
+            "- 身份: {}（@{}） · {}\n",
+            emp.name, emp.handle, emp.role
+        ));
+    }
+    let perm_label = match emp.permission_level.as_str() {
+        "readonly" => "只读分析（仅检索与审查，禁止直接改动项目文件）",
+        "workspace" => {
+            "工作区权限（可操作 WorkSinan 知识库、会议纪要与任务，不直接改动外部项目代码）"
+        }
+        _ => "完整本地权限（可读写本地项目目录、执行测试命令并调用 WorkSinan MCP）",
+    };
+    out.push_str(&format!("- 权限边界: {perm_label}\n"));
+    if !emp.persona_prompt.trim().is_empty() {
+        out.push_str("\n### 角色人设与行为准则\n\n");
+        out.push_str(emp.persona_prompt.trim());
+        out.push('\n');
+    }
+    if !emp.skills.is_empty() {
+        out.push_str("\n### 技能与执行 SOP\n\n");
+        for skill in &emp.skills {
+            out.push_str(&format!("- **{}**", skill.name));
+            if !skill.description.trim().is_empty() {
+                out.push_str(&format!("：{}", skill.description.trim()));
+            }
+            out.push('\n');
+            if !skill.instructions.trim().is_empty() {
+                out.push_str(&format!("  - 执行要求：{}\n", skill.instructions.trim()));
+            }
+        }
+    }
+    out
+}
+
 /// 创建产物目录并向其中写入上下文文件（默认开启 FTS5 自动召回最多 3 篇相关文档）
 pub fn prepare_context(
     workspace_root: &Path,
@@ -647,6 +688,17 @@ pub fn prepare_context_with_limit(
         auto_context_limit,
     ));
     let mut context = build_context_content(task, &docs, Some(workspace_root));
+    // 若任务指派了数字员工，自动注入其人设、技能 SOP 与权限边界
+    if let Some(emp_id) = task
+        .employee_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(Some(emp)) = db::get_employee(conn, emp_id) {
+            context.push_str(&format_employee_context_section(&emp));
+        }
+    }
     // 注入与当前任务高度相关的结构化工作流/避坑记忆（最多 3 条）
     let mut terms: Vec<String> = task.tags.clone();
     terms.push(task.title.clone());
@@ -691,6 +743,9 @@ mod tests {
             retry_count: 0,
             clarification_question: None,
             clarification_answer: None,
+            employee_id: None,
+            source_group_id: None,
+            source_message_id: None,
             output_dir: Some(output_dir.to_string_lossy().to_string()),
             progress: 100,
             review_note: None,
@@ -1104,5 +1159,25 @@ mod tests {
         let context = build_context_content(&task, &[], Some(ws.path()));
         assert!(context.contains("## 项目长期记忆（MEMORY.md）"));
         assert!(context.contains("cargo clippy -- -D warnings"));
+    }
+
+    #[test]
+    fn prepare_context_injects_assigned_digital_employee_persona_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::init(&root.join("data/test.db")).unwrap();
+        let seeded = crate::db::seed_default_employees(&conn, true).unwrap();
+        let jase = seeded.iter().find(|e| e.handle == "Jase").unwrap();
+
+        let mut task = sample_task(root.join("outputs/emp-task"));
+        task.id = "emp-task".to_string();
+        task.employee_id = Some(jase.id.clone());
+
+        let (_out, ctx_path) =
+            super::prepare_context_with_limit(root, &conn, &task, "AGENTS.md", 0).unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(content.contains("## 指派数字员工人设与技能"));
+        assert!(content.contains("Jase（@Jase）"));
+        assert!(content.contains("软件开发与重构"));
     }
 }

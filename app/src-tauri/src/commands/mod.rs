@@ -1,10 +1,13 @@
 pub mod advisor;
 pub mod analytics;
 pub mod autonomy;
+pub mod chat;
 pub mod docs;
+pub mod employees;
 pub mod monitor;
 pub mod system;
 pub mod tasks;
+pub mod watch_folders;
 
 use std::path::{Path, PathBuf};
 
@@ -129,6 +132,7 @@ pub struct NewTaskDto {
     pub verify_cmd: Option<String>,
     pub auto_approve: Option<bool>,
     pub max_retries: Option<i64>,
+    pub employee_id: Option<String>,
 }
 
 // ------------------------------------------------------------------ 辅助

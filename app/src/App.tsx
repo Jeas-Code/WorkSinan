@@ -3,11 +3,13 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  Bot,
   CalendarDays,
   CheckCircle2,
   Info,
   LayoutDashboard,
   Loader2,
+  MessageSquare,
   Settings2,
   XCircle,
 } from "lucide-react";
@@ -19,12 +21,22 @@ import { ConfirmProvider } from "./components/ConfirmProvider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import TasksView from "./views/TasksView";
 import BoardView from "./views/BoardView";
+import ChatGroupsView from "./views/ChatGroupsView";
+import EmployeesView from "./views/EmployeesView";
 import KnowledgeView from "./views/KnowledgeView";
 import MeetingsView from "./views/MeetingsView";
 import MonitorView from "./views/MonitorView";
 import SettingsView from "./views/SettingsView";
 
-type ViewKey = "tasks" | "board" | "knowledge" | "meetings" | "monitor" | "settings";
+type ViewKey =
+  | "tasks"
+  | "board"
+  | "chat"
+  | "employees"
+  | "knowledge"
+  | "meetings"
+  | "monitor"
+  | "settings";
 
 interface Toast {
   id: number;
@@ -39,6 +51,8 @@ const NAV_ITEMS: Array<{
 }> = [
   { key: "tasks", label: "任务工作台", icon: LayoutDashboard },
   { key: "board", label: "任务看板", icon: BarChart3 },
+  { key: "chat", label: "聊天群组", icon: MessageSquare },
+  { key: "employees", label: "数字员工", icon: Bot },
   { key: "knowledge", label: "知识库", icon: BookOpen },
   { key: "meetings", label: "会议中心", icon: CalendarDays },
   { key: "monitor", label: "额度与工具监控", icon: Activity },
@@ -229,6 +243,15 @@ export default function App() {
           )}
           {view === "board" && (
             <BoardView bootstrap={bootstrap} notify={notify} />
+          )}
+          {view === "chat" && (
+            <ChatGroupsView
+              notify={notify}
+              onNavigateToTasks={() => setView("tasks")}
+            />
+          )}
+          {view === "employees" && (
+            <EmployeesView bootstrap={bootstrap} notify={notify} />
           )}
           {view === "knowledge" && (
             <KnowledgeView bootstrap={bootstrap} notify={notify} />

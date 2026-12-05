@@ -249,6 +249,34 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
         },
+        "import_workspace_docs" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match import_workspace_docs_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "list_workspace_docs" => match list_workspace_docs_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "list_tasks" => match list_tasks_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "post_task_review_note" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match post_task_review_note_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
         _ => tool_error(format!("未知工具: {name}")),
     }
 }
@@ -1075,6 +1103,377 @@ fn get_task_result_impl(
     Ok(payload)
 }
 
+fn import_workspace_docs_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let doc_type = arguments
+        .get("doc_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if doc_type != "knowledge" && doc_type != "meeting" {
+        return Err("doc_type 必须是 knowledge 或 meeting".to_string());
+    }
+
+    let mut paths: Vec<String> = arguments
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(single) = arguments
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !paths.iter().any(|p| p == single) {
+            paths.push(single.to_string());
+        }
+    }
+    if paths.is_empty() {
+        return Err("缺少 paths（或 path）参数：请提供至少一个本地文件或目录绝对路径".to_string());
+    }
+
+    let tags: Vec<String> = arguments
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let result = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        crate::import::import_documents(&conn, root, doc_type, &paths, &tags)?
+    };
+
+    if !result.imported.is_empty() {
+        let label = if doc_type == "meeting" {
+            "会议中心"
+        } else {
+            "知识库"
+        };
+        state.sink.notify(
+            &format!("MCP 已批量导入{label}"),
+            &format!(
+                "成功导入 {} 篇，跳过 {} 项",
+                result.imported.len(),
+                result.skipped.len()
+            ),
+        );
+    }
+
+    let imported_items: Vec<Value> = result
+        .imported
+        .iter()
+        .map(|doc| {
+            json!({
+                "id": doc.id,
+                "title": doc.title,
+                "relPath": doc.rel_path,
+                "tags": doc.tags
+            })
+        })
+        .collect();
+    let skipped_preview: Vec<Value> = result
+        .skipped
+        .iter()
+        .take(20)
+        .map(|item| json!({ "path": item.path, "reason": item.reason }))
+        .collect();
+
+    Ok(json!({
+        "docType": doc_type,
+        "scanned": result.scanned,
+        "importedCount": result.imported.len(),
+        "skippedCount": result.skipped.len(),
+        "imported": imported_items,
+        "skipped": skipped_preview,
+        "targetDir": result.target_dir
+    }))
+}
+
+fn list_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let doc_type = arguments
+        .get("doc_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(kind) = doc_type {
+        if kind != "knowledge" && kind != "meeting" {
+            return Err("doc_type 仅支持 knowledge 或 meeting".to_string());
+        }
+    }
+    let tag_filter = arguments
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let updated_after = arguments
+        .get("updated_after")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = arguments
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+
+    let docs = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_documents(&conn, doc_type)?
+    };
+
+    let filtered: Vec<_> = docs
+        .into_iter()
+        .filter(|doc| {
+            if let Some(ref tag) = tag_filter {
+                let matched = doc
+                    .tags
+                    .split(',')
+                    .map(|t| t.trim().to_lowercase())
+                    .any(|t| t == *tag);
+                if !matched {
+                    return false;
+                }
+            }
+            if let Some(after) = updated_after {
+                if doc.updated_at.as_str() < after {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total = filtered.len();
+    let items: Vec<Value> = filtered
+        .into_iter()
+        .take(limit)
+        .map(|doc| {
+            json!({
+                "id": doc.id,
+                "docType": doc.doc_type,
+                "title": doc.title,
+                "relPath": doc.rel_path,
+                "tags": doc.tags,
+                "summary": doc.summary,
+                "updatedAt": doc.updated_at
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "total": total,
+        "returned": items.len(),
+        "docs": items
+    }))
+}
+
+fn list_tasks_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let status = arguments
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    if let Some(st) = status {
+        if !matches!(
+            st,
+            "todo" | "running" | "waiting_review" | "done" | "failed" | "closed"
+        ) {
+            return Err(format!("不支持的任务状态筛选: {st}"));
+        }
+    }
+    let keyword = arguments
+        .get("keyword")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let work_dir = arguments
+        .get("work_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let employee_id_arg = arguments
+        .get("employee_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let employee_handle_arg = arguments
+        .get("employee_handle")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let limit = arguments
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(30)
+        .clamp(1, 200);
+    let offset = arguments
+        .get("offset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let resolved_employee_id = match (employee_id_arg, employee_handle_arg) {
+        (Some(id), _) => Some(id),
+        (None, Some(handle)) => {
+            let emp = db::get_employee_by_handle(&conn, &handle)?
+                .ok_or_else(|| format!("未找到 @ 标识为「{handle}」的数字员工"))?;
+            Some(emp.id)
+        }
+        (None, None) => None,
+    };
+
+    let (total, status_counts, tasks) = if let Some(ref emp_id) = resolved_employee_id {
+        let page = db::search_tasks(&conn, keyword, status, work_dir, db::TASK_PAGE_MAX, 0)?;
+        let matched: Vec<_> = page
+            .items
+            .into_iter()
+            .filter(|t| t.employee_id.as_deref() == Some(emp_id.as_str()))
+            .collect();
+        let total = matched.len() as i64;
+        let paged: Vec<_> = matched
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect();
+        (total, page.status_counts, paged)
+    } else {
+        let page = db::search_tasks(&conn, keyword, status, work_dir, limit, offset)?;
+        (page.total, page.status_counts, page.items)
+    };
+
+    Ok(json!({
+        "total": total,
+        "returned": tasks.len(),
+        "statusCounts": status_counts,
+        "tasks": tasks
+    }))
+}
+
+fn post_task_review_note_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let task_id = require_task_id(arguments)?;
+    let raw_note = arguments
+        .get("note")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if raw_note.is_empty() {
+        return Err("缺少 note 参数（请填写审查与测试结论）".to_string());
+    }
+    let decision = arguments
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("comment_only");
+    if !matches!(decision, "comment_only" | "approve" | "reject") {
+        return Err("decision 仅支持 comment_only / approve / reject".to_string());
+    }
+    let reviewer = arguments
+        .get("reviewer")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let formatted_note = match reviewer {
+        Some(name) => format!("[{name}] {raw_note}"),
+        None => raw_note.to_string(),
+    };
+
+    let (task, new_status, new_progress) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task =
+            db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        match decision {
+            "approve" => {
+                if task.status != "waiting_review" {
+                    return Err(format!(
+                        "任务状态为 {}，仅 waiting_review 状态可执行 approve",
+                        task.status
+                    ));
+                }
+                db::apply_review(&conn, &task_id, true, &formatted_note)?;
+                (task, "done".to_string(), 100i64)
+            }
+            "reject" => {
+                if task.status != "waiting_review" {
+                    return Err(format!(
+                        "任务状态为 {}，仅 waiting_review 状态可执行 reject",
+                        task.status
+                    ));
+                }
+                db::apply_review(&conn, &task_id, false, &formatted_note)?;
+                (task, "todo".to_string(), 0i64)
+            }
+            _ => {
+                db::set_task_review_note(&conn, &task_id, &formatted_note)?;
+                let st = task.status.clone();
+                let prog = task.progress;
+                (task, st, prog)
+            }
+        }
+    };
+
+    let out_dir = runner::artifact_dir(root, &task);
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
+    let review_path = out_dir.join("REVIEW.md");
+    let decision_label = match decision {
+        "approve" => "通过",
+        "reject" => "打回",
+        _ => "审查备注（待人工确认）",
+    };
+    let review_md = format!(
+        "# 任务审查报告\n\n- 结论：{}\n- 审查人：{}\n- 审查时间：{}\n\n## 审查意见\n\n{}\n",
+        decision_label,
+        reviewer.unwrap_or("数字员工"),
+        db::now_string(),
+        raw_note
+    );
+    std::fs::write(&review_path, review_md).map_err(|e| format!("写入 REVIEW.md 失败: {e}"))?;
+
+    let log_line = format!("[MCP 审查/{decision_label}] {formatted_note}");
+    append_task_run_log(&task, &log_line);
+    state.sink.log(&task_id, &log_line);
+    if decision != "comment_only" {
+        state.sink.status(&task_id, &new_status, new_progress);
+    }
+    state.sink.notify(
+        "收到任务审查报告",
+        &format!("「{}」：{decision_label}", task.title),
+    );
+
+    Ok(json!({
+        "taskId": task_id,
+        "status": new_status,
+        "decision": decision,
+        "reviewNote": formatted_note,
+        "reviewPath": review_path.to_string_lossy()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,5 +2030,140 @@ mod tests {
             &json!({ "task_id": task_id, "artifact_path": "../secret.txt" }),
         )
         .is_err());
+    }
+
+    #[test]
+    fn import_and_list_workspace_docs_via_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src_dir.path().join("weekly.md"),
+            "---\ntitle: 研发周会纪要\ntags: [周会]\n---\n\n讨论了数字员工与群聊排期。",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.path().join("notes.txt"),
+            "临时记录：支持目录批量导入。",
+        )
+        .unwrap();
+
+        let imported = import_workspace_docs_impl(
+            &state,
+            root,
+            &json!({
+                "doc_type": "meeting",
+                "path": src_dir.path().to_string_lossy(),
+                "tags": ["导入"]
+            }),
+        )
+        .expect("批量导入目录应成功");
+        assert_eq!(imported["importedCount"], 2);
+        assert_eq!(imported["docType"], "meeting");
+
+        let all_meetings =
+            list_workspace_docs_impl(&state, &json!({ "doc_type": "meeting", "limit": 10 }))
+                .expect("列出会议纪要应成功");
+        assert_eq!(all_meetings["total"], 2);
+
+        let tagged =
+            list_workspace_docs_impl(&state, &json!({ "doc_type": "meeting", "tag": "周会" }))
+                .expect("按标签过滤应成功");
+        assert_eq!(tagged["total"], 1);
+        assert_eq!(tagged["docs"][0]["title"], "研发周会纪要");
+    }
+
+    #[test]
+    fn list_tasks_supports_status_and_employee_handle_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        let jase_id = {
+            let conn = state.db.lock().unwrap();
+            let seeded = db::seed_default_employees(&conn, true).unwrap();
+            seeded.into_iter().find(|e| e.handle == "Jase").unwrap().id
+        };
+
+        let mut t1 = db::Task::new(
+            "实现群聊引擎".into(),
+            "核心开发".into(),
+            None,
+            false,
+            vec![],
+        );
+        t1.employee_id = Some(jase_id.clone());
+        t1.status = "waiting_review".to_string();
+        let t2 = db::Task::new("普通待办".into(), String::new(), None, false, vec![]);
+        {
+            let conn = state.db.lock().unwrap();
+            db::insert_task(&conn, &t1).unwrap();
+            db::insert_task(&conn, &t2).unwrap();
+        }
+
+        let by_handle = list_tasks_impl(
+            &state,
+            &json!({ "employee_handle": "@jase", "status": "waiting_review" }),
+        )
+        .expect("按员工 handle 查询应成功");
+        assert_eq!(by_handle["total"], 1);
+        assert_eq!(by_handle["tasks"][0]["id"], t1.id);
+
+        let all = list_tasks_impl(&state, &json!({ "status": "all" })).expect("查询全部任务应成功");
+        assert_eq!(all["total"], 2);
+    }
+
+    #[test]
+    fn post_task_review_note_supports_comment_approve_and_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        let task_id = seed_task(&state, "验证 Jase 的修改");
+
+        let commented = post_task_review_note_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "note": "初审发现 1 个边界问题，待修复后复测。",
+                "reviewer": "晓诗"
+            }),
+        )
+        .expect("comment_only 应成功");
+        assert_eq!(commented["status"], "todo");
+        assert!(std::path::Path::new(commented["reviewPath"].as_str().unwrap()).exists());
+
+        assert!(post_task_review_note_impl(
+            &state,
+            root,
+            &json!({ "task_id": task_id, "note": "通过", "decision": "approve" })
+        )
+        .is_err());
+
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &task_id, "waiting_review", Some(100)).unwrap();
+        }
+        let approved = post_task_review_note_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "note": "全部单测与 clippy 均通过，建议合并。",
+                "decision": "approve",
+                "reviewer": "晓诗"
+            }),
+        )
+        .expect("approve 应成功");
+        assert_eq!(approved["status"], "done");
+        let conn = state.db.lock().unwrap();
+        let saved = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(saved.status, "done");
+        assert!(saved.review_note.unwrap_or_default().contains("[晓诗]"));
     }
 }

@@ -5,7 +5,7 @@ use super::{now_string, Attachment, Task};
 
 // -------------------------------------------------------------------- tasks
 
-const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer";
+const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id";
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let ctx: String = row.get(6)?;
@@ -37,6 +37,9 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         retry_count: row.get(21)?,
         clarification_question: row.get(22)?,
         clarification_answer: row.get(23)?,
+        employee_id: row.get(24)?,
+        source_group_id: row.get(25)?,
+        source_message_id: row.get(26)?,
     })
 }
 
@@ -64,8 +67,8 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             task.id,
             task.title,
@@ -88,7 +91,10 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             if task.auto_approve { 1 } else { 0 },
             task.max_retries.clamp(0, 5),
-            task.retry_count.max(0)
+            task.retry_count.max(0),
+            task.employee_id,
+            task.source_group_id,
+            task.source_message_id
         ],
     )
     .map_err(|e| format!("创建任务失败: {e}"))?;
@@ -101,7 +107,7 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0 WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16 WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -117,7 +123,8 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
             depends_json,
             task.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             if task.auto_approve { 1 } else { 0 },
-            task.max_retries.clamp(0, 5)
+            task.max_retries.clamp(0, 5),
+            task.employee_id
         ],
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
@@ -202,6 +209,17 @@ pub fn apply_review(conn: &Connection, id: &str, approved: bool, note: &str) -> 
         )
     }
     .map_err(|e| format!("审核任务失败: {e}"))?;
+    Ok(())
+}
+
+/// 仅回写审查备注与时间，不改变任务当前状态（用于代码审查数字员工提交审查报告供人工拍板）
+pub fn set_task_review_note(conn: &Connection, id: &str, note: &str) -> Result<(), String> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE tasks SET review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
+        params![note, now, id],
+    )
+    .map_err(|e| format!("写入审查备注失败: {e}"))?;
     Ok(())
 }
 

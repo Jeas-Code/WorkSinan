@@ -10,6 +10,7 @@ import type {
   Attachment,
   AttachmentInput,
   Bootstrap,
+  DigitalEmployee,
   DocumentItem,
   NewTaskInput,
   TagInfo,
@@ -73,6 +74,8 @@ export function TaskFormModal({
   const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tool, setTool] = useState(defaultTool);
+  const [employeeId, setEmployeeId] = useState("");
+  const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [autoRun, setAutoRun] = useState(false);
   const [priority, setPriority] = useState(0);
   const [verifyCmd, setVerifyCmd] = useState("");
@@ -90,6 +93,15 @@ export function TaskFormModal({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    api
+      .listEmployees(true)
+      .then((list) => {
+        if (!cancelled) setEmployees(list);
+      })
+      .catch(() => {
+        if (!cancelled) setEmployees([]);
+      });
     if (task) {
       setTitle(task.title);
       setDescription(task.description);
@@ -97,6 +109,7 @@ export function TaskFormModal({
       setSelectedDocs(task.contextDocIds);
       setSelectedTags(task.tags ?? []);
       setTool(task.assignedTool ?? "");
+      setEmployeeId(task.employeeId ?? "");
       setAutoRun(task.autoRun);
       setPriority(task.priority ?? 0);
       setVerifyCmd(task.verifyCmd ?? "");
@@ -120,6 +133,7 @@ export function TaskFormModal({
       setSelectedDocs([]);
       setSelectedTags([]);
       setTool(defaultTool);
+      setEmployeeId("");
       setAutoRun(false);
       setPriority(0);
       setVerifyCmd("");
@@ -133,6 +147,9 @@ export function TaskFormModal({
     setPendingAttachments([]);
     setDragActive(false);
     createdTaskId.current = null;
+    return () => {
+      cancelled = true;
+    };
   }, [open, task, defaultTool]);
 
   // 根据工作目录与标签实时拉取司南工具智能路由推荐
@@ -308,6 +325,7 @@ export function TaskFormModal({
         verifyCmd: verifyCmd.trim() || null,
         autoApprove,
         maxRetries,
+        employeeId: employeeId || null,
       };
       const editingId = task?.id;
       let finalId: string | null = editingId ?? createdTaskId.current ?? null;
@@ -494,6 +512,33 @@ export function TaskFormModal({
         />
 
         <div className="grid grid-cols-2 gap-4">
+          <Field label="指派数字员工（可选）" hint="自动注入人设与技能 SOP">
+            <select
+              value={employeeId}
+              onChange={(event) => {
+                const nextId = event.target.value;
+                setEmployeeId(nextId);
+                const chosen = employees.find((e) => e.id === nextId);
+                if (chosen) {
+                  if (chosen.toolKey) setTool(chosen.toolKey);
+                  if (!workDir.trim() && chosen.defaultWorkDir) {
+                    setWorkDir(chosen.defaultWorkDir);
+                  }
+                  if (!verifyCmd.trim() && chosen.defaultVerifyCmd) {
+                    setVerifyCmd(chosen.defaultVerifyCmd);
+                  }
+                }
+              }}
+              className={inputClass}
+            >
+              <option value="">不指定数字员工</option>
+              {employees.map((emp) => (
+                <option key={emp.id} value={emp.id}>
+                  {emp.name}（@{emp.handle} · {emp.role || "数字员工"}）
+                </option>
+              ))}
+            </select>
+          </Field>
           <Field label="执行工具">
             <select
               value={tool}

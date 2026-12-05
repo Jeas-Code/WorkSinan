@@ -33,6 +33,10 @@ dirs = "5"
 tauri-plugin-single-instance = "2.5.5"
 # 解析 docx / xlsx（本质是 zip 容器）时解压 deflate 条目
 flate2 = "1"
+# 纯 Rust 轻量 PDF 文本层提取（支持 CJK ToUnicode CMap，无原生系统依赖）
+pdf-extract = "0.12"
+# 外部监控目录文件内容 SHA-256 去重
+sha2 = "0.11"
 # 云端 OpenAI 兼容大模型（聊天复盘与语义向量）HTTP 客户端
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 

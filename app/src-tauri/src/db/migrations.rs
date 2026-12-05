@@ -21,10 +21,13 @@ const MIGRATIONS: &[Migration] = &[
     (10, migrate_trigger_context_docs),
     (11, migrate_self_evolution),
     (12, migrate_embeddings_and_playbooks),
+    (13, migrate_digital_employees_and_chat),
+    (14, migrate_chat_group_context_limit),
+    (15, migrate_watch_folders),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 12;
+pub const LATEST_VERSION: i64 = 15;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -517,6 +520,130 @@ fn migrate_embeddings_and_playbooks(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建向量与自定义 Playbook 表失败: {e}"))
 }
 
+/// v13：数字员工表（digital_employees）、聊天群组表（chat_groups）、群聊消息表（chat_messages）
+/// 以及 tasks 表的数字员工与群聊来源扩展字段
+fn migrate_digital_employees_and_chat(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "tasks", "employee_id", "TEXT")?;
+    add_column_if_missing(conn, "tasks", "source_group_id", "TEXT")?;
+    add_column_if_missing(conn, "tasks", "source_message_id", "TEXT")?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS digital_employees (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            handle TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL DEFAULT '',
+            avatar_color TEXT NOT NULL DEFAULT 'indigo',
+            bio TEXT NOT NULL DEFAULT '',
+            persona_prompt TEXT NOT NULL DEFAULT '',
+            skills TEXT NOT NULL DEFAULT '[]',
+            runtime_mode TEXT NOT NULL DEFAULT 'cli_agent'
+                CHECK(runtime_mode IN ('cli_agent','cloud_llm')),
+            tool_key TEXT,
+            default_work_dir TEXT,
+            default_verify_cmd TEXT,
+            permission_level TEXT NOT NULL DEFAULT 'full_local'
+                CHECK(permission_level IN ('readonly','workspace','full_local')),
+            allowed_mcp_tools TEXT NOT NULL DEFAULT '["*"]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_employees_handle_lower
+            ON digital_employees(LOWER(handle));
+
+        CREATE TABLE IF NOT EXISTS chat_groups (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            default_work_dir TEXT,
+            member_ids TEXT NOT NULL DEFAULT '[]',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            sender_type TEXT NOT NULL DEFAULT 'user'
+                CHECK(sender_type IN ('user','employee','system')),
+            sender_id TEXT NOT NULL DEFAULT 'user',
+            content TEXT NOT NULL DEFAULT '',
+            mentions TEXT NOT NULL DEFAULT '[]',
+            reply_to_id TEXT,
+            linked_task_ids TEXT NOT NULL DEFAULT '[]',
+            tool_calls_log TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'done'
+                CHECK(status IN ('done','streaming','running','failed','cancelled')),
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_group_time
+            ON chat_messages(group_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_tasks_employee
+            ON tasks(employee_id);
+        "#,
+    )
+    .map_err(|e| format!("创建数字员工与聊天群组表失败: {e}"))
+}
+
+/// v14：聊天群组支持自定义历史上下文条数（context_message_limit，默认 15）
+fn migrate_chat_group_context_limit(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(
+        conn,
+        "chat_groups",
+        "context_message_limit",
+        "INTEGER NOT NULL DEFAULT 15",
+    )
+}
+
+/// v15：外部监控目录（Watch Folders）与内容哈希去重同步记录表
+fn migrate_watch_folders(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS watch_folders (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            recursive INTEGER NOT NULL DEFAULT 1,
+            target_doc_type TEXT NOT NULL DEFAULT 'knowledge'
+                CHECK(target_doc_type IN ('knowledge','meeting','auto')),
+            target_subdir TEXT NOT NULL DEFAULT 'inbox',
+            auto_tags TEXT NOT NULL DEFAULT '[]',
+            extensions TEXT NOT NULL DEFAULT '["md","markdown","txt","csv","docx","xlsx","pdf"]',
+            import_existing INTEGER NOT NULL DEFAULT 0,
+            last_sync_at DATETIME,
+            last_error TEXT,
+            imported_count INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS watch_folder_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            folder_id TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            mtime_secs INTEGER NOT NULL DEFAULT 0,
+            content_hash TEXT NOT NULL DEFAULT '',
+            target_rel_path TEXT,
+            status TEXT NOT NULL DEFAULT 'imported'
+                CHECK(status IN ('imported','updated','dedup_skipped','failed')),
+            note TEXT NOT NULL DEFAULT '',
+            synced_at DATETIME NOT NULL,
+            UNIQUE(folder_id, source_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_wfr_folder_synced
+            ON watch_folder_records(folder_id, synced_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_wfr_content_hash
+            ON watch_folder_records(content_hash);
+        "#,
+    )
+    .map_err(|e| format!("创建外部监控目录表失败: {e}"))
+}
+
 #[cfg(test)]
 mod fts_migration_tests {
     use super::*;
@@ -623,5 +750,74 @@ mod fts_migration_tests {
             resumed.clarification_answer.as_deref(),
             Some("保留兼容 30 天")
         );
+    }
+
+    #[test]
+    fn migrates_v12_to_v13_employees_chat_and_task_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v12.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..12] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO tasks (id, title, description, status, auto_run, context_doc_ids, progress, created_at, updated_at)
+                 VALUES ('t-v12', 'v12 历史任务', '', 'todo', 0, '[]', 0, '2026-12-05 10:00:00', '2026-12-05 10:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v12 升级到 v13 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+
+        let task = db::get_task(&conn, "t-v12")
+            .unwrap()
+            .expect("历史任务应保留");
+        assert!(task.employee_id.is_none());
+        assert!(task.source_group_id.is_none());
+        assert!(task.source_message_id.is_none());
+
+        for table in ["digital_employees", "chat_groups", "chat_messages"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "表 {table} 应已创建");
+        }
+    }
+
+    #[test]
+    fn migrates_v14_to_v15_watch_folders_and_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v14.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..14] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+        }
+
+        let conn = init(&db_path).expect("v14 升级到 v15 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+
+        for table in ["watch_folders", "watch_folder_records"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "表 {table} 应已创建");
+        }
     }
 }

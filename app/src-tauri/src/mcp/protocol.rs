@@ -63,7 +63,7 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                         "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkSinan 本地任务与知识库服务。可列出待办、用 search_workspace_docs 检索知识/会议文档、用 read_workspace_doc 精读原文、领取与完成任务；也可作为总控编排器调用 create_subtask 拆解子任务、用 dispatch_task 立即派发给本地 CLI AI 工具，并通过 get_task_result 查询执行状态与回收产物。"
+                    "instructions": "WorkSinan 本地任务与知识库服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task），以及向任务回写结构化代码审查结论（post_task_review_note）。"
                 }),
             ))
         }
@@ -356,7 +356,201 @@ fn tool_list() -> Value {
                         }
                     }
                 }
+            },
+            {
+                "name": "import_workspace_docs",
+                "description": "将本机指定文件或目录批量转换并导入 WorkSinan 知识库（knowledge）或会议中心（meeting），支持 .md / .txt / .csv / .docx / .xlsx，自动写入 frontmatter 并同步 SQLite 与 FTS5 全文索引（绝不覆盖同名文档）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "doc_type": {
+                            "type": "string",
+                            "enum": ["knowledge", "meeting"],
+                            "description": "目标分类：knowledge（知识库）或 meeting（会议中心）"
+                        },
+                        "paths": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "要导入的本地文件或目录绝对路径列表"
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "可选简写：单个本地文件或目录绝对路径（与 paths 二选一）"
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：附加给所有导入文档的标签列表"
+                        }
+                    },
+                    "required": ["doc_type"]
+                }
+            },
+            {
+                "name": "list_workspace_docs",
+                "description": "列出本地知识库与会议纪要文档清单（按更新时间倒序），支持按类型、标签与更新时间过滤，适合在不知关键词时全局浏览文档目录",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "doc_type": {
+                            "type": "string",
+                            "enum": ["knowledge", "meeting"],
+                            "description": "可选：只列出知识库（knowledge）或会议纪要（meeting）"
+                        },
+                        "tag": {
+                            "type": "string",
+                            "description": "可选：按标签过滤"
+                        },
+                        "updated_after": {
+                            "type": "string",
+                            "description": "可选：只返回此时间之后更新的文档（如 2026-12-01）"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "最多返回条数，默认 50，最大 200"
+                        }
+                    }
+                }
+            },
+            {
+                "name": "list_tasks",
+                "description": "查询 WorkSinan 中的任务列表（支持任意状态 todo / running / waiting_review / done / failed / closed / all），可按关键词、工作目录、指派数字员工过滤",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "status": {
+                            "type": "string",
+                            "enum": ["all", "todo", "running", "waiting_review", "done", "failed", "closed"],
+                            "description": "可选：按状态筛选，默认 all"
+                        },
+                        "keyword": {
+                            "type": "string",
+                            "description": "可选：按标题、描述或工具 key 关键词筛选"
+                        },
+                        "work_dir": {
+                            "type": "string",
+                            "description": "可选：按本地工作目录绝对路径筛选"
+                        },
+                        "employee_id": {
+                            "type": "string",
+                            "description": "可选：按指派的数字员工 ID 筛选"
+                        },
+                        "employee_handle": {
+                            "type": "string",
+                            "description": "可选：按指派的数字员工 @handle 筛选（如 Jase、晓诗）"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "最多返回条数，默认 30，最大 200"
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "分页偏移量，默认 0"
+                        }
+                    }
+                }
+            },
+            {
+                "name": "post_task_review_note",
+                "description": "由代码审查/测试数字员工向指定任务回写结构化审查与验证结论（同步写入 outputs/<task_id>/REVIEW.md 与任务审核备注）。默认仅写入备注（comment_only）供用户确认；当任务处于 waiting_review 时也可显式指定 approve 或 reject",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "目标任务 ID"
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "结构化审查与测试结论正文"
+                        },
+                        "decision": {
+                            "type": "string",
+                            "enum": ["comment_only", "approve", "reject"],
+                            "description": "审查动作：comment_only（默认，仅写入备注不改状态）/ approve（通过并流转 done）/ reject（打回 todo）"
+                        },
+                        "reviewer": {
+                            "type": "string",
+                            "description": "可选：审查人标识（例如 晓诗）"
+                        }
+                    },
+                    "required": ["task_id", "note"]
+                }
             }
         ]
     })
+}
+
+/// 适合云端大模型 Function Calling 的工作台工具集合（排除外部客户端专用的 claim/complete 底层协议）
+const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
+    "list_workspace_docs",
+    "search_workspace_docs",
+    "read_workspace_doc",
+    "write_workspace_doc",
+    "import_workspace_docs",
+    "list_tasks",
+    "list_pending_tasks",
+    "create_subtask",
+    "dispatch_task",
+    "get_task_result",
+    "post_task_review_note",
+    "update_project_memory",
+    "submit_advisor_insights",
+];
+
+/// 只读权限级别允许的工具集合
+const READONLY_ASSISTANT_TOOLS: &[&str] = &[
+    "list_workspace_docs",
+    "search_workspace_docs",
+    "read_workspace_doc",
+    "list_tasks",
+    "list_pending_tasks",
+    "get_task_result",
+];
+
+/// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组
+pub(crate) fn openai_tool_definitions(
+    permission_level: &str,
+    allowed_mcp_tools: &[String],
+) -> Vec<Value> {
+    let allow_all = allowed_mcp_tools.is_empty() || allowed_mcp_tools.iter().any(|t| t == "*");
+    let base_pool = if permission_level == "readonly" {
+        READONLY_ASSISTANT_TOOLS
+    } else {
+        CLOUD_ASSISTANT_TOOLS
+    };
+
+    let list = tool_list();
+    let Some(items) = list.get("tools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !base_pool.contains(&name) {
+            continue;
+        }
+        if !allow_all && !allowed_mcp_tools.iter().any(|allowed| allowed == name) {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let parameters = item
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        out.push(json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters
+            }
+        }));
+    }
+    out
 }

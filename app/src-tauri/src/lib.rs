@@ -1,5 +1,6 @@
 pub mod advisor;
 pub mod attachments;
+pub mod chat_orchestrator;
 pub mod cloud_llm;
 pub mod commands;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod memory;
 pub mod runner;
 pub mod scheduler;
 pub mod task_io;
+pub mod watch_folders;
 pub mod workspace;
 
 use std::collections::HashMap;
@@ -96,6 +98,7 @@ pub struct AppState {
     pub(crate) config: Arc<RwLock<ConfigBundle>>,
     pub(crate) running: Arc<Mutex<HashMap<String, RunningProc>>>,
     pub(crate) watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
+    pub(crate) ext_watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
     pub(crate) mcp_status: Arc<Mutex<McpStatus>>,
     pub(crate) mcp_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     pub(crate) mcp_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
@@ -227,6 +230,13 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         }
     };
     workspace::sync_documents(&conn, &root)?;
+    if let Err(e) = db::seed_default_employees(&conn, true) {
+        logging::append_app_log(&root, &format!("[startup] 初始化内置数字员工失败: {e}"));
+    }
+    if let Err(e) = db::seed_default_chat_group(&conn) {
+        logging::append_app_log(&root, &format!("[startup] 初始化默认聊天群组失败: {e}"));
+    }
+    let _ = db::reset_interrupted_chat_messages(&conn);
     if let Ok(count) = db::reset_interrupted_tasks(&conn) {
         if count > 0 {
             logging::append_app_log(
@@ -241,6 +251,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         config: Arc::new(RwLock::new(bundle)),
         running: Arc::new(Mutex::new(HashMap::new())),
         watcher: Arc::new(Mutex::new(None)),
+        ext_watcher: Arc::new(Mutex::new(None)),
         mcp_status: Arc::new(Mutex::new(McpStatus {
             running: false,
             url: format!("http://{host}:{port}/mcp"),
@@ -283,6 +294,14 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         state.watcher.clone(),
     ) {
         logging::append_app_log(&root, &format!("[watcher] 启动会议目录监听失败: {e}"));
+    }
+    if let Err(e) = watch_folders::reload_external_watchers(
+        app.clone(),
+        state.db.clone(),
+        state.config.clone(),
+        state.ext_watcher.clone(),
+    ) {
+        logging::append_app_log(&root, &format!("[watch-folders] 启动外部目录监听失败: {e}"));
     }
     logging::append_app_log(&root, "WorkSinan 启动完成");
     Ok(())
@@ -414,7 +433,30 @@ pub fn run() {
             commands::advisor::get_embedding_status,
             commands::advisor::sync_doc_embeddings,
             commands::advisor::hybrid_search_documents,
-            commands::advisor::delete_custom_playbook
+            commands::advisor::delete_custom_playbook,
+            commands::employees::list_employees,
+            commands::employees::create_employee,
+            commands::employees::update_employee,
+            commands::employees::delete_employee,
+            commands::employees::seed_default_employees,
+            commands::chat::list_chat_groups,
+            commands::chat::create_chat_group,
+            commands::chat::update_chat_group,
+            commands::chat::delete_chat_group,
+            commands::chat::list_chat_messages,
+            commands::chat::send_chat_message,
+            commands::chat::abort_chat_message,
+            commands::chat::clear_chat_messages,
+            commands::chat::get_chat_message_log,
+            commands::chat::save_chat_to_knowledge,
+            commands::chat::save_chat_to_project_memory,
+            commands::watch_folders::list_watch_folders,
+            commands::watch_folders::create_watch_folder,
+            commands::watch_folders::update_watch_folder,
+            commands::watch_folders::delete_watch_folder,
+            commands::watch_folders::scan_watch_folder_now,
+            commands::watch_folders::list_watch_folder_records,
+            commands::watch_folders::detect_common_watch_dirs
         ])
         .run(tauri::generate_context!())
         .expect("启动 WorkSinan 失败");

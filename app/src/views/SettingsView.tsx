@@ -24,6 +24,7 @@ import { SchedulerSection } from "./settings/SchedulerSection";
 import { TriggersSection } from "./settings/TriggersSection";
 import { McpSection } from "./settings/McpSection";
 import { CloudLlmSection } from "./settings/CloudLlmSection";
+import { WatchFoldersSection } from "./settings/WatchFoldersSection";
 
 interface Props {
   bootstrap: Bootstrap;
@@ -166,6 +167,8 @@ export default function SettingsView({
               </SecondaryButton>
             </div>
           </SectionCard>
+
+          <WatchFoldersSection notify={notify} />
 
           <TrashSection notify={notify} />
 

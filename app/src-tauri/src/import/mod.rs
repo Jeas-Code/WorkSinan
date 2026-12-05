@@ -1,4 +1,4 @@
-//! 批量导入本地文档：把 md / txt / csv / Word(.docx) / Excel(.xlsx) 转成 Markdown
+//! 批量导入本地文档：把 md / txt / csv / Word(.docx) / Excel(.xlsx) / PDF(.pdf) 转成 Markdown
 //! 落到知识库或会议目录，再复用 `workspace::sync_documents` 建立索引。
 //!
 //! 旧版二进制格式（.doc / .xls）不是 zip 容器，无法在不引入重型解析器的情况下
@@ -6,6 +6,7 @@
 
 mod csv;
 mod docx;
+mod pdf;
 mod xlsx;
 mod zip;
 
@@ -22,6 +23,7 @@ pub use docx::docx_xml_to_text;
 
 use self::csv::csv_to_markdown;
 use self::docx::{collapse_blank_lines, docx_to_markdown};
+use self::pdf::pdf_to_markdown;
 use self::xlsx::xlsx_to_markdown;
 
 /// 单个文件最大处理体积
@@ -62,7 +64,7 @@ fn folder_for(doc_type: &str) -> Result<(&'static str, &'static str), String> {
 fn supported_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "md" | "markdown" | "txt" | "csv" | "docx" | "xlsx" | "doc" | "xls"
+        "md" | "markdown" | "txt" | "csv" | "docx" | "xlsx" | "pdf" | "doc" | "xls"
     )
 }
 
@@ -235,6 +237,16 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 body: truncate_body(&body),
             })
         }
+        "pdf" => {
+            let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
+            let body = pdf_to_markdown(&bytes)?;
+            Ok(Converted {
+                title: fallback.clone(),
+                tags: Vec::new(),
+                summary: summary_of(&body),
+                body: truncate_body(&body),
+            })
+        }
         "doc" | "xls" => {
             Err("旧版 .doc/.xls 暂不支持，请先在 Office 里另存为 .docx/.xlsx".to_string())
         }
@@ -275,6 +287,10 @@ pub(crate) fn extract_attachment_text(path: &Path, kind: &str) -> Option<String>
         "xlsx" => {
             let bytes = fs::read(path).ok()?;
             xlsx_to_markdown(&bytes).ok()
+        }
+        "pdf" => {
+            let bytes = fs::read(path).ok()?;
+            pdf_to_markdown(&bytes).ok()
         }
         "csv" => read_text(path).ok().map(|raw| csv_to_markdown(&raw)),
         _ if kind == "text" => read_text(path).ok(),
@@ -339,6 +355,113 @@ fn unique_target(dir: &Path, stem: &str) -> PathBuf {
     dir.join(name)
 }
 
+pub(crate) const MAX_IMPORT_FILE_BYTES: u64 = MAX_FILE_BYTES;
+
+pub(crate) fn is_supported_ext(ext: &str) -> bool {
+    supported_ext(ext)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SingleImportOutput {
+    pub rel_path: String,
+}
+
+/// 将单个受支持文件转换为带 Frontmatter 的 Markdown 并写入目标目录。
+/// - `subdir` 为可选子目录（例如 `inbox/wechat`），会先净化防止越权路径；
+/// - `overwrite_rel_path` 若提供（例如 `knowledge/inbox/foo.md`），则直接覆写该目标路径而非生成重名后缀。
+pub(crate) fn import_single_file(
+    root: &Path,
+    doc_type: &str,
+    subdir: Option<&str>,
+    source_path: &Path,
+    extra_tags: &[String],
+    overwrite_rel_path: Option<&str>,
+) -> Result<SingleImportOutput, String> {
+    let (folder, prefix) = folder_for(doc_type)?;
+    let ext = source_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !supported_ext(&ext) {
+        return Err(if ext.is_empty() {
+            "没有扩展名，无法判断类型".to_string()
+        } else {
+            format!("不支持的文件类型: .{ext}")
+        });
+    }
+
+    let converted = convert_file(source_path)?;
+    let mut doc_tags = extra_tags.to_vec();
+    for tag in &converted.tags {
+        if !doc_tags.iter().any(|item| item == tag) {
+            doc_tags.push(tag.clone());
+        }
+    }
+    let body = converted.body.trim();
+    let content = format!(
+        "---\n{}---\n\n# {}\n\n{}\n",
+        frontmatter(
+            &converted.title,
+            &doc_tags,
+            &converted.summary,
+            &source_path.to_string_lossy()
+        ),
+        converted.title,
+        if body.is_empty() {
+            "（空文档）"
+        } else {
+            body
+        }
+    );
+
+    let (dest, rel_path) =
+        if let Some(rel) = overwrite_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = rel.replace('\\', "/");
+            if normalized.contains("..")
+                || (!normalized.starts_with("knowledge/") && !normalized.starts_with("meetings/"))
+            {
+                return Err(format!("非法的覆写相对路径: {rel}"));
+            }
+            let abs = root.join("data").join(&normalized);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+            }
+            (abs, normalized)
+        } else {
+            let clean_sub = subdir
+                .map(|s| {
+                    s.replace('\\', "/")
+                        .split('/')
+                        .map(str::trim)
+                        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            let target_dir = if clean_sub.is_empty() {
+                root.join(folder)
+            } else {
+                root.join(folder).join(&clean_sub)
+            };
+            fs::create_dir_all(&target_dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
+            let stem = workspace::sanitize_file_stem(&converted.title);
+            let dest = unique_target(&target_dir, &stem);
+            let name = dest
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let rel = if clean_sub.is_empty() {
+                format!("{prefix}/{name}")
+            } else {
+                format!("{prefix}/{clean_sub}/{name}")
+            };
+            (dest, rel)
+        };
+
+    fs::write(&dest, &content).map_err(|e| format!("写入失败: {e}"))?;
+    Ok(SingleImportOutput { rel_path })
+}
+
 /// 把文件列表批量导入知识库（knowledge）或会议（meeting）目录
 pub fn import_documents(
     conn: &Connection,
@@ -347,7 +470,7 @@ pub fn import_documents(
     paths: &[String],
     tags: &[String],
 ) -> Result<ImportResult, String> {
-    let (folder, prefix) = folder_for(doc_type)?;
+    let (folder, _) = folder_for(doc_type)?;
     let (files, mut skipped) = collect_files(paths);
     if files.is_empty() && skipped.is_empty() {
         return Err("没有可导入的文件".to_string());
@@ -374,52 +497,13 @@ pub fn import_documents(
             continue;
         }
         scanned += 1;
-        let converted = match convert_file(path) {
-            Ok(value) => value,
-            Err(reason) => {
-                skipped.push(SkippedFile {
-                    path: path.to_string_lossy().to_string(),
-                    reason,
-                });
-                continue;
-            }
-        };
-        let mut doc_tags = tags.to_vec();
-        for tag in &converted.tags {
-            if !doc_tags.iter().any(|item| item == tag) {
-                doc_tags.push(tag.clone());
-            }
-        }
-        let body = converted.body.trim();
-        let content = format!(
-            "---\n{}---\n\n# {}\n\n{}\n",
-            frontmatter(
-                &converted.title,
-                &doc_tags,
-                &converted.summary,
-                &path.to_string_lossy()
-            ),
-            converted.title,
-            if body.is_empty() {
-                "（空文档）"
-            } else {
-                body
-            }
-        );
-        let stem = workspace::sanitize_file_stem(&converted.title);
-        let dest = unique_target(&target, &stem);
-        if let Err(e) = fs::write(&dest, content) {
-            skipped.push(SkippedFile {
+        match import_single_file(root, doc_type, None, path, tags, None) {
+            Ok(output) => written.push(output.rel_path),
+            Err(reason) => skipped.push(SkippedFile {
                 path: path.to_string_lossy().to_string(),
-                reason: format!("写入失败: {e}"),
-            });
-            continue;
+                reason,
+            }),
         }
-        let name = dest
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        written.push(format!("{prefix}/{name}"));
     }
 
     workspace::sync_documents(conn, root)?;

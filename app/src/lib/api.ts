@@ -4,11 +4,16 @@ import type {
   ArtifactListing,
   AttachmentInput,
   Bootstrap,
+  ChatGroup,
+  ChatGroupInput,
+  ChatMessage,
   CloudLlmConfig,
   CloudLlmTestResult,
   CloudReflectionResult,
   DailyDigest,
+  DigitalEmployee,
   DocumentHit,
+  EmployeeInput,
   DocumentItem,
   DocumentVersion,
   EmbeddingIndexStatus,
@@ -30,6 +35,7 @@ import type {
   SaveCloudLlmInput,
   SaveMemoryInput,
   SchedulerStatus,
+  SendChatMessageResult,
   TagInfo,
   TaskBoardData,
   TaskBoardFilter,
@@ -45,9 +51,14 @@ import type {
   ToolRecommendation,
   TodoItem,
   TrashItem,
+  DetectedWatchDir,
   TriggerInput,
   TriggerItem,
   UserProfileMemory,
+  WatchFolder,
+  WatchFolderInput,
+  WatchFolderRecord,
+  WatchScanResult,
 } from "./types";
 
 export interface TaskQuery {
@@ -299,4 +310,72 @@ export const api = {
     }),
   deleteCustomPlaybook: (id: string) =>
     invoke<void>("delete_custom_playbook", { id }),
+
+  listEmployees: (enabledOnly = false) =>
+    invoke<DigitalEmployee[]>("list_employees", { enabledOnly }),
+  createEmployee: (input: EmployeeInput) =>
+    invoke<DigitalEmployee>("create_employee", { input }),
+  updateEmployee: (id: string, input: EmployeeInput) =>
+    invoke<DigitalEmployee>("update_employee", { id, input }),
+  deleteEmployee: (id: string) => invoke<void>("delete_employee", { id }),
+  seedDefaultEmployees: (onlyIfEmpty = false) =>
+    invoke<DigitalEmployee[]>("seed_default_employees", { onlyIfEmpty }),
+
+  listChatGroups: () => invoke<ChatGroup[]>("list_chat_groups"),
+  createChatGroup: (input: ChatGroupInput) =>
+    invoke<ChatGroup>("create_chat_group", { input }),
+  updateChatGroup: (id: string, input: ChatGroupInput) =>
+    invoke<ChatGroup>("update_chat_group", { id, input }),
+  deleteChatGroup: (id: string) => invoke<void>("delete_chat_group", { id }),
+  listChatMessages: (groupId: string, limit?: number) =>
+    invoke<ChatMessage[]>("list_chat_messages", {
+      groupId,
+      limit: limit ?? null,
+    }),
+  sendChatMessage: (groupId: string, content: string) =>
+    invoke<SendChatMessageResult>("send_chat_message", { groupId, content }),
+  abortChatMessage: (messageId: string) =>
+    invoke<ChatMessage | null>("abort_chat_message", { messageId }),
+  clearChatMessages: (groupId: string) =>
+    invoke<number>("clear_chat_messages", { groupId }),
+  getChatMessageLog: (groupId: string, messageId: string) =>
+    invoke<string>("get_chat_message_log", { groupId, messageId }),
+  saveChatToKnowledge: (
+    groupId: string,
+    title: string,
+    messageIds?: string[] | null,
+    tags?: string[] | null,
+  ) =>
+    invoke<DocumentItem>("save_chat_to_knowledge", {
+      groupId,
+      title,
+      messageIds: messageIds ?? null,
+      tags: tags ?? null,
+    }),
+  saveChatToProjectMemory: (
+    groupId: string,
+    entry: string,
+    section?: string | null,
+  ) =>
+    invoke<string>("save_chat_to_project_memory", {
+      groupId,
+      entry,
+      section: section ?? null,
+    }),
+
+  listWatchFolders: () => invoke<WatchFolder[]>("list_watch_folders"),
+  createWatchFolder: (input: WatchFolderInput) =>
+    invoke<WatchFolder>("create_watch_folder", { input }),
+  updateWatchFolder: (id: string, input: WatchFolderInput) =>
+    invoke<WatchFolder>("update_watch_folder", { id, input }),
+  deleteWatchFolder: (id: string) => invoke<void>("delete_watch_folder", { id }),
+  scanWatchFolderNow: (id: string) =>
+    invoke<WatchScanResult>("scan_watch_folder_now", { id }),
+  listWatchFolderRecords: (folderId?: string | null, limit?: number) =>
+    invoke<WatchFolderRecord[]>("list_watch_folder_records", {
+      folderId: folderId ?? null,
+      limit: limit ?? null,
+    }),
+  detectCommonWatchDirs: () =>
+    invoke<DetectedWatchDir[]>("detect_common_watch_dirs"),
 };

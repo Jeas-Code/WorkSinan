@@ -258,7 +258,8 @@ fn load_all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                     COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir,
                     COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'),
                     verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0),
-                    COALESCE(retry_count,0), clarification_question, clarification_answer
+                    COALESCE(retry_count,0), clarification_question, clarification_answer,
+                    employee_id, source_group_id, source_message_id
              FROM tasks
              ORDER BY created_at DESC, rowid DESC",
         )
@@ -294,6 +295,9 @@ fn load_all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                 retry_count: row.get(21)?,
                 clarification_question: row.get(22)?,
                 clarification_answer: row.get(23)?,
+                employee_id: row.get(24)?,
+                source_group_id: row.get(25)?,
+                source_message_id: row.get(26)?,
             })
         })
         .map_err(|e| e.to_string())?;

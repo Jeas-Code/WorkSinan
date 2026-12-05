@@ -48,7 +48,27 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
     if title.is_empty() {
         return Err("任务标题不能为空".to_string());
     }
-    let assigned_tool = input.assigned_tool.filter(|v| !v.trim().is_empty());
+    let employee_id = input
+        .employee_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let assigned_employee = if let Some(ref emp_id) = employee_id {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let emp = db::get_employee(&conn, emp_id)?
+            .ok_or_else(|| format!("指派的数字员工不存在: {emp_id}"))?;
+        Some(emp)
+    } else {
+        None
+    };
+
+    let assigned_tool = input
+        .assigned_tool
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            assigned_employee
+                .as_ref()
+                .and_then(|emp| emp.tool_key.clone())
+        });
     if let Some(key) = &assigned_tool {
         let bundle = state
             .config
@@ -71,16 +91,27 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
         doc_ids,
     );
     task.tags = tags;
-    task.work_dir = normalize_work_dir(input.work_dir)?;
+    let work_dir_input = input.work_dir.or_else(|| {
+        assigned_employee
+            .as_ref()
+            .and_then(|emp| emp.default_work_dir.clone())
+    });
+    task.work_dir = normalize_work_dir(work_dir_input)?;
     task.priority = input.priority.unwrap_or(0).clamp(0, 2);
     task.depends_on =
         db::normalize_depends_on(&input.depends_on.unwrap_or_default(), Some(&task.id));
     task.verify_cmd = input
         .verify_cmd
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            assigned_employee
+                .as_ref()
+                .and_then(|emp| emp.default_verify_cmd.clone())
+        });
     task.auto_approve = input.auto_approve.unwrap_or(false);
     task.max_retries = input.max_retries.unwrap_or(0).clamp(0, 5);
+    task.employee_id = employee_id;
     Ok(task)
 }
 

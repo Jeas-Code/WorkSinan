@@ -1,11 +1,14 @@
 mod analytics;
+mod chat;
 mod documents;
+mod employees;
 mod evolution;
 mod migrations;
 mod quota;
 mod runs;
 mod tasks;
 mod triggers;
+mod watch_folders;
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -15,11 +18,22 @@ pub use analytics::{
     TaskBoardOptions, TaskBoardSummary, TaskBoardTaskRow, ToolDimensionStat, TAG_UNTAGGED,
     TOOL_UNASSIGNED,
 };
+pub use chat::{
+    clear_chat_messages, delete_chat_group, get_chat_group, get_chat_message, insert_chat_group,
+    insert_chat_message, list_chat_groups, list_chat_messages, reset_interrupted_chat_messages,
+    seed_default_chat_group, update_chat_group, update_chat_message, ChatGroup, ChatGroupInput,
+    ChatMessage, ChatToolCallLog,
+};
 pub use documents::{
     all_document_rel_paths, delete_document_by_rel, get_document_by_id, get_document_by_rel,
     list_document_versions, list_documents, read_document_version, record_document_version,
     replace_context_doc_id, search_documents, search_documents_with_options, tokenize_for_fts,
     upsert_document, DocumentSearchOptions, DocumentVersion, DOC_VERSION_KEEP,
+};
+pub use employees::{
+    default_employee_presets, delete_employee, get_employee, get_employee_by_handle,
+    insert_employee, list_employees, normalize_handle, seed_default_employees, update_employee,
+    DigitalEmployee, EmployeeInput, EmployeeSkill,
 };
 pub use evolution::{
     bump_memory_hits, confirm_memory_item, consolidate_memories, cosine_similarity,
@@ -46,13 +60,20 @@ pub use tasks::{
     delete_task, get_task, increment_task_retry, insert_task, list_tags, list_tasks_for_export,
     normalize_depends_on, normalize_tag, normalize_tags, pending_tasks, search_tasks,
     set_task_attachments, set_task_clarification_question, set_task_dispatch, set_task_output_dir,
-    set_task_progress, set_task_status, task_status_counts, task_work_dir_counts, update_task,
-    StatusCounts, TagInfo, TaskPage, WorkDirCount, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX,
-    WORK_DIR_UNASSIGNED,
+    set_task_progress, set_task_review_note, set_task_status, task_status_counts,
+    task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage, WorkDirCount, TAG_MAX_LEN,
+    TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
 };
 pub use triggers::{
     compute_next_run, delete_trigger, get_trigger, insert_trigger, list_due_triggers,
     list_triggers, mark_trigger_fired, update_trigger, Trigger,
+};
+pub use watch_folders::{
+    delete_watch_folder, find_imported_record_by_hash, get_watch_folder,
+    get_watch_record_by_source, insert_watch_folder, list_watch_folders, list_watch_records,
+    normalize_auto_tags, normalize_extensions, normalize_target_doc_type, normalize_target_subdir,
+    update_watch_folder, update_watch_folder_sync_status, upsert_watch_record, WatchFolder,
+    WatchFolderInput, WatchFolderRecord, DEFAULT_WATCH_EXTENSIONS,
 };
 
 pub fn now_string() -> String {
@@ -128,6 +149,15 @@ pub struct Task {
     /// 用户对澄清问题的回复（恢复执行时自动注入上下文）
     #[serde(default)]
     pub clarification_answer: Option<String>,
+    /// 指派的数字员工 ID（派发时自动注入该员工的人设与技能）
+    #[serde(default)]
+    pub employee_id: Option<String>,
+    /// 由聊天群组发起时的来源群组 ID
+    #[serde(default)]
+    pub source_group_id: Option<String>,
+    /// 由聊天群组发起时的来源消息 ID
+    #[serde(default)]
+    pub source_message_id: Option<String>,
     pub output_dir: Option<String>,
     pub progress: i64,
     pub review_note: Option<String>,
@@ -191,6 +221,9 @@ impl Task {
             retry_count: 0,
             clarification_question: None,
             clarification_answer: None,
+            employee_id: None,
+            source_group_id: None,
+            source_message_id: None,
             output_dir: None,
             progress: 0,
             review_note: None,

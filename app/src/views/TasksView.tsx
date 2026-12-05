@@ -17,6 +17,7 @@ import { api } from "../lib/api";
 import { useTauriEvent, useTauriEvents } from "../lib/useTauriEvent";
 import type {
   Bootstrap,
+  DigitalEmployee,
   DocumentItem,
   TagInfo,
   TaskItem,
@@ -93,6 +94,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const [busyId, setBusyId] = useState("");
   const [loading, setLoading] = useState(true);
   const [tagOptions, setTagOptions] = useState<TagInfo[]>([]);
+  const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [groupBy, setGroupBy] = useState<GroupKey>(() => {
     const saved = window.localStorage.getItem("worksinan.taskGroup");
     return saved === "tag" || saved === "workdir" || saved === "none" ? saved : "date";
@@ -195,8 +197,27 @@ export default function TasksView({ bootstrap, notify }: Props) {
     void loadTasks();
     setDigestTick((n) => n + 1);
   }, { debounceMs: 150 });
+  const loadEmployees = useCallback(async () => {
+    try {
+      setEmployees(await api.listEmployees(false));
+    } catch {
+      setEmployees([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadEmployees();
+  }, [loadEmployees]);
+
   useTauriEvent("tags-changed", () => void loadTags());
+  useTauriEvent("employees-changed", () => void loadEmployees());
   useTauriEvent("insights-changed", () => setDigestTick((n) => n + 1));
+
+  const employeeMap = useMemo(() => {
+    const map = new Map<string, DigitalEmployee>();
+    for (const emp of employees) map.set(emp.id, emp);
+    return map;
+  }, [employees]);
 
   const groups = useMemo(
     () => groupTasks(tasks, groupBy, tagOptions),
@@ -351,12 +372,14 @@ export default function TasksView({ bootstrap, notify }: Props) {
 
   const renderTaskCard = (task: TaskItem) => {
     const info = task.assignedTool ? toolMap.get(task.assignedTool) : undefined;
+    const employee = task.employeeId ? employeeMap.get(task.employeeId) : undefined;
     return (
       <TaskCard
         key={task.id}
         task={task}
         toolName={info?.name ?? task.assignedTool ?? "未分配"}
         toolMode={info?.mode}
+        employee={employee}
         busy={busyId === task.id}
         onDispatch={handleDispatch}
         onAbort={handleAbort}

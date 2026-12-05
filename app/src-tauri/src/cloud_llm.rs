@@ -58,6 +58,21 @@ pub struct ChatJsonResult {
     pub raw_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatStepResult {
+    pub content: String,
+    pub tool_calls: Vec<OpenAiToolCall>,
+    pub assistant_message: Value,
+    pub total_tokens: i64,
+}
+
 impl CloudLlmConfig {
     pub fn is_chat_ready(&self) -> bool {
         !self.base_url.trim().is_empty()
@@ -277,6 +292,156 @@ pub async fn chat_json(
     })
 }
 
+/// 调用云端 OpenAI 兼容 Chat Completions 接口并返回纯文本 Markdown 回复（供 cloud_llm 模式数字员工使用）
+pub async fn chat_text(
+    cfg: &CloudLlmConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<(String, i64), String> {
+    if !cfg.is_chat_ready() {
+        return Err(
+            "尚未配置云端大模型（请前往系统设置配置服务地址、模型名称与访问密钥）".to_string(),
+        );
+    }
+    let client = build_http_client(120)?;
+    let url = endpoint_url(&cfg.base_url, "chat/completions");
+    let resp = client
+        .post(&url)
+        .bearer_auth(cfg.api_key.trim())
+        .json(&json!({
+            "model": cfg.model.trim(),
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ],
+            "temperature": 0.3
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("调用云端模型失败: {e}"))?;
+
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取云端响应失败: {e}"))?;
+    if !status.is_success() {
+        let excerpt: String = body_text.chars().take(260).collect();
+        return Err(format!("云端模型返回 HTTP {status}：{excerpt}"));
+    }
+    let parsed: Value =
+        serde_json::from_str(&body_text).map_err(|e| format!("解析云端响应失败: {e}"))?;
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let total_tokens = parsed
+        .pointer("/usage/total_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok((content, total_tokens))
+}
+
+pub(crate) fn parse_chat_step_response(parsed: &Value) -> Result<ChatStepResult, String> {
+    let message = parsed
+        .pointer("/choices/0/message")
+        .cloned()
+        .ok_or_else(|| "云端响应缺少 choices[0].message".to_string())?;
+    let content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = message.get("tool_calls").and_then(Value::as_array) {
+        for (idx, tc) in arr.iter().enumerate() {
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("call_{idx}"));
+            let name = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = match tc.pointer("/function/arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "{}".to_string(),
+            };
+            tool_calls.push(OpenAiToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
+    let total_tokens = parsed
+        .pointer("/usage/total_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok(ChatStepResult {
+        content,
+        tool_calls,
+        assistant_message: message,
+        total_tokens,
+    })
+}
+
+/// 调用云端 OpenAI 兼容 Chat Completions 接口（支持 Function Calling / tools）
+pub async fn chat_step_with_tools(
+    cfg: &CloudLlmConfig,
+    messages: &[Value],
+    tools: &[Value],
+) -> Result<ChatStepResult, String> {
+    if !cfg.is_chat_ready() {
+        return Err(
+            "尚未配置云端大模型（请前往系统设置配置服务地址、模型名称与访问密钥）".to_string(),
+        );
+    }
+    let client = build_http_client(120)?;
+    let url = endpoint_url(&cfg.base_url, "chat/completions");
+    let mut body = json!({
+        "model": cfg.model.trim(),
+        "messages": messages,
+        "temperature": 0.2
+    });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+        body["tool_choice"] = json!("auto");
+    }
+    let resp = client
+        .post(&url)
+        .bearer_auth(cfg.api_key.trim())
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("调用云端模型失败: {e}"))?;
+
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取云端响应失败: {e}"))?;
+    if !status.is_success() {
+        let excerpt: String = body_text.chars().take(260).collect();
+        return Err(format!("云端模型返回 HTTP {status}：{excerpt}"));
+    }
+    let parsed: Value =
+        serde_json::from_str(&body_text).map_err(|e| format!("解析云端响应失败: {e}"))?;
+    parse_chat_step_response(&parsed)
+}
+
 /// 调用云端 OpenAI 兼容 Embeddings 接口，将一组文本编码为 f32 向量
 pub async fn embed_texts(cfg: &CloudLlmConfig, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
     if !cfg.is_embedding_ready() {
@@ -393,5 +558,31 @@ mod tests {
         let fenced = "分析如下：\n```json\n{\"insights\": [{\"title\": \"测试\"}]}\n```\n结束";
         let v = extract_json_value(fenced).unwrap();
         assert_eq!(v["insights"][0]["title"], "测试");
+    }
+
+    #[test]
+    fn parse_chat_step_response_handles_tool_calls_and_final_text() {
+        let tool_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "create_subtask",
+                            "arguments": "{\"title\":\"修复Bug\"}"
+                        }
+                    }]
+                }
+            }],
+            "usage": { "total_tokens": 128 }
+        });
+        let step = parse_chat_step_response(&tool_resp).unwrap();
+        assert_eq!(step.total_tokens, 128);
+        assert_eq!(step.tool_calls.len(), 1);
+        assert_eq!(step.tool_calls[0].name, "create_subtask");
+        assert!(step.content.is_empty());
     }
 }

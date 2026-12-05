@@ -313,7 +313,7 @@ export default function DocWorkbench({
         filters: [
           {
             name: "文档",
-            extensions: ["md", "markdown", "txt", "csv", "docx", "xlsx"],
+            extensions: ["md", "markdown", "txt", "csv", "docx", "xlsx", "pdf"],
           },
         ],
       });
@@ -462,7 +462,7 @@ export default function DocWorkbench({
           <SecondaryButton
             onClick={() => void importFiles()}
             disabled={importing !== ""}
-            title="批量导入 md / txt / CSV / Word / Excel 文件"
+            title="批量导入 md / txt / CSV / Word / Excel / PDF 文件"
           >
             {importing === "files" ? (
               <Loader2 size={14} className="animate-spin" />

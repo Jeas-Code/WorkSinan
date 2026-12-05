@@ -1,0 +1,27 @@
+#!/bin/sh
+# 提交前自动格式化本次暂存的 Rust 文件，避免推送阶段才被 cargo fmt --check 拦截。
+# 启用方式（每个克隆执行一次）：git config core.hooksPath .githooks
+set -e
+
+root=$(git rev-parse --show-toplevel)
+
+# 仅在本次暂存包含 Rust 源码改动时执行
+staged_rs=$(git diff --cached --name-only --diff-filter=ACM -- 'app/src-tauri/*.rs' 'app/src-tauri/**/*.rs')
+if [ -z "$staged_rs" ]; then
+  exit 0
+fi
+
+# 兼容 GUI Git 客户端与非登录 shell，补查 ~/.cargo/bin
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "[pre-commit] 未找到 cargo，跳过 Rust 自动格式化"
+  exit 0
+fi
+
+echo "[pre-commit] cargo fmt --all"
+(cd "$root/app/src-tauri" && cargo fmt --all)
+
+# 仅将本次已暂存的 .rs 文件重新加入暂存区，不误收其他未暂存改动
+printf '%s\n' "$staged_rs" | while IFS= read -r file; do
+  [ -n "$file" ] && [ -f "$root/$file" ] && git add -- "$root/$file"
+done

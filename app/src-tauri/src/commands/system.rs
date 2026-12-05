@@ -170,6 +170,9 @@ pub fn update_scheduler_settings(
     enabled: bool,
     interval_seconds: u64,
     max_concurrency: usize,
+    auto_context_limit: Option<usize>,
+    default_timeout_seconds: Option<u64>,
+    auto_extract_meeting_todos: Option<bool>,
 ) -> Result<BootstrapDto, String> {
     let root = state
         .config
@@ -177,7 +180,15 @@ pub fn update_scheduler_settings(
         .map_err(|_| "读取配置失败".to_string())?
         .workspace_root
         .clone();
-    let bundle = config::update_scheduler(&root, enabled, interval_seconds, max_concurrency)?;
+    let bundle = config::update_scheduler(
+        &root,
+        enabled,
+        interval_seconds,
+        max_concurrency,
+        auto_context_limit,
+        default_timeout_seconds,
+        auto_extract_meeting_todos,
+    )?;
     {
         let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
         *guard = bundle;

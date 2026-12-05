@@ -30,6 +30,15 @@ export function SchedulerSection({
   const [maxConcurrency, setMaxConcurrency] = useState(
     bootstrap.scheduler.maxConcurrency,
   );
+  const [autoContextLimit, setAutoContextLimit] = useState(
+    bootstrap.scheduler.autoContextLimit ?? 3,
+  );
+  const [defaultTimeoutSeconds, setDefaultTimeoutSeconds] = useState(
+    bootstrap.scheduler.defaultTimeoutSeconds ?? 1800,
+  );
+  const [autoExtractMeetingTodos, setAutoExtractMeetingTodos] = useState(
+    bootstrap.scheduler.autoExtractMeetingTodos ?? false,
+  );
   const [savingScheduler, setSavingScheduler] = useState(false);
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
 
@@ -37,10 +46,18 @@ export function SchedulerSection({
     setSchedulerEnabled(bootstrap.scheduler.enabled);
     setIntervalSeconds(bootstrap.scheduler.intervalSeconds);
     setMaxConcurrency(bootstrap.scheduler.maxConcurrency);
+    setAutoContextLimit(bootstrap.scheduler.autoContextLimit ?? 3);
+    setDefaultTimeoutSeconds(bootstrap.scheduler.defaultTimeoutSeconds ?? 1800);
+    setAutoExtractMeetingTodos(
+      bootstrap.scheduler.autoExtractMeetingTodos ?? false,
+    );
   }, [
     bootstrap.scheduler.enabled,
     bootstrap.scheduler.intervalSeconds,
     bootstrap.scheduler.maxConcurrency,
+    bootstrap.scheduler.autoContextLimit,
+    bootstrap.scheduler.defaultTimeoutSeconds,
+    bootstrap.scheduler.autoExtractMeetingTodos,
   ]);
 
   useEffect(() => {
@@ -59,9 +76,14 @@ export function SchedulerSection({
         schedulerEnabled,
         Math.max(10, intervalSeconds),
         Math.max(1, maxConcurrency),
+        {
+          autoContextLimit: Math.max(0, Math.min(10, autoContextLimit)),
+          defaultTimeoutSeconds: Math.max(0, defaultTimeoutSeconds),
+          autoExtractMeetingTodos,
+        },
       );
       await refreshBootstrap();
-      notify("主动巡检设置已保存", "success");
+      notify("主动巡检与自治参数已保存", "success");
     } catch (error) {
       notify(errText(error), "error");
     } finally {
@@ -72,7 +94,7 @@ export function SchedulerSection({
   return (
     <SectionCard
       title="主动工作引擎"
-      description="定时扫描「待办 + 允许主动执行 + 已分配 CLI 工具」的任务，在额度与并发允许时自动运行"
+      description="定时扫描待办与定时触发器，自动召回相关知识、智能路由 CLI 工具并执行超时熔断与验收重试"
     >
       <div className="grid grid-cols-3 gap-4">
         <div className="flex flex-col justify-end pb-2">
@@ -105,6 +127,41 @@ export function SchedulerSection({
             className={inputClass}
           />
         </Field>
+      </div>
+      <div className="mt-4 grid grid-cols-3 gap-4 border-t border-slate-100 pt-4">
+        <Field label="FTS5 自动召回文档数" hint="0 表示关闭">
+          <input
+            type="number"
+            min={0}
+            max={10}
+            value={autoContextLimit}
+            onChange={(event) =>
+              setAutoContextLimit(Math.max(0, Number(event.target.value) || 0))
+            }
+            className={inputClass}
+          />
+        </Field>
+        <Field label="CLI 默认超时熔断（秒）" hint="0 表示不限">
+          <input
+            type="number"
+            min={0}
+            step={60}
+            value={defaultTimeoutSeconds}
+            onChange={(event) =>
+              setDefaultTimeoutSeconds(
+                Math.max(0, Number(event.target.value) || 0),
+              )
+            }
+            className={inputClass}
+          />
+        </Field>
+        <div className="flex flex-col justify-end pb-2">
+          <Toggle
+            checked={autoExtractMeetingTodos}
+            onChange={setAutoExtractMeetingTodos}
+            label="新会议纪要自动提取待办"
+          />
+        </div>
       </div>
       <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3 text-[11px] text-slate-500">
         {schedulerStatus && !schedulerStatus.enabled ? (
@@ -151,7 +208,7 @@ export function SchedulerSection({
           ) : (
             <Save size={13} />
           )}
-          保存巡检设置
+          保存巡检与自治设置
         </PrimaryButton>
       </div>
     </SectionCard>

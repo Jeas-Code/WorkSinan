@@ -3,6 +3,7 @@ import type {
   ArtifactListing,
   AttachmentInput,
   Bootstrap,
+  DailyDigest,
   DocumentHit,
   DocumentItem,
   DocumentVersion,
@@ -11,7 +12,9 @@ import type {
   McpSnippet,
   McpStatus,
   NewTaskInput,
+  PlaybookItem,
   QuotaLog,
+  RunPlaybookInput,
   SchedulerStatus,
   TagInfo,
   TaskItem,
@@ -21,6 +24,8 @@ import type {
   ToolQuota,
   TodoItem,
   TrashItem,
+  TriggerInput,
+  TriggerItem,
 } from "./types";
 
 export interface TaskQuery {
@@ -144,11 +149,19 @@ export const api = {
     enabled: boolean,
     intervalSeconds: number,
     maxConcurrency: number,
+    options?: {
+      autoContextLimit?: number;
+      defaultTimeoutSeconds?: number;
+      autoExtractMeetingTodos?: boolean;
+    },
   ) =>
     invoke<Bootstrap>("update_scheduler_settings", {
       enabled,
       intervalSeconds,
       maxConcurrency,
+      autoContextLimit: options?.autoContextLimit ?? null,
+      defaultTimeoutSeconds: options?.defaultTimeoutSeconds ?? null,
+      autoExtractMeetingTodos: options?.autoExtractMeetingTodos ?? null,
     }),
   setWorkspace: (path: string) => invoke<Bootstrap>("set_workspace", { path }),
   getAutostart: () => invoke<boolean>("get_autostart_enabled"),
@@ -161,4 +174,16 @@ export const api = {
   detectMcpClients: () => invoke<McpClient[]>("detect_mcp_clients"),
   writeMcpConfig: (path: string) =>
     invoke<string>("write_mcp_config_file", { path }),
+
+  listTriggers: () => invoke<TriggerItem[]>("list_triggers"),
+  createTrigger: (input: TriggerInput) => invoke<TriggerItem>("create_trigger", { input }),
+  updateTrigger: (id: string, input: TriggerInput) =>
+    invoke<TriggerItem>("update_trigger", { id, input }),
+  deleteTrigger: (id: string) => invoke<void>("delete_trigger", { id }),
+  runTriggerNow: (id: string) => invoke<TaskItem>("run_trigger_now", { id }),
+  answerClarification: (id: string, answer: string, dispatchNow = true) =>
+    invoke<void>("answer_clarification", { id, answer, dispatchNow }),
+  listPlaybooks: () => invoke<PlaybookItem[]>("list_playbooks"),
+  runPlaybook: (input: RunPlaybookInput) => invoke<TaskItem[]>("run_playbook", { input }),
+  getDailyDigest: () => invoke<DailyDigest>("get_daily_digest"),
 };

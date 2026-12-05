@@ -13,6 +13,9 @@ export interface SchedulerConfig {
   enabled: boolean;
   intervalSeconds: number;
   maxConcurrency: number;
+  autoContextLimit?: number;
+  defaultTimeoutSeconds?: number;
+  autoExtractMeetingTodos?: boolean;
 }
 
 export interface McpConfig {
@@ -100,6 +103,22 @@ export interface TaskItem {
   workDir?: string | null;
   /** 任务分类标签，用于「按标签」分组展示 */
   tags: string[];
+  /** 调度优先级：0 普通 / 1 高 / 2 紧急 */
+  priority?: number;
+  /** 前置依赖任务 ID 列表 */
+  dependsOn?: string[];
+  /** 自动验收门禁命令（例如 cargo test / npm test） */
+  verifyCmd?: string | null;
+  /** 验收通过后自动流转 done */
+  autoApprove?: boolean;
+  /** 最大自动重试次数 */
+  maxRetries?: number;
+  /** 已自动重试次数 */
+  retryCount?: number;
+  /** AI 通过 MCP 发起的人工澄清问题 */
+  clarificationQuestion?: string | null;
+  /** 用户对澄清问题的最新回复 */
+  clarificationAnswer?: string | null;
   outputDir?: string | null;
   progress: number;
   reviewNote?: string | null;
@@ -200,6 +219,11 @@ export interface NewTaskInput {
   autoRun?: boolean;
   tags?: string[];
   workDir?: string | null;
+  priority?: number;
+  dependsOn?: string[];
+  verifyCmd?: string | null;
+  autoApprove?: boolean;
+  maxRetries?: number;
 }
 
 export interface TagInfo {
@@ -287,4 +311,92 @@ export interface TaskUpdatedEvent {
 export interface TaskLogEvent {
   taskId: string;
   line: string;
+}
+
+export interface TriggerItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  scheduleKind: "daily" | "interval" | string;
+  scheduleValue: string;
+  taskTitle: string;
+  taskDescription: string;
+  assignedTool?: string | null;
+  workDir?: string | null;
+  verifyCmd?: string | null;
+  autoRun: boolean;
+  autoApprove: boolean;
+  maxRetries: number;
+  priority: number;
+  tags: string[];
+  lastRunAt?: string | null;
+  nextRunAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TriggerInput {
+  name: string;
+  enabled?: boolean;
+  scheduleKind: "daily" | "interval";
+  scheduleValue: string;
+  taskTitle: string;
+  taskDescription?: string;
+  assignedTool?: string | null;
+  workDir?: string | null;
+  verifyCmd?: string | null;
+  autoRun?: boolean;
+  autoApprove?: boolean;
+  maxRetries?: number;
+  priority?: number;
+  tags?: string[];
+}
+
+export interface PlaybookStep {
+  title: string;
+  role: string;
+}
+
+export interface PlaybookItem {
+  id: string;
+  name: string;
+  description: string;
+  steps: PlaybookStep[];
+}
+
+export interface RunPlaybookInput {
+  playbookId: string;
+  topic: string;
+  workDir?: string | null;
+  assignedTool?: string | null;
+  verifyCmd?: string | null;
+  autoRun?: boolean;
+}
+
+export interface DigestTaskItem {
+  id: string;
+  title: string;
+  status: string;
+  summary: string;
+  clarificationQuestion?: string | null;
+  updatedAt: string;
+}
+
+export interface DigestQuotaAlert {
+  toolKey: string;
+  toolName: string;
+  level: string;
+  message: string;
+}
+
+export interface DailyDigest {
+  generatedAt: string;
+  completed24h: DigestTaskItem[];
+  waitingAction: DigestTaskItem[];
+  failedCount: number;
+  runningCount: number;
+  todoCount: number;
+  activeTriggers: number;
+  nextTriggerAt?: string | null;
+  quotaAlerts: DigestQuotaAlert[];
 }

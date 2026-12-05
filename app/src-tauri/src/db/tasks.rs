@@ -5,12 +5,13 @@ use super::{now_string, Attachment, Task};
 
 // -------------------------------------------------------------------- tasks
 
-const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]')";
+const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer";
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let ctx: String = row.get(6)?;
     let tags: String = row.get(13)?;
     let attachments: String = row.get(15)?;
+    let depends_on: String = row.get(17)?;
     Ok(Task {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -28,13 +29,43 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         tags: serde_json::from_str(&tags).unwrap_or_default(),
         work_dir: row.get(14)?,
         attachments: serde_json::from_str(&attachments).unwrap_or_default(),
+        priority: row.get(16)?,
+        depends_on: serde_json::from_str(&depends_on).unwrap_or_default(),
+        verify_cmd: row.get(18)?,
+        auto_approve: row.get::<_, i64>(19)? != 0,
+        max_retries: row.get(20)?,
+        retry_count: row.get(21)?,
+        clarification_question: row.get(22)?,
+        clarification_answer: row.get(23)?,
     })
 }
 
+pub fn normalize_depends_on(raw: &[String], self_id: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(sid) = self_id {
+            if trimmed == sid {
+                continue;
+            }
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
+    let depends_json =
+        serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
+            .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             task.id,
             task.title,
@@ -51,7 +82,13 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.updated_at,
             tags_to_json(&task.tags),
             task.work_dir,
-            attachments_to_json(&task.attachments)
+            attachments_to_json(&task.attachments),
+            task.priority.clamp(0, 2),
+            depends_json,
+            task.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            if task.auto_approve { 1 } else { 0 },
+            task.max_retries.clamp(0, 5),
+            task.retry_count.max(0)
         ],
     )
     .map_err(|e| format!("创建任务失败: {e}"))?;
@@ -59,10 +96,12 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
 }
 
 pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
-    // 编辑任务等于换了一版需求，上一轮的审核结论（通过/驳回）不再成立，一并清空。
-    // 之前这里不碰 review_note，导致被驳回的任务改完仍挂着旧的驳回原因。
+    // 编辑任务等于换了一版需求，上一轮的审核结论（通过/驳回）与重试计数不再成立，一并重置。
+    let depends_json =
+        serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
+            .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10 WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0 WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -73,10 +112,61 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
             tags_to_json(&task.tags),
             task.id,
             task.work_dir,
-            attachments_to_json(&task.attachments)
+            attachments_to_json(&task.attachments),
+            task.priority.clamp(0, 2),
+            depends_json,
+            task.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            if task.auto_approve { 1 } else { 0 },
+            task.max_retries.clamp(0, 5)
         ],
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
+    Ok(())
+}
+
+/// 失败或验收未通过时递增重试计数，并把原因写入 review_note，状态退回 todo 等候自动重跑
+pub fn increment_task_retry(conn: &Connection, id: &str, reason: &str) -> Result<i64, String> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE tasks SET status='todo', progress=0, retry_count=COALESCE(retry_count,0)+1, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
+        params![reason, now, id],
+    )
+    .map_err(|e| format!("更新任务重试状态失败: {e}"))?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COALESCE(retry_count,0) FROM tasks WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// AI 发起澄清请求：保存问题并将任务置为 waiting_review 等待人工回复
+pub fn set_task_clarification_question(
+    conn: &Connection,
+    id: &str,
+    question: &str,
+) -> Result<(), String> {
+    let now = now_string();
+    let note = format!("[等待人工澄清] {}", question.trim());
+    conn.execute(
+        "UPDATE tasks SET status='waiting_review', clarification_question=?1, review_note=?2, reviewed_at=?3, updated_at=?3 WHERE id=?4",
+        params![question.trim(), note, now, id],
+    )
+    .map_err(|e| format!("写入澄清问题失败: {e}"))?;
+    Ok(())
+}
+
+/// 用户回复澄清问题：清空挂起问题、写入回复并重置为 todo 等待继续执行
+pub fn answer_task_clarification(conn: &Connection, id: &str, answer: &str) -> Result<(), String> {
+    let now = now_string();
+    let note = format!("人工澄清回复：{}", answer.trim());
+    conn.execute(
+        "UPDATE tasks SET status='todo', progress=0, clarification_question=NULL, clarification_answer=?1, review_note=?2, reviewed_at=?3, updated_at=?3 WHERE id=?4",
+        params![answer.trim(), note, now, id],
+    )
+    .map_err(|e| format!("保存澄清回复失败: {e}"))?;
     Ok(())
 }
 
@@ -117,7 +207,7 @@ pub fn apply_review(conn: &Connection, id: &str, approved: bool, note: &str) -> 
 
 pub fn pending_tasks(conn: &Connection, limit: i64) -> Result<Vec<Task>, String> {
     let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'todo' ORDER BY created_at ASC LIMIT ?1"
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'todo' ORDER BY priority DESC, created_at ASC LIMIT ?1"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt

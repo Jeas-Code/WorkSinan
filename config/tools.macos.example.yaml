@@ -28,6 +28,12 @@ scheduler:
   enabled: true
   interval_seconds: 60
   max_concurrency: 2
+  # 派发前通过 FTS5 自动召回相关知识库 / 会议文档条数（0 表示关闭）
+  auto_context_limit: 3
+  # CLI 任务默认执行超时（秒，默认 1800 = 30 分钟，0 表示不限）
+  default_timeout_seconds: 1800
+  # 会议目录新增 Markdown 纪要时自动提取 `- [ ]` 待办并创建任务
+  auto_extract_meeting_todos: false
 
 mcp_server:
   host: "127.0.0.1"
@@ -45,6 +51,8 @@ tools:
     mcp_enabled: true
     usage_format: "json"
     usage_aggregate: "sum"
+    # 额度超限时自动降级切换的备用 CLI 工具列表
+    fallback_tools: ["claude_cli", "antigravity_cli"]
     quota:
       type: "window_limit"
       max_requests_per_5h: 50
@@ -102,6 +110,15 @@ tools:
     executable: "/Applications/Claude.app/Contents/MacOS/Claude"
     args_template: []
     context_file: "CLAUDE.md"
+    mcp_enabled: true
+
+  gemini_desktop:
+    name: "Gemini Desktop"
+    mode: "desktop"
+    # 安装到其他位置或应用名不同时请同步修改
+    executable: "/Applications/Gemini.app/Contents/MacOS/Gemini"
+    args_template: []
+    context_file: "GEMINI.md"
     mcp_enabled: true
 
   workbuddy_desktop:

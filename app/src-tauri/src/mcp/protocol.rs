@@ -63,7 +63,7 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                         "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkSinan 本地任务与知识库服务。可列出待办、读取知识/会议文档、领取并完成任务。"
+                    "instructions": "WorkSinan 本地任务与知识库服务。可列出待办、用 search_workspace_docs 检索知识/会议文档、用 read_workspace_doc 精读原文，并领取与完成任务。"
                 }),
             ))
         }
@@ -102,6 +102,41 @@ fn tool_list() -> Value {
                     "properties": {
                         "limit": { "type": "integer", "description": "最多返回数量，默认 20" }
                     }
+                }
+            },
+            {
+                "name": "search_workspace_docs",
+                "description": "按关键词全文检索本地知识库与会议纪要（FTS5 + BM25 相关性排序），返回匹配文档的相对路径、摘要与命中片段；需要全文时再调用 read_workspace_doc",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "检索关键词，支持空格分隔多个词（例如 'ERP 对账'）"
+                        },
+                        "doc_type": {
+                            "type": "string",
+                            "enum": ["knowledge", "meeting"],
+                            "description": "可选：只检索知识库（knowledge）或会议纪要（meeting）"
+                        },
+                        "tag": {
+                            "type": "string",
+                            "description": "可选：按标签过滤"
+                        },
+                        "updated_after": {
+                            "type": "string",
+                            "description": "可选：起始更新时间，如 2026-11-01"
+                        },
+                        "updated_before": {
+                            "type": "string",
+                            "description": "可选：截止更新时间，如 2026-12-05"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "最多返回条数，默认 10，最大 30"
+                        }
+                    },
+                    "required": ["query"]
                 }
             },
             {
@@ -167,6 +202,65 @@ fn tool_list() -> Value {
                         "reason": { "type": "string", "description": "失败原因" }
                     },
                     "required": ["task_id", "claim_token", "reason"]
+                }
+            },
+            {
+                "name": "create_subtask",
+                "description": "在 WorkSinan 中拆解并创建一个新任务或下游依赖任务（支持设置优先级、depends_on 依赖、自动验收命令 verify_cmd、失败重试 max_retries、自动执行 auto_run）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "任务标题" },
+                        "description": { "type": "string", "description": "任务详细描述" },
+                        "assigned_tool": { "type": "string", "description": "可选：指定工具 key，例如 codex_cli / claude_cli" },
+                        "auto_run": { "type": "boolean", "description": "是否允许巡检自动执行，默认 false" },
+                        "priority": { "type": "integer", "description": "优先级：0 普通 / 1 高 / 2 紧急" },
+                        "depends_on": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：前置依赖任务 ID 列表"
+                        },
+                        "work_dir": { "type": "string", "description": "可选：本地工作目录绝对路径" },
+                        "verify_cmd": { "type": "string", "description": "可选：自动验收命令，如 cargo test" },
+                        "auto_approve": { "type": "boolean", "description": "验收通过后是否自动完成，默认 false" },
+                        "max_retries": { "type": "integer", "description": "最大自动重试次数（0-5）" },
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：任务标签列表"
+                        }
+                    },
+                    "required": ["title"]
+                }
+            },
+            {
+                "name": "write_workspace_doc",
+                "description": "将调研结论、架构决策或排障经验沉淀为 Markdown 文档写入本地知识库（data/knowledge/），并自动同步 SQLite 与 FTS5 全文索引（绝不覆盖已有同名文档）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "知识文档标题" },
+                        "content": { "type": "string", "description": "Markdown 正文内容" },
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：文档标签列表"
+                        }
+                    },
+                    "required": ["title", "content"]
+                }
+            },
+            {
+                "name": "request_clarification",
+                "description": "当任务存在关键需求歧义或高风险决策需要人工拍板时，挂起当前任务、释放并发位并向用户弹窗提问；用户回复后任务会自动恢复执行",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "任务 ID" },
+                        "claim_token": { "type": "string", "description": "claim_task 返回的 claimToken" },
+                        "question": { "type": "string", "description": "需要用户确认的具体问题（建议给出 2-3 个可选方案）" }
+                    },
+                    "required": ["task_id", "claim_token", "question"]
                 }
             }
         ]

@@ -19,7 +19,7 @@ use crate::config::{ConfigBundle, ToolDef};
 use crate::db::{self, Task};
 
 pub use artifacts::{artifact_dir, list_artifacts, read_artifact, ArtifactInfo, ArtifactListing};
-pub use context::{output_dir_for, prepare_context};
+pub use context::{output_dir_for, prepare_context, prepare_context_with_limit};
 pub use desktop::{adopt_external_runs, complete_desktop_task};
 #[cfg(not(target_os = "windows"))]
 pub use process::locate_executable;
@@ -145,38 +145,69 @@ pub async fn dispatch(
         }
     }
 
-    let (task, tool_key, tool) = {
+    let (task, tool_key, tool, fallback_notice) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
         let task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
         let key = tool_key_override
             .or_else(|| task.assigned_tool.clone())
             .ok_or_else(|| "请先为任务选择 AI 工具".to_string())?;
-        let tool = bundle
+        let mut selected_key = key;
+        let mut selected_tool = bundle
             .tools
             .tools
-            .get(&key)
+            .get(&selected_key)
             .cloned()
-            .ok_or_else(|| format!("工具配置不存在: {key}"))?;
-        let check = db::evaluate_quota(&conn, &key, &tool)?;
+            .ok_or_else(|| format!("工具配置不存在: {selected_key}"))?;
+        let mut fallback_notice: Option<String> = None;
+        let check = db::evaluate_quota(&conn, &selected_key, &selected_tool)?;
         if check.level == "exceeded" {
-            return Err(format!(
-                "{} 额度已超限（{}），请更换工具或重置统计",
-                tool.name, check.message
-            ));
+            let mut switched = false;
+            for fb_key in &selected_tool.fallback_tools {
+                let Some(fb_tool) = bundle.tools.tools.get(fb_key) else {
+                    continue;
+                };
+                if fb_tool.mode != "cli" {
+                    continue;
+                }
+                if let Ok(fb_check) = db::evaluate_quota(&conn, fb_key, fb_tool) {
+                    if fb_check.level != "exceeded" {
+                        fallback_notice = Some(format!(
+                            "{} 额度已超限（{}），已自动降级切换为 {}",
+                            selected_tool.name, check.message, fb_tool.name
+                        ));
+                        selected_key = fb_key.clone();
+                        selected_tool = fb_tool.clone();
+                        switched = true;
+                        break;
+                    }
+                }
+            }
+            if !switched {
+                return Err(format!(
+                    "{} 额度已超限（{}），且无可用降级工具，请更换工具或重置统计",
+                    selected_tool.name, check.message
+                ));
+            }
         }
-        if tool.mode != "cli" && tool.mode != "desktop" {
+        if selected_tool.mode != "cli" && selected_tool.mode != "desktop" {
             return Err(format!(
                 "工具 {} 的 mode 配置无效: {}",
-                tool.name, tool.mode
+                selected_tool.name, selected_tool.mode
             ));
         }
-        (task, key, tool)
+        (task, selected_key, selected_tool, fallback_notice)
     };
 
     let context_file = context_file_name(&tool);
     let (out_dir, context_path) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        prepare_context(&workspace_root, &conn, &task, &context_file)?
+        prepare_context_with_limit(
+            &workspace_root,
+            &conn,
+            &task,
+            &context_file,
+            bundle.tools.scheduler.auto_context_limit,
+        )?
     };
     let log_path = out_dir.join("run.log");
     let run_dir = task
@@ -235,6 +266,11 @@ pub async fn dispatch(
             run_dir.display()
         ),
     );
+    if let Some(notice) = fallback_notice {
+        append_log(&log_path, &format!("[WorkSinan] {notice}"));
+        sink.log(&task_id, &format!("[WorkSinan] {notice}"));
+        sink.notify("工具额度自动降级", &notice);
+    }
     sink.status(&task_id, "running", 5);
 
     if tool.mode == "desktop" {
@@ -299,6 +335,9 @@ pub async fn dispatch(
 
     append_log(&log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
 
+    let timeout_seconds = tool
+        .timeout_seconds
+        .unwrap_or(bundle.tools.scheduler.default_timeout_seconds);
     let ctx = CliMonitorCtx {
         task_id: task_id.clone(),
         title: task.title.clone(),
@@ -306,6 +345,13 @@ pub async fn dispatch(
         usage_mode: tool.usage_format.clone(),
         tool: tool.clone(),
         run_id,
+        pid,
+        run_dir: run_dir.clone(),
+        verify_cmd: task.verify_cmd.clone(),
+        auto_approve: task.auto_approve,
+        max_retries: task.max_retries,
+        retry_count: task.retry_count,
+        timeout_seconds,
         log_path: log_path.clone(),
         db_handle: db_handle.clone(),
         running: running.clone(),
@@ -326,10 +372,70 @@ struct CliMonitorCtx {
     usage_mode: Option<String>,
     tool: ToolDef,
     run_id: i64,
+    pid: u32,
+    run_dir: PathBuf,
+    verify_cmd: Option<String>,
+    auto_approve: bool,
+    max_retries: i64,
+    retry_count: i64,
+    timeout_seconds: u64,
     log_path: PathBuf,
     db_handle: Arc<Mutex<Connection>>,
     running: Arc<Mutex<HashMap<String, RunningProc>>>,
     sink: Arc<dyn EventSink>,
+}
+
+/// 执行任务配置的自动验收门禁命令（最多等待 600 秒）
+async fn run_verify_command(
+    run_dir: &Path,
+    cmd_line: &str,
+    log_path: &Path,
+    task_id: &str,
+    sink: &Arc<dyn EventSink>,
+) -> Result<(), String> {
+    let header = format!("[WorkSinan] 开始自动验收门禁：{cmd_line}");
+    append_log(log_path, &header);
+    sink.log(task_id, &header);
+
+    let mut cmd = shell_command(cmd_line);
+    cmd.current_dir(run_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .map_err(|_| "自动验收命令执行超过 10 分钟，已超时中止".to_string())?
+        .map_err(|e| format!("启动验收命令失败: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let tail: Vec<&str> = combined
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    for line in &tail {
+        let tagged = format!("[verify] {line}");
+        append_log(log_path, &tagged);
+        sink.log(task_id, &tagged);
+    }
+    if output.status.success() {
+        let ok_msg = "[WorkSinan] 自动验收门禁通过";
+        append_log(log_path, ok_msg);
+        sink.log(task_id, ok_msg);
+        Ok(())
+    } else {
+        let code = output.status.code().unwrap_or(-1);
+        let excerpt = tail.join("\n");
+        Err(format!(
+            "自动验收命令 `{cmd_line}` 失败（退出码 {code}）：\n{excerpt}"
+        ))
+    }
 }
 
 async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
@@ -340,6 +446,13 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         usage_mode,
         tool,
         run_id,
+        pid,
+        run_dir,
+        verify_cmd,
+        auto_approve,
+        max_retries,
+        retry_count,
+        timeout_seconds,
         log_path,
         db_handle,
         running,
@@ -368,6 +481,9 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut timed_out = false;
+    let mut recent_lines: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(16);
 
     loop {
         tokio::select! {
@@ -380,10 +496,12 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 };
                 append_log(&log_path, &line);
                 sink.log(&task_id, &line);
+                if recent_lines.len() >= 15 {
+                    recent_lines.pop_front();
+                }
+                recent_lines.push_back(line.clone());
 
                 if let Some(parsed) = usage_parser.parse_line(&line) {
-                    // 累计事件取最后一条；增量事件逐条累加，最后按配置二选一，
-                    // 避免 Codex 同时输出 total 与 last 时被重复计算。
                     if !parsed.cumulative.is_empty() {
                         cumulative.merge(parsed.cumulative);
                     }
@@ -392,7 +510,6 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                     }
                     usage_source = parsed.source;
                 }
-                // 工具自身输出百分比时优先采用（只前进、不到 100）
                 if let Some(progress) = parse_progress(&line) {
                     if progress > last_progress && progress < 100 {
                         last_progress = progress;
@@ -401,7 +518,15 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 }
             }
             _ = ticker.tick() => {
-                // 无百分比输出时按运行时长缓慢推进，最高到 92%，完成后再置 100%
+                if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
+                    timed_out = true;
+                    let msg = format!("[WorkSinan] 任务执行超过 {timeout_seconds} 秒，已触发超时熔断");
+                    append_log(&log_path, &msg);
+                    sink.log(&task_id, &msg);
+                    let _ = kill_pid(pid);
+                    let _ = child.kill().await;
+                    break;
+                }
                 let estimated = estimate_progress(started.elapsed());
                 if estimated > last_progress {
                     last_progress = estimated;
@@ -427,16 +552,55 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         map.remove(&task_id);
     }
 
-    let (status, progress) = if aborted {
-        ("failed", last_progress)
-    } else if exit_code == 0 {
-        ("waiting_review", 100)
+    // CLI 正常退出时，如配置了自动验收命令则在工作目录执行门禁检查
+    let mut verify_error: Option<String> = None;
+    if !aborted && !timed_out && exit_code == 0 {
+        if let Some(cmd) = verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            publish_progress(&db_handle, &sink, &task_id, 95);
+            if let Err(err) = run_verify_command(&run_dir, cmd, &log_path, &task_id, &sink).await {
+                verify_error = Some(err);
+            }
+        }
+    }
+
+    let failure_reason: Option<String> = if aborted {
+        None
+    } else if timed_out {
+        Some(format!("执行超过 {timeout_seconds} 秒触发超时熔断"))
+    } else if exit_code != 0 {
+        let tail = recent_lines.iter().cloned().collect::<Vec<_>>().join("\n");
+        Some(format!(
+            "CLI 执行失败（退出码 {exit_code}），最近日志：\n{tail}"
+        ))
     } else {
-        ("failed", last_progress)
+        verify_error
     };
 
-    // 按配置选择统计口径：sum 优先用增量累加；last 优先用工具给出的累计值。
-    // 若工具只输出其中一种，则自动回退到另一种，避免整轮用量为 0。
+    let mut will_retry_attempt: Option<i64> = None;
+    let (status, progress) = if aborted {
+        ("failed", last_progress)
+    } else if let Some(ref reason) = failure_reason {
+        if retry_count < max_retries {
+            let attempt = retry_count + 1;
+            let retry_note = format!("自动自愈重试（第 {attempt}/{max_retries} 次）原因：{reason}");
+            will_retry_attempt = Some(attempt);
+            if let Ok(conn) = db_handle.lock() {
+                let _ = db::increment_task_retry(&conn, &task_id, &retry_note);
+            }
+            ("todo", 0)
+        } else {
+            ("failed", last_progress)
+        }
+    } else if auto_approve {
+        ("done", 100)
+    } else {
+        ("waiting_review", 100)
+    };
+
     let usage = if usage_aggregate == "sum" {
         if !incremental.is_empty() {
             incremental
@@ -465,7 +629,13 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
             1,
             final_usage_source,
         );
-        let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
+        if will_retry_attempt.is_none() {
+            if status == "done" && auto_approve {
+                let _ = db::apply_review(&conn, &task_id, true, "自动验收通过");
+            } else {
+                let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
+            }
+        }
         db::evaluate_quota(&conn, &tool_key, &tool).ok()
     } else {
         None
@@ -484,13 +654,24 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
 
     if aborted {
         sink.notify("任务已中止", &format!("「{title}」已手动中止"));
-    } else if exit_code == 0 {
+    } else if let Some(attempt) = will_retry_attempt {
+        sink.notify(
+            "任务将自动重试",
+            &format!("「{title}」将进入第 {attempt}/{max_retries} 次自动修复重跑"),
+        );
+    } else if status == "done" {
+        sink.notify(
+            "任务已自动验收完成",
+            &format!("「{title}」已通过自动验收并归档"),
+        );
+    } else if status == "waiting_review" {
         sink.notify("任务执行完成", &format!("「{title}」已完成，等待审核产物"));
     } else {
-        sink.notify(
-            "任务执行失败",
-            &format!("「{title}」退出码 {exit_code}，请查看运行日志"),
-        );
+        let detail = failure_reason
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .unwrap_or("请查看运行日志");
+        sink.notify("任务执行失败", &format!("「{title}」{detail}"));
     }
 }
 

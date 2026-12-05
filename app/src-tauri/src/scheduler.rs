@@ -51,13 +51,17 @@ pub fn start_scheduler(
 ) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let (enabled, interval_seconds, max_concurrency, cli_tools) = {
+            let (enabled, interval_seconds, max_concurrency, cli_tools, ordered_cli_tools) = {
                 match cfg.read() {
                     Ok(bundle) => {
                         let mut cli = HashSet::new();
-                        for (key, tool) in &bundle.tools.tools {
-                            if tool.mode == "cli" {
-                                cli.insert(key.clone());
+                        let mut ordered_cli = Vec::new();
+                        for key in crate::config::ordered_tool_keys(&bundle.tools.tools) {
+                            if let Some(tool) = bundle.tools.tools.get(&key) {
+                                if tool.mode == "cli" {
+                                    cli.insert(key.clone());
+                                    ordered_cli.push((key, tool.clone()));
+                                }
                             }
                         }
                         (
@@ -65,43 +69,147 @@ pub fn start_scheduler(
                             bundle.tools.scheduler.interval_seconds.clamp(10, 3600),
                             bundle.tools.scheduler.max_concurrency.max(1),
                             cli,
+                            ordered_cli,
                         )
                     }
-                    Err(_) => (false, 60, 1, HashSet::new()),
+                    Err(_) => (false, 60, 1, HashSet::new(), Vec::new()),
                 }
             };
 
             if enabled {
+                // 1. 先检查并触发到期的定时触发器（Cron / 周期任务）
+                let now_str = db::now_string();
+                let due_triggers = match db.lock() {
+                    Ok(conn) => db::list_due_triggers(&conn, &now_str).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                if !due_triggers.is_empty() {
+                    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    let mut fired = 0usize;
+                    if let Ok(conn) = db.lock() {
+                        for trigger in due_triggers {
+                            let title = trigger.task_title.replace("{date}", &today);
+                            let desc = trigger.task_description.replace("{date}", &today);
+                            let mut task = db::Task::new(
+                                title.clone(),
+                                desc,
+                                trigger.assigned_tool.clone(),
+                                trigger.auto_run,
+                                Vec::new(),
+                            );
+                            task.work_dir = trigger.work_dir.clone();
+                            task.verify_cmd = trigger.verify_cmd.clone();
+                            task.auto_approve = trigger.auto_approve;
+                            task.max_retries = trigger.max_retries;
+                            task.priority = trigger.priority;
+                            task.tags = trigger.tags.clone();
+                            if db::insert_task(&conn, &task).is_ok() {
+                                fired += 1;
+                                if let Ok(next_at) = db::compute_next_run(
+                                    &trigger.schedule_kind,
+                                    &trigger.schedule_value,
+                                ) {
+                                    let _ = db::mark_trigger_fired(
+                                        &conn,
+                                        &trigger.id,
+                                        &now_str,
+                                        &next_at,
+                                    );
+                                }
+                                sink.notify(
+                                    "定时触发器已生成任务",
+                                    &format!("「{}」已自动加入待办队列", title),
+                                );
+                            }
+                        }
+                    }
+                    if fired > 0 {
+                        let _ = app.emit(
+                            "tasks-changed",
+                            json!({ "reason": "trigger-fired", "count": fired }),
+                        );
+                    }
+                }
+
+                // 2. 扫描待办队列并按优先级派发
                 let pending = match db.lock() {
                     Ok(conn) => db::pending_tasks(&conn, 100).unwrap_or_default(),
                     Err(_) => Vec::new(),
                 };
                 let scanned = pending.len();
                 let mut skipped: Vec<SchedulerSkip> = Vec::new();
-                let mut candidates = Vec::new();
+                let mut candidates: Vec<(db::Task, Option<String>)> = Vec::new();
                 for task in pending {
                     if !task.auto_run {
                         continue;
                     }
+                    // 校验前置依赖链：全部前置任务必须已 done，否则暂缓派发
+                    if !task.depends_on.is_empty() {
+                        let mut waiting = Vec::new();
+                        let mut failed_deps = Vec::new();
+                        if let Ok(conn) = db.lock() {
+                            for dep_id in &task.depends_on {
+                                match db::get_task(&conn, dep_id).ok().flatten() {
+                                    Some(dep) if dep.status == "done" => {}
+                                    Some(dep) if dep.status == "failed" => {
+                                        failed_deps.push(dep.title);
+                                    }
+                                    Some(dep) => waiting.push(dep.title),
+                                    None => waiting.push(dep_id.clone()),
+                                }
+                            }
+                        }
+                        if !failed_deps.is_empty() {
+                            skipped.push(SchedulerSkip {
+                                task_id: task.id.clone(),
+                                title: task.title.clone(),
+                                reason: format!("前置任务已失败：{}", failed_deps.join("、")),
+                            });
+                            continue;
+                        }
+                        if !waiting.is_empty() {
+                            skipped.push(SchedulerSkip {
+                                task_id: task.id.clone(),
+                                title: task.title.clone(),
+                                reason: format!("等待前置任务完成：{}", waiting.join("、")),
+                            });
+                            continue;
+                        }
+                    }
+
                     match task.assigned_tool.clone() {
-                        None => skipped.push(SchedulerSkip {
-                            task_id: task.id.clone(),
-                            title: task.title.clone(),
-                            reason: "未分配 AI 工具".to_string(),
-                        }),
+                        None => {
+                            // 智能路由：未指定工具时自动挑选第一个额度未超限的 CLI 工具
+                            let auto_key = db.lock().ok().and_then(|conn| {
+                                ordered_cli_tools.iter().find_map(|(key, tool)| {
+                                    db::evaluate_quota(&conn, key, tool)
+                                        .ok()
+                                        .filter(|q| q.level != "exceeded")
+                                        .map(|_| key.clone())
+                                })
+                            });
+                            match auto_key {
+                                Some(key) => candidates.push((task, Some(key))),
+                                None => skipped.push(SchedulerSkip {
+                                    task_id: task.id.clone(),
+                                    title: task.title.clone(),
+                                    reason: "未分配 AI 工具，且当前无可用 CLI 工具".to_string(),
+                                }),
+                            }
+                        }
                         Some(key) if !cli_tools.contains(&key) => skipped.push(SchedulerSkip {
                             task_id: task.id.clone(),
                             title: task.title.clone(),
                             reason: format!("工具 {key} 不是 CLI 模式或未在配置中启用"),
                         }),
-                        Some(_) => candidates.push(task),
+                        Some(key) => candidates.push((task, Some(key))),
                     }
                 }
 
                 let active = running.lock().map(|m| m.len()).unwrap_or(max_concurrency);
                 let mut slots = max_concurrency.saturating_sub(active);
                 let mut dispatched = 0usize;
-                for task in candidates {
+                for (task, resolved_tool_key) in candidates {
                     if slots == 0 {
                         skipped.push(SchedulerSkip {
                             task_id: task.id.clone(),
@@ -110,13 +218,12 @@ pub fn start_scheduler(
                         });
                         continue;
                     }
-                    let tool_key = task.assigned_tool.clone();
                     match runner::dispatch(
                         db.clone(),
                         cfg.clone(),
                         running.clone(),
                         task.id.clone(),
-                        tool_key,
+                        resolved_tool_key,
                         sink.clone(),
                     )
                     .await
@@ -239,16 +346,45 @@ pub fn start_meeting_watcher(
                 }
             }
             last_emit = Some(Instant::now());
+            let auto_extract = cfg
+                .read()
+                .map(|b| b.tools.scheduler.auto_extract_meeting_todos)
+                .unwrap_or(false);
             let Ok(conn) = db.lock() else { continue };
             match workspace::sync_documents(&conn, &root) {
                 Ok(added) => {
+                    let mut created_todos = 0usize;
                     for doc in added {
                         if doc.doc_type == "meeting" {
                             let _ = app.emit(
                                 "meeting-added",
                                 json!({ "title": doc.title, "relPath": doc.rel_path }),
                             );
+                            if auto_extract {
+                                if let Ok(raw) = workspace::read_document(&root, &doc.rel_path) {
+                                    let todos = workspace::extract_todos(&raw);
+                                    for todo in todos {
+                                        let mut task = db::Task::new(
+                                            todo.text,
+                                            format!("由会议纪要「{}」自动提取", doc.title),
+                                            None,
+                                            false,
+                                            vec![doc.id.clone()],
+                                        );
+                                        task.tags = vec!["会议待办".to_string()];
+                                        if db::insert_task(&conn, &task).is_ok() {
+                                            created_todos += 1;
+                                        }
+                                    }
+                                }
+                            }
                         }
+                    }
+                    if created_todos > 0 {
+                        let _ = app.emit(
+                            "tasks-changed",
+                            json!({ "reason": "meeting-auto-extract", "count": created_todos }),
+                        );
                     }
                     let _ = app.emit("documents-changed", json!({}));
                 }

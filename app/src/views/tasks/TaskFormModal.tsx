@@ -73,6 +73,12 @@ export function TaskFormModal({
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tool, setTool] = useState(defaultTool);
   const [autoRun, setAutoRun] = useState(false);
+  const [priority, setPriority] = useState(0);
+  const [verifyCmd, setVerifyCmd] = useState("");
+  const [autoApprove, setAutoApprove] = useState(false);
+  const [maxRetries, setMaxRetries] = useState(0);
+  const [dependsOnText, setDependsOnText] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState<"create" | "dispatch" | "">("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -90,6 +96,20 @@ export function TaskFormModal({
       setSelectedTags(task.tags ?? []);
       setTool(task.assignedTool ?? "");
       setAutoRun(task.autoRun);
+      setPriority(task.priority ?? 0);
+      setVerifyCmd(task.verifyCmd ?? "");
+      setAutoApprove(task.autoApprove ?? false);
+      setMaxRetries(task.maxRetries ?? 0);
+      setDependsOnText((task.dependsOn ?? []).join(", "));
+      setShowAdvanced(
+        Boolean(
+          (task.priority ?? 0) > 0 ||
+            task.verifyCmd ||
+            task.autoApprove ||
+            (task.maxRetries ?? 0) > 0 ||
+            (task.dependsOn?.length ?? 0) > 0,
+        ),
+      );
       setAttachments(task.attachments ?? []);
     } else {
       setTitle("");
@@ -99,6 +119,12 @@ export function TaskFormModal({
       setSelectedTags([]);
       setTool(defaultTool);
       setAutoRun(false);
+      setPriority(0);
+      setVerifyCmd("");
+      setAutoApprove(false);
+      setMaxRetries(0);
+      setDependsOnText("");
+      setShowAdvanced(false);
       setAttachments([]);
     }
     setSubmitting("");
@@ -246,6 +272,10 @@ export function TaskFormModal({
     if (workDir.trim()) rememberWorkDir(workDir);
     setSubmitting(dispatchNow ? "dispatch" : "create");
     try {
+      const dependsOn = dependsOnText
+        .split(/[\s,，]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
       const input: NewTaskInput = {
         title: title.trim(),
         description: description.trim(),
@@ -254,6 +284,11 @@ export function TaskFormModal({
         autoRun,
         tags: selectedTags,
         workDir: workDir.trim() || null,
+        priority,
+        dependsOn,
+        verifyCmd: verifyCmd.trim() || null,
+        autoApprove,
+        maxRetries,
       };
       const editingId = task?.id;
       let finalId: string | null = editingId ?? createdTaskId.current ?? null;
@@ -471,9 +506,72 @@ export function TaskFormModal({
             <Toggle
               checked={autoRun}
               onChange={setAutoRun}
-              label="允许主动巡检自动执行（仅 CLI 工具）"
+              label="允许主动巡检自动执行（未选工具时自动路由 CLI）"
             />
           </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className="flex w-full items-center justify-between text-left text-xs font-medium text-slate-700"
+          >
+            <span>高级自治设置（优先级 / 验收门禁 / 自愈重试 / 依赖链）</span>
+            <span className="text-[11px] font-normal text-slate-400">
+              {showAdvanced ? "收起" : "展开"}
+            </span>
+          </button>
+          {showAdvanced ? (
+            <div className="mt-3 space-y-3 border-t border-slate-200/80 pt-3">
+              <div className="grid grid-cols-2 gap-4">
+                <Field label="调度优先级">
+                  <select
+                    value={priority}
+                    onChange={(event) => setPriority(Number(event.target.value))}
+                    className={inputClass}
+                  >
+                    <option value={0}>普通</option>
+                    <option value={1}>高优先</option>
+                    <option value={2}>紧急（巡检优先派发）</option>
+                  </select>
+                </Field>
+                <Field label="失败 / 验收不通过自动重试次数">
+                  <select
+                    value={maxRetries}
+                    onChange={(event) => setMaxRetries(Number(event.target.value))}
+                    className={inputClass}
+                  >
+                    <option value={0}>不自动重试</option>
+                    <option value={1}>最多重试 1 次</option>
+                    <option value={2}>最多重试 2 次</option>
+                    <option value={3}>最多重试 3 次</option>
+                  </select>
+                </Field>
+              </div>
+              <Field label="自动验收门禁命令（可选，CLI 正常退出后在工作目录执行）">
+                <input
+                  value={verifyCmd}
+                  onChange={(event) => setVerifyCmd(event.target.value)}
+                  placeholder="例如：cargo test 或 npm run build"
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="前置依赖任务 ID（可选，多个用逗号分隔；前置全部完成后自动派发并注入结论）">
+                <input
+                  value={dependsOnText}
+                  onChange={(event) => setDependsOnText(event.target.value)}
+                  placeholder="粘贴前置任务的完整 ID"
+                  className={inputClass}
+                />
+              </Field>
+              <Toggle
+                checked={autoApprove}
+                onChange={setAutoApprove}
+                label="验收通过后自动流转「已完成」（无需人工点击通过）"
+              />
+            </div>
+          ) : null}
         </div>
       </div>
     </Modal>

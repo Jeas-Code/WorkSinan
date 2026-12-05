@@ -71,6 +71,15 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
     );
     task.tags = tags;
     task.work_dir = normalize_work_dir(input.work_dir)?;
+    task.priority = input.priority.unwrap_or(0).clamp(0, 2);
+    task.depends_on =
+        db::normalize_depends_on(&input.depends_on.unwrap_or_default(), Some(&task.id));
+    task.verify_cmd = input
+        .verify_cmd
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    task.auto_approve = input.auto_approve.unwrap_or(false);
+    task.max_retries = input.max_retries.unwrap_or(0).clamp(0, 5);
     Ok(task)
 }
 

@@ -15,10 +15,13 @@ const MIGRATIONS: &[Migration] = &[
     (4, migrate_task_tags),
     (5, migrate_task_work_dir),
     (6, migrate_task_attachments),
+    (7, migrate_documents_fts),
+    (8, migrate_task_autonomy),
+    (9, migrate_triggers_and_clarification),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 6;
+pub const LATEST_VERSION: i64 = 9;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -320,4 +323,204 @@ fn migrate_task_work_dir(conn: &Connection) -> Result<(), String> {
 /// v6：任务附件清单（JSON 数组，文件本体存放在 data/attachments/<任务ID>/ 下）
 fn migrate_task_attachments(conn: &Connection) -> Result<(), String> {
     add_column_if_missing(conn, "tasks", "attachments", "TEXT DEFAULT '[]'")
+}
+
+/// v7：知识库与会议纪要 FTS5 全文检索表，并回填历史文档索引
+fn migrate_documents_fts(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+            doc_id UNINDEXED,
+            title,
+            tags,
+            summary,
+            body,
+            tokenize = 'unicode61 remove_diacritics 2'
+        );
+        "#,
+    )
+    .map_err(|e| format!("创建文档 FTS5 索引表失败: {e}"))?;
+
+    let existing_docs: Vec<(String, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, COALESCE(tags,''), COALESCE(summary,''), COALESCE(body,'')
+                 FROM documents",
+            )
+            .map_err(|e| format!("读取待回填文档失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| format!("遍历待回填文档失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取历史文档失败: {e}"))?
+    };
+
+    for (id, title, tags, summary, body) in existing_docs {
+        super::documents::sync_document_fts(conn, &id, &title, &tags, &summary, &body)?;
+    }
+    Ok(())
+}
+
+/// v8：任务自治闭环字段（优先级、前置依赖链、自动验收命令、自动通过、自愈重试次数）
+fn migrate_task_autonomy(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "tasks", "priority", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "tasks", "depends_on", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column_if_missing(conn, "tasks", "verify_cmd", "TEXT")?;
+    add_column_if_missing(conn, "tasks", "auto_approve", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "tasks", "max_retries", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "tasks", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_priority_created ON tasks(status, priority DESC, created_at ASC);",
+    )
+    .map_err(|e| format!("创建任务优先级索引失败: {e}"))
+}
+
+/// v9：定时触发器表（triggers）与任务人机澄清字段（clarification_question / clarification_answer）
+fn migrate_triggers_and_clarification(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "tasks", "clarification_question", "TEXT")?;
+    add_column_if_missing(conn, "tasks", "clarification_answer", "TEXT")?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS triggers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            schedule_kind TEXT NOT NULL DEFAULT 'daily',
+            schedule_value TEXT NOT NULL DEFAULT '09:00',
+            task_title TEXT NOT NULL,
+            task_description TEXT DEFAULT '',
+            assigned_tool TEXT,
+            work_dir TEXT,
+            verify_cmd TEXT,
+            auto_run INTEGER NOT NULL DEFAULT 1,
+            auto_approve INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 0,
+            tags TEXT DEFAULT '[]',
+            last_run_at DATETIME,
+            next_run_at DATETIME,
+            created_at DATETIME,
+            updated_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_triggers_due ON triggers(enabled, next_run_at);
+        "#,
+    )
+    .map_err(|e| format!("创建定时触发器表失败: {e}"))
+}
+
+#[cfg(test)]
+mod fts_migration_tests {
+    use super::*;
+    use crate::db;
+
+    #[test]
+    fn migrates_v6_documents_into_fts5_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v6.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..6] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO documents (id, doc_type, title, rel_path, tags, summary, body, updated_at)
+                 VALUES ('doc-legacy', 'meeting', 'ERP 财务对账周会', 'meetings/erp.md', 'ERP,财务', '确认对账接口', '讨论了供应商回款与自动对账流程', '2026-12-01 10:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v6 升级到 v7 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+
+        let hits = db::search_documents(&conn, "ERP 对账", Some("meeting")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel_path, "meetings/erp.md");
+    }
+
+    #[test]
+    fn migrates_v7_to_v9_autonomy_priority_retry_and_clarification() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v7.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..7] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO tasks (id, title, description, status, auto_run, context_doc_ids, progress, created_at, updated_at)
+                 VALUES ('t-normal', '普通历史任务', '老版本任务', 'todo', 1, '[]', 0, '2026-12-01 09:00:00', '2026-12-01 09:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v7 升级到 v9 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+
+        let legacy = db::get_task(&conn, "t-normal")
+            .unwrap()
+            .expect("历史任务应保留");
+        assert_eq!(legacy.priority, 0);
+        assert!(legacy.depends_on.is_empty());
+        assert!(!legacy.auto_approve);
+        assert_eq!(legacy.max_retries, 0);
+        assert_eq!(legacy.retry_count, 0);
+        assert!(legacy.clarification_question.is_none());
+
+        // 紧急任务应排在更早创建的普通任务之前
+        let mut urgent = db::Task::new(
+            "紧急任务".to_string(),
+            String::new(),
+            None,
+            true,
+            Vec::new(),
+        );
+        urgent.priority = 2;
+        urgent.max_retries = 2;
+        urgent.verify_cmd = Some("cargo test".to_string());
+        urgent.auto_approve = true;
+        db::insert_task(&conn, &urgent).unwrap();
+
+        let pending = db::pending_tasks(&conn, 10).unwrap();
+        assert_eq!(pending[0].id, urgent.id, "高优先级任务应排在待办队列最前");
+
+        // 自愈重试递增并写入原因
+        let count = db::increment_task_retry(&conn, &urgent.id, "单测失败重试").unwrap();
+        assert_eq!(count, 1);
+        let retried = db::get_task(&conn, &urgent.id).unwrap().unwrap();
+        assert_eq!(retried.status, "todo");
+        assert_eq!(retried.retry_count, 1);
+        assert_eq!(retried.review_note.as_deref(), Some("单测失败重试"));
+
+        // 澄清提问与人工回复往返
+        db::set_task_clarification_question(&conn, &urgent.id, "是否保留旧接口兼容？").unwrap();
+        let waiting = db::get_task(&conn, &urgent.id).unwrap().unwrap();
+        assert_eq!(waiting.status, "waiting_review");
+        assert_eq!(
+            waiting.clarification_question.as_deref(),
+            Some("是否保留旧接口兼容？")
+        );
+
+        db::answer_task_clarification(&conn, &urgent.id, "保留兼容 30 天").unwrap();
+        let resumed = db::get_task(&conn, &urgent.id).unwrap().unwrap();
+        assert_eq!(resumed.status, "todo");
+        assert!(resumed.clarification_question.is_none());
+        assert_eq!(
+            resumed.clarification_answer.as_deref(),
+            Some("保留兼容 30 天")
+        );
+    }
 }

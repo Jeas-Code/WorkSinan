@@ -3,6 +3,7 @@ mod migrations;
 mod quota;
 mod runs;
 mod tasks;
+mod triggers;
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,8 @@ use serde::{Deserialize, Serialize};
 pub use documents::{
     all_document_rel_paths, delete_document_by_rel, get_document_by_id, get_document_by_rel,
     list_document_versions, list_documents, read_document_version, record_document_version,
-    replace_context_doc_id, search_documents, upsert_document, DocumentVersion, DOC_VERSION_KEEP,
+    replace_context_doc_id, search_documents, search_documents_with_options, tokenize_for_fts,
+    upsert_document, DocumentSearchOptions, DocumentVersion, DOC_VERSION_KEEP,
 };
 pub use migrations::{init, LATEST_VERSION};
 pub use quota::{
@@ -22,11 +24,16 @@ pub use runs::{
     reset_interrupted_tasks, set_run_pid, ExternalRun,
 };
 pub use tasks::{
-    apply_review, claim_task_for_mcp, create_tag, delete_tag, delete_task, get_task, insert_task,
-    list_tags, normalize_tag, normalize_tags, pending_tasks, search_tasks, set_task_attachments,
-    set_task_dispatch, set_task_output_dir, set_task_progress, set_task_status, task_status_counts,
-    task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage, WorkDirCount, TAG_MAX_LEN,
-    TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
+    answer_task_clarification, apply_review, claim_task_for_mcp, create_tag, delete_tag,
+    delete_task, get_task, increment_task_retry, insert_task, list_tags, normalize_depends_on,
+    normalize_tag, normalize_tags, pending_tasks, search_tasks, set_task_attachments,
+    set_task_clarification_question, set_task_dispatch, set_task_output_dir, set_task_progress,
+    set_task_status, task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo,
+    TaskPage, WorkDirCount, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
+};
+pub use triggers::{
+    compute_next_run, delete_trigger, get_trigger, insert_trigger, list_due_triggers,
+    list_triggers, mark_trigger_fired, update_trigger, Trigger,
 };
 
 pub fn now_string() -> String {
@@ -78,6 +85,30 @@ pub struct Task {
     pub work_dir: Option<String>,
     /// 任务分类标签（自由文本，规范化后存 JSON 数组）
     pub tags: Vec<String>,
+    /// 调度优先级：0 普通 / 1 高 / 2 紧急
+    #[serde(default)]
+    pub priority: i64,
+    /// 前置依赖任务 ID 列表：全部完成后当前任务才可被调度，且前置结论自动注入上下文
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// 可选自动验收命令（例如 `cargo test` / `npm test`），CLI 正常退出后在工作目录执行
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    /// 验收通过后自动流转 done，无需人工点击审核
+    #[serde(default)]
+    pub auto_approve: bool,
+    /// 失败或验收不通过时的最大自动重试次数（0 表示不重试）
+    #[serde(default)]
+    pub max_retries: i64,
+    /// 已自动重试的次数
+    #[serde(default)]
+    pub retry_count: i64,
+    /// AI 通过 MCP 发起的人工澄清问题（非空表示等待用户回复）
+    #[serde(default)]
+    pub clarification_question: Option<String>,
+    /// 用户对澄清问题的回复（恢复执行时自动注入上下文）
+    #[serde(default)]
+    pub clarification_answer: Option<String>,
     pub output_dir: Option<String>,
     pub progress: i64,
     pub review_note: Option<String>,
@@ -133,6 +164,14 @@ impl Task {
             attachments: Vec::new(),
             work_dir: None,
             tags: Vec::new(),
+            priority: 0,
+            depends_on: Vec::new(),
+            verify_cmd: None,
+            auto_approve: false,
+            max_retries: 0,
+            retry_count: 0,
+            clarification_question: None,
+            clarification_answer: None,
             output_dir: None,
             progress: 0,
             review_note: None,

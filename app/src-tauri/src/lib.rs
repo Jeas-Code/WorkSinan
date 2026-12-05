@@ -374,7 +374,16 @@ pub fn run() {
             commands::system::restart_mcp_server,
             commands::system::mcp_config_snippet,
             commands::system::detect_mcp_clients,
-            commands::system::write_mcp_config_file
+            commands::system::write_mcp_config_file,
+            commands::autonomy::list_triggers,
+            commands::autonomy::create_trigger,
+            commands::autonomy::update_trigger,
+            commands::autonomy::delete_trigger,
+            commands::autonomy::run_trigger_now,
+            commands::autonomy::answer_clarification,
+            commands::autonomy::list_playbooks,
+            commands::autonomy::run_playbook,
+            commands::autonomy::get_daily_digest
         ])
         .run(tauri::generate_context!())
         .expect("启动 WorkSinan 失败");

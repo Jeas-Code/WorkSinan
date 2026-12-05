@@ -1,3 +1,4 @@
+pub mod autonomy;
 pub mod docs;
 pub mod monitor;
 pub mod system;
@@ -20,6 +21,9 @@ pub struct SchedulerDto {
     pub enabled: bool,
     pub interval_seconds: u64,
     pub max_concurrency: usize,
+    pub auto_context_limit: usize,
+    pub default_timeout_seconds: u64,
+    pub auto_extract_meeting_todos: bool,
 }
 
 #[derive(Serialize)]
@@ -117,6 +121,11 @@ pub struct NewTaskDto {
     pub auto_run: Option<bool>,
     pub tags: Option<Vec<String>>,
     pub work_dir: Option<String>,
+    pub priority: Option<i64>,
+    pub depends_on: Option<Vec<String>>,
+    pub verify_cmd: Option<String>,
+    pub auto_approve: Option<bool>,
+    pub max_retries: Option<i64>,
 }
 
 // ------------------------------------------------------------------ 辅助
@@ -160,6 +169,9 @@ pub(crate) fn build_bootstrap(state: &AppState) -> Result<BootstrapDto, String> 
             enabled: bundle.tools.scheduler.enabled,
             interval_seconds: bundle.tools.scheduler.interval_seconds,
             max_concurrency: bundle.tools.scheduler.max_concurrency,
+            auto_context_limit: bundle.tools.scheduler.auto_context_limit,
+            default_timeout_seconds: bundle.tools.scheduler.default_timeout_seconds,
+            auto_extract_meeting_todos: bundle.tools.scheduler.auto_extract_meeting_todos,
         },
         mcp: McpConfigDto {
             host: config::sanitize_mcp_host(&bundle.tools.mcp_server.host),

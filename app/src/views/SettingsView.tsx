@@ -21,6 +21,7 @@ import {
 import { useConfirm } from "../lib/confirm";
 import { TrashSection } from "./settings/TrashSection";
 import { SchedulerSection } from "./settings/SchedulerSection";
+import { TriggersSection } from "./settings/TriggersSection";
 import { McpSection } from "./settings/McpSection";
 
 interface Props {
@@ -225,6 +226,8 @@ export default function SettingsView({
             refreshBootstrap={refreshBootstrap}
             notify={notify}
           />
+
+          <TriggersSection bootstrap={bootstrap} notify={notify} />
 
           <SectionCard
             title="AI 工具注册表（config/tools.yaml）"

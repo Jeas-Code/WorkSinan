@@ -41,6 +41,12 @@ pub struct ToolDef {
     /// 多轮输出的用量聚合方式：last（取最后一条累计值，默认）/ sum（逐条累加）
     #[serde(default)]
     pub usage_aggregate: Option<String>,
+    /// 额度超限时自动降级切换的备用 CLI 工具 key 列表（按顺序尝试）
+    #[serde(default)]
+    pub fallback_tools: Vec<String>,
+    /// 单工具级 CLI 执行超时（秒），为空时使用 scheduler.default_timeout_seconds
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +57,15 @@ pub struct SchedulerConfig {
     pub interval_seconds: u64,
     #[serde(default = "default_concurrency")]
     pub max_concurrency: usize,
+    /// 派发前通过 FTS5 自动召回相关知识/会议文档的条数（0 表示关闭）
+    #[serde(default = "default_auto_context_limit")]
+    pub auto_context_limit: usize,
+    /// CLI 任务默认执行超时（秒，默认 1800 = 30 分钟，0 表示不限）
+    #[serde(default = "default_timeout_seconds")]
+    pub default_timeout_seconds: u64,
+    /// 会议目录落盘新纪要时是否自动提取 `- [ ]` 待办并创建任务
+    #[serde(default)]
+    pub auto_extract_meeting_todos: bool,
 }
 
 fn default_enabled() -> bool {
@@ -62,6 +77,12 @@ fn default_interval() -> u64 {
 fn default_concurrency() -> usize {
     2
 }
+fn default_auto_context_limit() -> usize {
+    3
+}
+fn default_timeout_seconds() -> u64 {
+    1800
+}
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -69,6 +90,9 @@ impl Default for SchedulerConfig {
             enabled: true,
             interval_seconds: 60,
             max_concurrency: 2,
+            auto_context_limit: default_auto_context_limit(),
+            default_timeout_seconds: default_timeout_seconds(),
+            auto_extract_meeting_todos: false,
         }
     }
 }
@@ -209,6 +233,9 @@ scheduler:
   enabled: true
   interval_seconds: 60
   max_concurrency: 2
+  auto_context_limit: 3
+  default_timeout_seconds: 1800
+  auto_extract_meeting_todos: false
 mcp_server:
   host: "127.0.0.1"
   port: 18765
@@ -223,6 +250,7 @@ tools:
     context_file: "AGENTS.md"
     usage_format: "json"
     usage_aggregate: "sum"
+    fallback_tools: ["claude_cli", "antigravity_cli"]
     quota:
       type: "window_limit"
       max_requests_per_5h: 50
@@ -269,6 +297,13 @@ tools:
     executable: "claude-desktop"
     args_template: []
     context_file: "CLAUDE.md"
+    mcp_enabled: true
+  gemini_desktop:
+    name: "Gemini Desktop"
+    mode: "desktop"
+    executable: "gemini-desktop"
+    args_template: []
+    context_file: "GEMINI.md"
     mcp_enabled: true
   workbuddy_desktop:
     name: "WorkBuddy"
@@ -397,6 +432,24 @@ pub fn validate_tools_config(cfg: &ToolsConfig) -> Result<(), String> {
                 ));
             }
         }
+        for (index, fb) in tool.fallback_tools.iter().enumerate() {
+            if fb == key {
+                errors.push(format!(
+                    "{path}.fallback_tools[{index}]: 不能将工具自身配置为降级目标"
+                ));
+            } else if !cfg.tools.contains_key(fb) {
+                errors.push(format!(
+                    "{path}.fallback_tools[{index}]: 降级工具 {fb} 不存在"
+                ));
+            }
+        }
+        if let Some(timeout) = tool.timeout_seconds {
+            if (1..30).contains(&timeout) {
+                errors.push(format!(
+                    "{path}.timeout_seconds: 超时时间不能小于 30 秒（0 表示不限）"
+                ));
+            }
+        }
         for (index, arg) in tool.args_template.iter().enumerate() {
             let mut rest = arg.as_str();
             while let Some(start) = rest.find('{') {
@@ -483,6 +536,9 @@ pub fn update_scheduler(
     enabled: bool,
     interval_seconds: u64,
     max_concurrency: usize,
+    auto_context_limit: Option<usize>,
+    default_timeout_seconds: Option<u64>,
+    auto_extract_meeting_todos: Option<bool>,
 ) -> Result<ConfigBundle, String> {
     let interval = interval_seconds.max(10);
     let concurrency = max_concurrency.max(1);
@@ -491,7 +547,11 @@ pub fn update_scheduler(
     let mut value: serde_yaml::Value =
         serde_yaml::from_str(&raw).map_err(|e| format!("解析 tools.yaml 失败: {e}"))?;
     if let serde_yaml::Value::Mapping(map) = &mut value {
-        let mut sc = serde_yaml::Mapping::new();
+        let key = serde_yaml::Value::String("scheduler".into());
+        let mut sc = match map.get(&key) {
+            Some(serde_yaml::Value::Mapping(existing)) => existing.clone(),
+            _ => serde_yaml::Mapping::new(),
+        };
         sc.insert(
             serde_yaml::Value::String("enabled".into()),
             serde_yaml::Value::Bool(enabled),
@@ -504,10 +564,25 @@ pub fn update_scheduler(
             serde_yaml::Value::String("max_concurrency".into()),
             serde_yaml::Value::Number(serde_yaml::Number::from(concurrency)),
         );
-        map.insert(
-            serde_yaml::Value::String("scheduler".into()),
-            serde_yaml::Value::Mapping(sc),
-        );
+        if let Some(limit) = auto_context_limit {
+            sc.insert(
+                serde_yaml::Value::String("auto_context_limit".into()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(limit.min(10))),
+            );
+        }
+        if let Some(timeout) = default_timeout_seconds {
+            sc.insert(
+                serde_yaml::Value::String("default_timeout_seconds".into()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(timeout)),
+            );
+        }
+        if let Some(extract) = auto_extract_meeting_todos {
+            sc.insert(
+                serde_yaml::Value::String("auto_extract_meeting_todos".into()),
+                serde_yaml::Value::Bool(extract),
+            );
+        }
+        map.insert(key, serde_yaml::Value::Mapping(sc));
     }
     let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;
@@ -529,13 +604,14 @@ pub fn sanitize_mcp_host(host: &str) -> String {
 
 /// 常用工具的展示顺序，未列出的按名称排序追加
 pub fn ordered_tool_keys(tools: &HashMap<String, ToolDef>) -> Vec<String> {
-    const PREFERRED: [&str; 8] = [
+    const PREFERRED: [&str; 9] = [
         "codex_cli",
         "claude_cli",
         "antigravity_cli",
         "codex_desktop",
         "antigravity_desktop",
         "claude_desktop",
+        "gemini_desktop",
         "workbuddy_desktop",
         "trae_cn_desktop",
     ];

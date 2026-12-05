@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
   FolderTree,
+  GitBranch,
   ListTodo,
   Loader2,
   Plus,
@@ -39,6 +40,11 @@ import { TaskCard } from "./tasks/TaskCard";
 import { TaskFormModal } from "./tasks/TaskFormModal";
 import { TaskDetailDrawer } from "./tasks/TaskDetailDrawer";
 import { DesktopCompleteModal, ReviewModal } from "./tasks/TaskModals";
+import {
+  ClarificationModal,
+  DailyDigestBanner,
+  PlaybookModal,
+} from "./tasks/AutonomyModals";
 
 interface Props {
   bootstrap: Bootstrap;
@@ -67,13 +73,16 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const pageSize = 50;
   const [loadingMore, setLoadingMore] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
+  const [showPlaybook, setShowPlaybook] = useState(false);
   const [editTask, setEditTask] = useState<TaskItem | null>(null);
   const [detail, setDetail] = useState<{
     task: TaskItem;
     tab: DetailTabKey;
   } | null>(null);
   const [reviewTarget, setReviewTarget] = useState<TaskItem | null>(null);
+  const [clarifyTarget, setClarifyTarget] = useState<TaskItem | null>(null);
   const [desktopTarget, setDesktopTarget] = useState<TaskItem | null>(null);
+  const [digestTick, setDigestTick] = useState(0);
   const [busyId, setBusyId] = useState("");
   const [loading, setLoading] = useState(true);
   const [tagOptions, setTagOptions] = useState<TagInfo[]>([]);
@@ -171,8 +180,14 @@ export default function TasksView({ bootstrap, notify }: Props) {
   }, []);
 
   // 高频进度/产物事件合并刷新：多任务并行跑时避免连续触发全量列表 IPC 查询
-  useTauriEvent("tasks-changed", () => void loadTasks());
-  useTauriEvents(TASK_PROGRESS_EVENTS, () => void loadTasks(), { debounceMs: 150 });
+  useTauriEvent("tasks-changed", () => {
+    void loadTasks();
+    setDigestTick((n) => n + 1);
+  });
+  useTauriEvents(TASK_PROGRESS_EVENTS, () => {
+    void loadTasks();
+    setDigestTick((n) => n + 1);
+  }, { debounceMs: 150 });
   useTauriEvent("tags-changed", () => void loadTags());
 
   const groups = useMemo(
@@ -296,6 +311,29 @@ export default function TasksView({ bootstrap, notify }: Props) {
       setReviewTarget(null);
       setDetail(null);
       await loadTasks();
+      setDigestTick((n) => n + 1);
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const handleAnswerClarification = async (
+    task: TaskItem,
+    answer: string,
+    dispatchNow: boolean,
+  ) => {
+    setBusyId(task.id);
+    try {
+      await api.answerClarification(task.id, answer, dispatchNow);
+      notify(
+        dispatchNow ? "已回复澄清并重新派发任务" : "已保存回复，任务已回到待办",
+        "success",
+      );
+      setClarifyTarget(null);
+      await loadTasks();
+      setDigestTick((n) => n + 1);
     } catch (error) {
       notify(errText(error), "error");
     } finally {
@@ -317,6 +355,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
         onDelete={handleDelete}
         onEdit={setEditTask}
         onReview={setReviewTarget}
+        onClarify={setClarifyTarget}
         onCompleteDesktop={setDesktopTarget}
         onCopyAttachments={(item) => void copyAttachments(item)}
         onOpenDetail={handleOpenDetail}
@@ -338,6 +377,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
           <div className="flex items-center gap-2">
             <SecondaryButton onClick={() => void loadTasks()}>
               <RefreshCw size={14} /> 刷新
+            </SecondaryButton>
+            <SecondaryButton onClick={() => setShowPlaybook(true)}>
+              <GitBranch size={14} /> 流水线
             </SecondaryButton>
             <PrimaryButton onClick={() => setShowCreate(true)}>
               <Plus size={15} /> 新建待办
@@ -414,6 +456,18 @@ export default function TasksView({ bootstrap, notify }: Props) {
       </header>
 
       <div className="flex-1 space-y-3 overflow-y-auto px-8 py-6">
+        <DailyDigestBanner
+          refreshSignal={digestTick}
+          onOpenReviewFilter={() => setFilter("waiting_review")}
+          onSelectClarification={(taskId) => {
+            const hit = tasks.find((item) => item.id === taskId);
+            if (hit) {
+              setClarifyTarget(hit);
+            } else {
+              setFilter("waiting_review");
+            }
+          }}
+        />
         {loading ? (
           <div className="flex justify-center py-20 text-slate-400">
             <Loader2 className="animate-spin" />
@@ -522,6 +576,28 @@ export default function TasksView({ bootstrap, notify }: Props) {
           busy={busyId === desktopTarget.id}
           onClose={() => setDesktopTarget(null)}
           onSubmit={(summary) => void handleCompleteDesktop(desktopTarget, summary)}
+        />
+      ) : null}
+
+      <PlaybookModal
+        open={showPlaybook}
+        onClose={() => setShowPlaybook(false)}
+        bootstrap={bootstrap}
+        notify={notify}
+        onCreated={() => {
+          void loadTasks();
+          setDigestTick((n) => n + 1);
+        }}
+      />
+
+      {clarifyTarget ? (
+        <ClarificationModal
+          task={clarifyTarget}
+          busy={busyId === clarifyTarget.id}
+          onClose={() => setClarifyTarget(null)}
+          onSubmit={(answer, dispatchNow) =>
+            void handleAnswerClarification(clarifyTarget, answer, dispatchNow)
+          }
         />
       ) : null}
     </div>

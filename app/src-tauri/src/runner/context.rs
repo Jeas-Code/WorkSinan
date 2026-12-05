@@ -35,6 +35,66 @@ pub(crate) fn context_file_name(tool: &ToolDef) -> String {
 const WORK_DIR_MAX_DEPTH: usize = 3;
 const WORK_DIR_MAX_ENTRIES: usize = 300;
 
+/// 关联文档内联写入上下文文件的字符预算，防止多篇长文档撑爆 AI 上下文窗口。
+pub(crate) const CONTEXT_DOCS_MAX_CHARS: usize = 36_000;
+pub(crate) const SINGLE_DOC_MAX_CHARS: usize = 12_000;
+const MIN_INLINE_DOC_CHARS: usize = 400;
+
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---") {
+            return rest[end + 4..].trim_start_matches(['\n', '\r']);
+        }
+    }
+    trimmed
+}
+
+fn extract_markdown_outline(content: &str, max_headings: usize) -> Vec<String> {
+    let mut headings = Vec::new();
+    let mut in_fence = false;
+    for line in strip_frontmatter(content).lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            headings.push(trimmed.to_string());
+            if headings.len() >= max_headings {
+                break;
+            }
+        }
+    }
+    headings
+}
+
+fn extract_summary_line(content: &str, max_chars: usize) -> String {
+    for line in strip_frontmatter(content).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("<!--") {
+            let clean = trimmed.trim_start_matches(['-', '*', '>']).trim();
+            let mut summary: String = clean.chars().take(max_chars).collect();
+            if clean.chars().count() > max_chars {
+                summary.push('…');
+            }
+            return summary;
+        }
+    }
+    String::new()
+}
+
+fn absolute_doc_path(workspace_root: Option<&Path>, rel_path: &str) -> Option<PathBuf> {
+    let root = workspace_root?;
+    if rel_path.is_empty() {
+        return None;
+    }
+    Some(root.join("data").join(rel_path))
+}
+
 fn collect_work_dir_entries(
     dir: &Path,
     base: &Path,
@@ -143,6 +203,16 @@ pub(crate) fn build_context_content(
         out.push_str(note);
         out.push('\n');
     }
+    if let Some(answer) = task
+        .clarification_answer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("\n## 用户对澄清问题的最新回复\n\n");
+        out.push_str(answer);
+        out.push('\n');
+    }
     out.push_str("\n## 本地工作目录\n\n");
     match task.work_dir.as_deref() {
         Some(dir) => {
@@ -156,15 +226,59 @@ pub(crate) fn build_context_content(
     }
     out.push_str("\n## 关联知识库 / 会议文档\n\n");
     if docs.is_empty() {
-        out.push_str("（本次任务未关联文档）\n");
+        out.push_str(
+            "（本次任务未关联文档；如需查阅历史资料，可通过 MCP `search_workspace_docs` 检索并用 `read_workspace_doc` 读取原文。）\n",
+        );
     } else {
+        let mut remaining_chars = CONTEXT_DOCS_MAX_CHARS;
         for (rel_path, title, content) in docs {
             out.push_str(&format!("### {title}\n\n"));
             if !rel_path.is_empty() {
-                out.push_str(&format!("> 来源: {rel_path}\n\n"));
+                out.push_str(&format!("> 来源: {rel_path}\n"));
+                if let Some(abs) = absolute_doc_path(workspace_root, rel_path) {
+                    out.push_str(&format!("> 路径: {}\n", abs.display()));
+                }
+                out.push('\n');
             }
-            out.push_str(content.trim());
-            out.push_str("\n\n---\n\n");
+            let trimmed = content.trim();
+            let total_chars = trimmed.chars().count();
+            if remaining_chars < MIN_INLINE_DOC_CHARS {
+                // 总预算耗尽时降级为紧凑索引卡片，避免撑爆上下文窗口
+                let summary = extract_summary_line(trimmed, 160);
+                if !summary.is_empty() {
+                    out.push_str(&format!("- 摘要: {summary}\n"));
+                }
+                let outline = extract_markdown_outline(trimmed, 8);
+                if !outline.is_empty() {
+                    out.push_str("- 标题大纲:\n");
+                    for heading in outline {
+                        out.push_str(&format!("  - {heading}\n"));
+                    }
+                }
+                out.push_str(&format!(
+                    "\n（受总上下文预算上限 {CONTEXT_DOCS_MAX_CHARS} 字符限制，该文档未内联正文，共 {total_chars} 字符；如需全文请调用 MCP `read_workspace_doc(\"{rel_path}\")` 或按上方路径直接读取。）\n\n---\n\n"
+                ));
+            } else if total_chars <= SINGLE_DOC_MAX_CHARS && total_chars <= remaining_chars {
+                out.push_str(trimmed);
+                out.push_str("\n\n---\n\n");
+                remaining_chars = remaining_chars.saturating_sub(total_chars);
+            } else {
+                let allowed = remaining_chars.min(SINGLE_DOC_MAX_CHARS);
+                let outline = extract_markdown_outline(trimmed, 10);
+                if !outline.is_empty() {
+                    out.push_str("#### 文档大纲\n\n");
+                    for heading in outline {
+                        out.push_str(&format!("- {heading}\n"));
+                    }
+                    out.push('\n');
+                }
+                let excerpt: String = trimmed.chars().take(allowed).collect();
+                out.push_str(&excerpt);
+                out.push_str(&format!(
+                    "\n\n…（正文已按预算截断，保留前 {allowed} / {total_chars} 字符；如需完整内容请调用 MCP `read_workspace_doc(\"{rel_path}\")` 或按上方路径直接读取。）\n\n---\n\n"
+                ));
+                remaining_chars = remaining_chars.saturating_sub(allowed);
+            }
         }
     }
     out.push_str("\n## 任务附件\n\n");
@@ -196,7 +310,129 @@ pub(crate) fn build_context_content(
             ));
         }
     }
+    if let Some(cmd) = task
+        .verify_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("\n## 自动验收要求\n\n");
+        out.push_str(&format!(
+            "任务完成后 WorkSinan 会自动执行验收命令：`{cmd}`。请确保最终结果可通过该检查。\n"
+        ));
+    }
     out.push_str("\n> 本文件由 WorkSinan 自动生成，用于向 AI 工具注入任务上下文。\n");
+    out
+}
+
+/// 基于任务标题、标签与描述关键词，自动通过 FTS5 召回高相关知识库/会议文档（排除已手动关联的文档）
+pub(crate) fn load_auto_recalled_docs(
+    conn: &Connection,
+    root: &Path,
+    task: &Task,
+    limit: usize,
+) -> Vec<(String, String, String)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let existing: std::collections::HashSet<&str> =
+        task.context_doc_ids.iter().map(String::as_str).collect();
+    let mut queries: Vec<String> = Vec::new();
+    let title = task.title.trim();
+    if !title.is_empty() {
+        queries.push(title.to_string());
+    }
+    for tag in &task.tags {
+        let t = tag.trim();
+        if !t.is_empty() {
+            queries.push(t.to_string());
+        }
+    }
+    for token in title.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '，' | '。' | '：' | ':' | '/' | '-' | '（' | '）' | '(' | ')' | '、'
+            )
+    }) {
+        let t = token.trim();
+        if t.chars().count() >= 2 && t != title {
+            queries.push(t.to_string());
+        }
+    }
+
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut recalled = Vec::new();
+    let opts = db::DocumentSearchOptions {
+        limit: Some(limit + existing.len() + 2),
+        ..Default::default()
+    };
+    for query in queries {
+        if recalled.len() >= limit {
+            break;
+        }
+        let Ok(hits) = db::search_documents_with_options(conn, &query, &opts) else {
+            continue;
+        };
+        for hit in hits {
+            if recalled.len() >= limit {
+                break;
+            }
+            if existing.contains(hit.id.as_str()) || !seen_ids.insert(hit.id.clone()) {
+                continue;
+            }
+            let content = workspace::read_document(root, &hit.rel_path)
+                .unwrap_or_else(|_| hit.summary.clone());
+            let clipped: String = content.chars().take(4000).collect();
+            let body = if content.chars().count() > 4000 {
+                format!(
+                    "{clipped}\n\n（……正文已截断，完整内容请读取 {}）",
+                    hit.rel_path
+                )
+            } else {
+                clipped
+            };
+            recalled.push((hit.rel_path, format!("[自动召回] {}", hit.title), body));
+        }
+    }
+    recalled
+}
+
+/// 加载前置依赖任务的标题与 RESULT.md 摘要，自动注入下游任务上下文
+pub(crate) fn load_dependency_summaries(
+    conn: &Connection,
+    root: &Path,
+    task: &Task,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for dep_id in &task.depends_on {
+        let Ok(Some(dep)) = db::get_task(conn, dep_id) else {
+            continue;
+        };
+        let dep_dir = dep
+            .output_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| output_dir_for(root, &dep.id));
+        let result_path = dep_dir.join("RESULT.md");
+        let summary = fs::read_to_string(&result_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "（前置任务状态：{}，未找到 RESULT.md，产物目录：{}）",
+                    dep.status,
+                    dep_dir.display()
+                )
+            });
+        let clipped: String = summary.chars().take(3000).collect();
+        out.push((
+            dep_dir.to_string_lossy().to_string(),
+            format!("[前置任务结论] {}", dep.title),
+            clipped,
+        ));
+    }
     out
 }
 
@@ -275,7 +511,7 @@ pub(crate) fn build_prompt(task: &Task, context_path: &Path, output_dir: &Path) 
         .map(|dir| format!("本地工作目录：{dir}。"))
         .unwrap_or_default();
     format!(
-        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{review_hint}{work_dir_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单）已写入 {}，请先阅读该文件并按其要求执行。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
+        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{review_hint}{work_dir_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单）已写入 {}，请先阅读该文件并按其要求执行。如需查阅更多历史知识库或会议纪要，可先通过 MCP search_workspace_docs 检索，再用 read_workspace_doc 读取原文。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
         context_path.display(),
         output_dir.display()
     )
@@ -302,16 +538,34 @@ pub(crate) fn substitute(template: &str, vars: &TemplateVars) -> String {
         .replace("{work_dir}", &vars.work_dir)
 }
 
-/// 创建产物目录并向其中写入上下文文件，返回 (产物目录, 上下文文件路径)
+/// 创建产物目录并向其中写入上下文文件（默认开启 FTS5 自动召回最多 3 篇相关文档）
 pub fn prepare_context(
     workspace_root: &Path,
     conn: &Connection,
     task: &Task,
     context_file: &str,
 ) -> Result<(PathBuf, PathBuf), String> {
+    prepare_context_with_limit(workspace_root, conn, task, context_file, 3)
+}
+
+/// 创建产物目录并向其中写入上下文文件，支持按配置控制自动知识召回条数
+pub fn prepare_context_with_limit(
+    workspace_root: &Path,
+    conn: &Connection,
+    task: &Task,
+    context_file: &str,
+    auto_context_limit: usize,
+) -> Result<(PathBuf, PathBuf), String> {
     let out_dir = output_dir_for(workspace_root, &task.id);
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
-    let docs = load_context_docs(conn, workspace_root, task)?;
+    let mut docs = load_dependency_summaries(conn, workspace_root, task);
+    docs.extend(load_context_docs(conn, workspace_root, task)?);
+    docs.extend(load_auto_recalled_docs(
+        conn,
+        workspace_root,
+        task,
+        auto_context_limit,
+    ));
     let context = build_context_content(task, &docs, Some(workspace_root));
     let context_path = out_dir.join(context_file);
     fs::write(&context_path, context).map_err(|e| format!("写入上下文文件失败: {e}"))?;
@@ -337,6 +591,14 @@ mod tests {
             attachments: Vec::new(),
             work_dir: None,
             tags: Vec::new(),
+            priority: 0,
+            depends_on: Vec::new(),
+            verify_cmd: None,
+            auto_approve: false,
+            max_retries: 0,
+            retry_count: 0,
+            clarification_question: None,
+            clarification_answer: None,
             output_dir: Some(output_dir.to_string_lossy().to_string()),
             progress: 100,
             review_note: None,
@@ -524,5 +786,156 @@ mod tests {
     #[test]
     fn clipboard_payload_returns_prompt_when_no_attachments() {
         assert_eq!(clipboard_payload("只有 Prompt", &[]), "只有 Prompt");
+    }
+
+    #[test]
+    fn context_enforces_single_doc_and_total_budget_with_mcp_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = sample_task(dir.path().join("out"));
+        let long_body = format!(
+            "# 章节一\n\n## 详细规格\n\n{}",
+            "对账规则说明".repeat(2_500)
+        );
+        let docs = vec![
+            (
+                "knowledge/doc1.md".to_string(),
+                "超长规范一".to_string(),
+                long_body.clone(),
+            ),
+            (
+                "knowledge/doc2.md".to_string(),
+                "超长规范二".to_string(),
+                long_body.clone(),
+            ),
+            (
+                "knowledge/doc3.md".to_string(),
+                "超长规范三".to_string(),
+                long_body.clone(),
+            ),
+            (
+                "meetings/doc4.md".to_string(),
+                "第四篇会议纪要".to_string(),
+                "# 会议结论\n\n这是一段用于验证总预算耗尽后降级为索引卡片的摘要正文。".to_string(),
+            ),
+        ];
+
+        let context = build_context_content(&task, &docs, Some(dir.path()));
+        assert!(
+            context.contains("#### 文档大纲"),
+            "单篇超限时应输出文档大纲辅助定位"
+        );
+        assert!(
+            context.contains("正文已按预算截断"),
+            "单篇超限时应明确标注截断提示"
+        );
+        assert!(
+            context.contains("read_workspace_doc(\"knowledge/doc1.md\")"),
+            "截断后应提供 MCP 读取指引"
+        );
+        assert!(
+            context.contains("受总上下文预算上限"),
+            "总预算耗尽后后续文档应降级为紧凑索引卡片"
+        );
+        assert!(
+            context.contains("read_workspace_doc(\"meetings/doc4.md\")"),
+            "索引卡片应保留相对路径与 MCP 读取方式"
+        );
+    }
+
+    #[test]
+    fn prepare_context_auto_recalls_fts_docs_and_respects_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/knowledge")).unwrap();
+        fs::write(
+            root.join("data/knowledge/erp-reconcile.md"),
+            "---\ntitle: ERP 对账口径规范\ntags: [ERP, 财务]\n---\n\n应收应付差额容忍阈值为 0.01 元。",
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/knowledge/unrelated.md"),
+            "---\ntitle: 行政报销流程\n---\n\n差旅住宿标准说明。",
+        )
+        .unwrap();
+
+        let conn = crate::db::init(&root.join("data/test.db")).unwrap();
+        crate::workspace::sync_documents(&conn, root).unwrap();
+
+        let mut task = sample_task(root.join("outputs/task-recall"));
+        task.id = "task-recall".to_string();
+        task.title = "修复 ERP 对账金额精度误差".to_string();
+
+        let (_out, ctx_path) =
+            super::prepare_context_with_limit(root, &conn, &task, "AGENTS.md", 2).unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(
+            content.contains("[自动召回] ERP 对账口径规范"),
+            "FTS5 自动召回应命中高相关知识库文档"
+        );
+        assert!(
+            content.contains("0.01 元"),
+            "召回文档的正文应注入上下文文件"
+        );
+
+        let (_out0, ctx_path_zero) =
+            super::prepare_context_with_limit(root, &conn, &task, "ZERO.md", 0).unwrap();
+        let content_zero = fs::read_to_string(&ctx_path_zero).unwrap();
+        assert!(
+            !content_zero.contains("[自动召回]"),
+            "auto_context_limit 为 0 时不应触发自动召回"
+        );
+    }
+
+    #[test]
+    fn prepare_context_injects_dependency_result_verify_cmd_and_clarification() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::init(&root.join("data/test.db")).unwrap();
+
+        let mut upstream = crate::db::Task::new(
+            "定位对账根因".to_string(),
+            String::new(),
+            None,
+            false,
+            Vec::new(),
+        );
+        upstream.status = "done".to_string();
+        let up_dir = root.join("outputs").join(&upstream.id);
+        fs::create_dir_all(&up_dir).unwrap();
+        fs::write(
+            up_dir.join("RESULT.md"),
+            "# 结论\n\n根因是浮点累加未统一按分取整。",
+        )
+        .unwrap();
+        upstream.output_dir = Some(up_dir.to_string_lossy().to_string());
+        crate::db::insert_task(&conn, &upstream).unwrap();
+
+        let mut downstream = sample_task(root.join("outputs/task-down"));
+        downstream.id = "task-down".to_string();
+        downstream.title = "编写精度修复代码".to_string();
+        downstream.depends_on = vec![upstream.id.clone()];
+        downstream.verify_cmd = Some("cargo test".to_string());
+        downstream.clarification_answer = Some("统一使用 Decimal 保留两位小数".to_string());
+
+        let (_out, ctx_path) =
+            super::prepare_context_with_limit(root, &conn, &downstream, "AGENTS.md", 0).unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(
+            content.contains("[前置任务结论] 定位对账根因"),
+            "下游上下文应包含前置任务标题"
+        );
+        assert!(
+            content.contains("浮点累加未统一按分取整"),
+            "下游上下文应注入前置任务 RESULT.md 内容"
+        );
+        assert!(
+            content.contains("## 自动验收要求") && content.contains("cargo test"),
+            "上下文应告知 AI 自动验收门禁命令"
+        );
+        assert!(
+            content.contains("## 用户对澄清问题的最新回复")
+                && content.contains("Decimal 保留两位小数"),
+            "上下文应注入人工澄清回复"
+        );
     }
 }

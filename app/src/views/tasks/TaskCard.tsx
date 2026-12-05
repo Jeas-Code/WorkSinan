@@ -6,6 +6,7 @@ import {
   FolderTree,
   History,
   Loader2,
+  MessageSquareMore,
   Package,
   Paperclip,
   Pencil,
@@ -32,6 +33,7 @@ interface Props {
   onDelete: (task: TaskItem) => void;
   onEdit: (task: TaskItem) => void;
   onReview: (task: TaskItem) => void;
+  onClarify?: (task: TaskItem) => void;
   onCompleteDesktop: (task: TaskItem) => void;
   onCopyAttachments: (task: TaskItem) => void;
   onOpenDetail: (task: TaskItem, tab: DetailTabKey) => void;
@@ -48,6 +50,7 @@ export const TaskCard = memo(function TaskCard({
   onDelete,
   onEdit,
   onReview,
+  onClarify,
   onCompleteDesktop,
   onCopyAttachments,
   onOpenDetail,
@@ -76,6 +79,33 @@ export const TaskCard = memo(function TaskCard({
                 主动执行
               </span>
             ) : null}
+            {(task.priority ?? 0) >= 2 ? (
+              <span className="rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 ring-1 ring-inset ring-rose-200">
+                紧急
+              </span>
+            ) : (task.priority ?? 0) === 1 ? (
+              <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-200">
+                高优先
+              </span>
+            ) : null}
+            {task.verifyCmd ? (
+              <span
+                title={`自动验收：${task.verifyCmd}`}
+                className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200"
+              >
+                验收门禁
+              </span>
+            ) : null}
+            {(task.dependsOn?.length ?? 0) > 0 ? (
+              <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200">
+                依赖 {task.dependsOn?.length}
+              </span>
+            ) : null}
+            {(task.retryCount ?? 0) > 0 || (task.maxRetries ?? 0) > 0 ? (
+              <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200">
+                重试 {task.retryCount ?? 0}/{task.maxRetries ?? 0}
+              </span>
+            ) : null}
             {task.tags.slice(0, 3).map((tag) => (
               <TagChip key={tag} name={tag} />
             ))}
@@ -90,7 +120,23 @@ export const TaskCard = memo(function TaskCard({
               {task.description}
             </p>
           ) : null}
-          {task.reviewNote ? (
+          {task.clarificationQuestion ? (
+            <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+              <span className="inline-flex items-center gap-1.5">
+                <MessageSquareMore size={12} className="shrink-0 text-amber-600" />
+                AI 请求澄清：{task.clarificationQuestion}
+              </span>
+              {onClarify ? (
+                <button
+                  type="button"
+                  onClick={() => onClarify(task)}
+                  className="shrink-0 rounded bg-amber-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-amber-700"
+                >
+                  回复并继续
+                </button>
+              ) : null}
+            </div>
+          ) : task.reviewNote ? (
             <p className="mt-1 rounded-md bg-amber-50/70 px-2 py-1 text-[11px] leading-4 text-amber-700">
               审核备注：{task.reviewNote}
             </p>

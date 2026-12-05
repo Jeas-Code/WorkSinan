@@ -19,6 +19,8 @@ fn tool(mode: &str, executable: &str, args: &[&str]) -> ToolDef {
         mcp_enabled: false,
         usage_format: None,
         usage_aggregate: None,
+        fallback_tools: Vec::new(),
+        timeout_seconds: None,
     }
 }
 
@@ -94,4 +96,22 @@ fn mcp_host_falls_back_to_loopback() {
     assert_eq!(config::sanitize_mcp_host("localhost"), "127.0.0.1");
     assert_eq!(config::sanitize_mcp_host("127.0.0.1"), "127.0.0.1");
     assert_eq!(config::sanitize_mcp_host("::1"), "127.0.0.1");
+}
+
+#[test]
+fn fallback_tools_and_timeout_bounds_are_validated() {
+    let mut primary = tool("cli", "codex", &["{prompt}"]);
+    primary.fallback_tools = vec!["primary".to_string(), "missing_tool".to_string()];
+    primary.timeout_seconds = Some(10);
+    let cfg = base_config(vec![("primary", primary)]);
+    let err = config::validate_tools_config(&cfg).unwrap_err();
+    assert!(err.contains("fallback_tools[0]"), "自引用应被拦截: {err}");
+    assert!(
+        err.contains("fallback_tools[1]"),
+        "不存在的降级工具应被拦截: {err}"
+    );
+    assert!(
+        err.contains("timeout_seconds"),
+        "小于 30 秒的超时应被拦截: {err}"
+    );
 }

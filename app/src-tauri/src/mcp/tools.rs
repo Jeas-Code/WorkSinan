@@ -94,6 +94,10 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "search_workspace_docs" => match search_workspace_docs_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
         "read_workspace_doc" => {
             let rel_path = arguments
                 .get("rel_path")
@@ -185,8 +189,113 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "create_subtask" => match create_subtask_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "write_workspace_doc" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match write_workspace_doc_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "request_clarification" => {
+            let task_id = match require_task_id(arguments) {
+                Ok(id) => id,
+                Err(e) => return tool_error(e),
+            };
+            let token = match require_claim_token(arguments) {
+                Ok(token) => token,
+                Err(e) => return tool_error(e),
+            };
+            let question = arguments
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match request_clarification_impl(state, &task_id, &token, question) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
         _ => tool_error(format!("未知工具: {name}")),
     }
+}
+
+fn search_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let query = arguments
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if query.is_empty() {
+        return Err("缺少 query 参数（请输入检索关键词）".to_string());
+    }
+    let doc_type = arguments
+        .get("doc_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(kind) = doc_type {
+        if kind != "knowledge" && kind != "meeting" {
+            return Err("doc_type 仅支持 knowledge 或 meeting".to_string());
+        }
+    }
+    let tag = arguments
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let updated_after = arguments
+        .get("updated_after")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let updated_before = arguments
+        .get("updated_before")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = arguments
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10)
+        .clamp(1, 30) as usize;
+
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let hits = db::search_documents_with_options(
+        &conn,
+        query,
+        &db::DocumentSearchOptions {
+            doc_type,
+            tag,
+            updated_after,
+            updated_before,
+            limit: Some(limit),
+        },
+    )?;
+    let items: Vec<Value> = hits
+        .into_iter()
+        .map(|hit| {
+            json!({
+                "relPath": hit.rel_path,
+                "docType": hit.doc_type,
+                "title": hit.title,
+                "tags": hit.tags,
+                "summary": hit.summary,
+                "updatedAt": hit.updated_at,
+                "snippet": hit.snippet
+            })
+        })
+        .collect();
+    Ok(json!({
+        "query": query,
+        "total": items.len(),
+        "hits": items
+    }))
 }
 
 fn claim_task_impl(state: &Arc<McpShared>, root: &Path, task_id: &str) -> Result<Value, String> {
@@ -437,6 +546,203 @@ fn fail_task_impl(
     Ok(json!({ "taskId": task_id, "status": "failed" }))
 }
 
+fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let title = arguments
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if title.is_empty() {
+        return Err("缺少 title 参数".to_string());
+    }
+    let description = arguments
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let assigned_tool = arguments
+        .get("assigned_tool")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let auto_run = arguments
+        .get("auto_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let priority = arguments
+        .get("priority")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, 2);
+    let depends_on: Vec<String> = arguments
+        .get("depends_on")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let work_dir = arguments
+        .get("work_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let verify_cmd = arguments
+        .get("verify_cmd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let auto_approve = arguments
+        .get("auto_approve")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_retries = arguments
+        .get("max_retries")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, 5);
+    let raw_tags: Vec<String> = arguments
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags = db::normalize_tags(&raw_tags)?;
+
+    let mut task = db::Task::new(
+        title.clone(),
+        description,
+        assigned_tool,
+        auto_run,
+        Vec::new(),
+    );
+    task.priority = priority;
+    task.depends_on = db::normalize_depends_on(&depends_on, Some(&task.id));
+    task.work_dir = work_dir;
+    task.verify_cmd = verify_cmd;
+    task.auto_approve = auto_approve;
+    task.max_retries = max_retries;
+    task.tags = tags;
+
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::insert_task(&conn, &task)?;
+    drop(conn);
+
+    state
+        .sink
+        .notify("MCP 已创建子任务", &format!("已新增待办「{}」", title));
+    Ok(json!({
+        "taskId": task.id,
+        "title": task.title,
+        "status": task.status,
+        "priority": task.priority,
+        "dependsOn": task.depends_on,
+        "autoRun": task.auto_run
+    }))
+}
+
+fn write_workspace_doc_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let title = arguments
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if title.is_empty() {
+        return Err("缺少 title 参数".to_string());
+    }
+    let body = arguments
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if body.is_empty() {
+        return Err("缺少 content 参数".to_string());
+    }
+    let tags: Vec<String> = arguments
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rel_path = workspace::create_document(root, "knowledge", title, &tags)?;
+    let existing = workspace::read_document(root, &rel_path)?;
+    let full_content = format!("{}{}\n", existing, body);
+    workspace::save_document(root, &rel_path, &full_content)?;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let _ = workspace::sync_documents(&conn, root)?;
+    drop(conn);
+
+    state
+        .sink
+        .notify("知识库已沉淀新文档", &format!("「{title}」已写入知识库"));
+    Ok(json!({
+        "relPath": rel_path,
+        "title": title,
+        "tags": tags
+    }))
+}
+
+fn request_clarification_impl(
+    state: &Arc<McpShared>,
+    task_id: &str,
+    token: &str,
+    question: &str,
+) -> Result<Value, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("缺少 question 参数".to_string());
+    }
+    let task = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        if task.status != "running" {
+            return Err(format!(
+                "任务状态为 {}，只有 running 状态才能发起澄清",
+                task.status
+            ));
+        }
+        let run_id = verify_claim(&conn, task_id, token)?;
+        let _ = db::finish_run(&conn, run_id, 0);
+        db::set_task_clarification_question(&conn, task_id, question)?;
+        task
+    };
+    let line = format!("[MCP] 请求人工澄清：{question}");
+    append_task_run_log(&task, &line);
+    release_external_slot(state, task_id);
+    state.sink.log(task_id, &line);
+    state.sink.status(task_id, "waiting_review", task.progress);
+    state.sink.notify(
+        "AI 请求人工澄清",
+        &format!("「{}」：{question}", task.title),
+    );
+    Ok(json!({
+        "taskId": task_id,
+        "status": "waiting_review",
+        "clarificationQuestion": question
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +919,193 @@ mod tests {
 
         let value = fail_task_impl(&state, &task_id, &token, "工具不可用").expect("上报失败");
         assert_eq!(value["status"], "failed");
+    }
+
+    #[test]
+    fn search_workspace_docs_supports_filters_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        {
+            let conn = state.db.lock().unwrap();
+            db::upsert_document(
+                &conn,
+                "meeting",
+                "meetings/2026-11-20.md",
+                "十一月供应链会议",
+                "供应链,ERP",
+                "账期讨论",
+                "讨论了供应商账期与对账周期",
+                "2026-11-20 15:00:00",
+            )
+            .unwrap();
+            db::upsert_document(
+                &conn,
+                "meeting",
+                "meetings/2026-12-04.md",
+                "十二月财务对账会",
+                "财务,ERP",
+                "对账确认",
+                "确认了 ERP 自动对账上线排期",
+                "2026-12-04 16:00:00",
+            )
+            .unwrap();
+            db::upsert_document(
+                &conn,
+                "knowledge",
+                "knowledge/erp-guide.md",
+                "ERP 对账操作手册",
+                "财务,ERP",
+                "操作步骤",
+                "财务人员日常对账手册",
+                "2026-12-03 11:00:00",
+            )
+            .unwrap();
+        }
+
+        assert!(search_workspace_docs_impl(&state, &json!({ "query": "  " })).is_err());
+
+        let filtered = search_workspace_docs_impl(
+            &state,
+            &json!({
+                "query": "ERP 对账",
+                "doc_type": "meeting",
+                "tag": "财务",
+                "updated_after": "2026-12-01",
+                "updated_before": "2026-12-05",
+                "limit": 5
+            }),
+        )
+        .expect("带过滤条件的 MCP 检索应成功");
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["hits"][0]["relPath"], "meetings/2026-12-04.md");
+
+        let limited = search_workspace_docs_impl(&state, &json!({ "query": "对账", "limit": 2 }))
+            .expect("limit 裁剪应生效");
+        assert_eq!(limited["total"], 2);
+    }
+
+    #[test]
+    fn create_subtask_persists_autonomy_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        assert!(
+            create_subtask_impl(&state, &json!({ "title": "  " })).is_err(),
+            "空标题应被拒绝"
+        );
+
+        let res = create_subtask_impl(
+            &state,
+            &json!({
+                "title": "编写接口单测",
+                "description": "覆盖异常边界",
+                "assigned_tool": "codex_cli",
+                "auto_run": true,
+                "priority": 2,
+                "depends_on": ["dep-task-1"],
+                "verify_cmd": "cargo test",
+                "auto_approve": true,
+                "max_retries": 3,
+                "tags": ["测试", "后端"]
+            }),
+        )
+        .expect("create_subtask 应成功");
+        let task_id = res["taskId"].as_str().unwrap();
+
+        let conn = state.db.lock().unwrap();
+        let saved = db::get_task(&conn, task_id).unwrap().expect("子任务应落库");
+        assert_eq!(saved.title, "编写接口单测");
+        assert_eq!(saved.priority, 2);
+        assert_eq!(saved.depends_on, vec!["dep-task-1".to_string()]);
+        assert_eq!(saved.verify_cmd.as_deref(), Some("cargo test"));
+        assert!(saved.auto_run);
+        assert!(saved.auto_approve);
+        assert_eq!(saved.max_retries, 3);
+        assert_eq!(saved.tags, vec!["测试".to_string(), "后端".to_string()]);
+    }
+
+    #[test]
+    fn write_workspace_doc_creates_indexed_knowledge_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        assert!(write_workspace_doc_impl(
+            &state,
+            root,
+            &json!({ "title": "空内容", "content": "  " })
+        )
+        .is_err());
+
+        let first = write_workspace_doc_impl(
+            &state,
+            root,
+            &json!({
+                "title": "财务对账踩坑记录",
+                "content": "汇总了发票冲销与尾差处理的关键结论。",
+                "tags": ["ERP", "复盘"]
+            }),
+        )
+        .expect("首次写入知识库应成功");
+        let second = write_workspace_doc_impl(
+            &state,
+            root,
+            &json!({
+                "title": "财务对账踩坑记录",
+                "content": "第二份同名文档不应覆盖第一份。",
+                "tags": ["ERP"]
+            }),
+        )
+        .expect("同名文档应自动追加后缀");
+
+        let rel1 = first["relPath"].as_str().unwrap();
+        let rel2 = second["relPath"].as_str().unwrap();
+        assert_ne!(rel1, rel2, "同名知识文档绝不能覆盖旧文件");
+
+        // 写入后应已同步至 SQLite FTS5，立即可被检索命中
+        let conn = state.db.lock().unwrap();
+        let hits = db::search_documents(&conn, "发票冲销", Some("knowledge")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel_path, rel1);
+    }
+
+    #[test]
+    fn request_clarification_pauses_task_and_releases_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        let task_id = seed_task(&state, "需要人工拍板的任务");
+
+        let claimed = claim_task_impl(&state, root, &task_id).expect("领取任务");
+        let token = claimed["claimToken"].as_str().unwrap().to_string();
+
+        // 空问题或错误 token 应拒绝
+        assert!(request_clarification_impl(&state, &task_id, &token, "   ").is_err());
+        assert!(
+            request_clarification_impl(&state, &task_id, "wrong-token", "方案 A 还是 B？").is_err()
+        );
+
+        let paused =
+            request_clarification_impl(&state, &task_id, &token, "采用方案 A 还是方案 B？")
+                .expect("发起澄清应成功");
+        assert_eq!(paused["status"], "waiting_review");
+        assert!(
+            state.running.lock().unwrap().get(&task_id).is_none(),
+            "挂起澄清后必须释放并发占位"
+        );
+
+        let conn = state.db.lock().unwrap();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "waiting_review");
+        assert_eq!(
+            task.clarification_question.as_deref(),
+            Some("采用方案 A 还是方案 B？")
+        );
     }
 }

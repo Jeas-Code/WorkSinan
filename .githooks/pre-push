@@ -19,3 +19,9 @@ cargo clippy --all-targets -- -D warnings
 
 echo "[pre-push] cargo test"
 cargo test
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+if command -v node >/dev/null 2>&1 && [ -f "$root/scripts/check-docs-sync.mjs" ]; then
+  echo "[pre-push] docs-sync check"
+  node "$root/scripts/check-docs-sync.mjs" --facts
+fi

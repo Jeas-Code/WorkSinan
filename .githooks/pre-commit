@@ -5,23 +5,26 @@ set -e
 
 root=$(git rev-parse --show-toplevel)
 
-# 仅在本次暂存包含 Rust 源码改动时执行
+# 仅在本次暂存包含 Rust 源码改动时执行格式化
 staged_rs=$(git diff --cached --name-only --diff-filter=ACM -- 'app/src-tauri/*.rs' 'app/src-tauri/**/*.rs')
-if [ -z "$staged_rs" ]; then
-  exit 0
+if [ -n "$staged_rs" ]; then
+  # 兼容 GUI Git 客户端与非登录 shell，补查 ~/.cargo/bin
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[pre-commit] 未找到 cargo，跳过 Rust 自动格式化"
+  else
+    echo "[pre-commit] cargo fmt --all"
+    (cd "$root/app/src-tauri" && cargo fmt --all)
+
+    # 仅将本次已暂存的 .rs 文件重新加入暂存区，不误收其他未暂存改动
+    printf '%s\n' "$staged_rs" | while IFS= read -r file; do
+      [ -n "$file" ] && [ -f "$root/$file" ] && git add -- "$root/$file"
+    done
+  fi
 fi
 
-# 兼容 GUI Git 客户端与非登录 shell，补查 ~/.cargo/bin
-export PATH="$HOME/.cargo/bin:$PATH"
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "[pre-commit] 未找到 cargo，跳过 Rust 自动格式化"
-  exit 0
+# 校验代码硬事实与 README.md / 示例配置一致性（如遇偏移立即拦截）
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if command -v node >/dev/null 2>&1 && [ -f "$root/scripts/check-docs-sync.mjs" ]; then
+  node "$root/scripts/check-docs-sync.mjs" --facts
 fi
-
-echo "[pre-commit] cargo fmt --all"
-(cd "$root/app/src-tauri" && cargo fmt --all)
-
-# 仅将本次已暂存的 .rs 文件重新加入暂存区，不误收其他未暂存改动
-printf '%s\n' "$staged_rs" | while IFS= read -r file; do
-  [ -n "$file" ] && [ -f "$root/$file" ] && git add -- "$root/$file"
-done

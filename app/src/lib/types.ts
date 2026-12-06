@@ -107,6 +107,16 @@ export interface ImportResult {
   targetDir: string;
 }
 
+export interface WorkspaceAssetInfo {
+  relPath: string;
+  absPath: string;
+  name: string;
+  kind: "image" | "video" | "audio" | "archive" | "file" | string;
+  mime: string;
+  size: number;
+  dataUrl?: string | null;
+}
+
 export type TaskStatus =
   | "todo"
   | "running"
@@ -792,6 +802,7 @@ export interface ChatMessage {
   replyToId?: string | null;
   linkedTaskIds: string[];
   toolCallsLog: ChatToolCallLog[];
+  attachments?: Attachment[];
   status: "done" | "streaming" | "running" | "failed" | "cancelled" | string;
   createdAt: string;
   updatedAt: string;

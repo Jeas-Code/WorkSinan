@@ -27,6 +27,7 @@ fn imports_markdown_and_text_from_directory() {
     );
     write(&src.join("备注.txt"), "第一行\n\n\n\n第二行\n");
     write(&src.join("data.json"), "{}");
+    write(&src.join("unknown.bin"), "raw");
     write(&src.join(".git/ignored.md"), "# 不应导入");
 
     let result = import::import_documents(
@@ -38,15 +39,15 @@ fn imports_markdown_and_text_from_directory() {
     )
     .expect("导入成功");
 
-    assert_eq!(result.imported.len(), 2, "md 与 txt 都应导入");
-    assert_eq!(result.skipped.len(), 1, "json 应被跳过");
+    assert_eq!(result.imported.len(), 3, "md、txt 与 json 都应导入");
+    assert_eq!(result.skipped.len(), 1, "未知二进制扩展名应被跳过");
     assert!(result
         .skipped
         .iter()
-        .any(|item| item.path.ends_with("data.json")));
+        .any(|item| item.path.ends_with("unknown.bin")));
 
     let docs = db::list_documents(&conn, Some("knowledge")).unwrap();
-    assert_eq!(docs.len(), 2);
+    assert_eq!(docs.len(), 3);
     let requirement = docs.iter().find(|doc| doc.title == "需求评审纪要").unwrap();
     assert!(
         requirement.tags.contains("产品") && requirement.tags.contains("批量导入"),
@@ -159,4 +160,32 @@ fn attachments_round_trip_through_database() {
         updated.attachments[1].rel_path,
         "data/attachments/task-1/报价单.xlsx"
     );
+}
+
+#[test]
+fn imports_multimodal_image_and_video_assets() {
+    let (dir, conn) = setup();
+    let src = dir.path().join("媒体素材");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("架构图.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+    fs::write(src.join("演示录屏.mp4"), b"fake-mp4-bytes").unwrap();
+
+    let result = import::import_documents(
+        &conn,
+        dir.path(),
+        "knowledge",
+        &[src.to_string_lossy().to_string()],
+        &[],
+    )
+    .expect("多模态媒体导入应成功");
+
+    assert_eq!(result.imported.len(), 2);
+    assert!(dir
+        .path()
+        .join("data/assets/knowledge/架构图.png")
+        .is_file());
+    assert!(dir
+        .path()
+        .join("data/assets/knowledge/演示录屏.mp4")
+        .is_file());
 }

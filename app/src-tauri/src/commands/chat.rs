@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::attachments::{self, AttachmentInput};
 use crate::chat_orchestrator::{self, RelayContext};
 use crate::db::{self, ChatGroup, ChatGroupInput, ChatMessage, Document};
 use crate::{workspace, AppState};
@@ -91,11 +92,23 @@ pub fn send_chat_message(
     state: State<'_, AppState>,
     group_id: String,
     content: String,
+    attachments: Option<Vec<AttachmentInput>>,
 ) -> Result<SendChatMessageResult, String> {
     let text = content.trim().to_string();
-    if text.is_empty() {
-        return Err("消息内容不能为空".to_string());
+    let raw_attachments = attachments.unwrap_or_default();
+    if text.is_empty() && raw_attachments.is_empty() {
+        return Err("消息内容与附件不能同时为空".to_string());
     }
+
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    let saved_attachments = if raw_attachments.is_empty() {
+        Vec::new()
+    } else {
+        let root = task_root(&state)?;
+        let bucket = format!("chat-{msg_id}");
+        let (list, _) = attachments::add_attachments(&root, &bucket, &[], raw_attachments)?;
+        list
+    };
 
     let (group, targets, user_message) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -114,7 +127,7 @@ pub fn send_chat_message(
         let mention_ids: Vec<String> = targets.iter().map(|e| e.id.clone()).collect();
         let now = db::now_string();
         let user_msg = ChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: msg_id,
             group_id: group.id.clone(),
             sender_type: "user".to_string(),
             sender_id: "user".to_string(),
@@ -123,6 +136,7 @@ pub fn send_chat_message(
             reply_to_id: None,
             linked_task_ids: Vec::new(),
             tool_calls_log: Vec::new(),
+            attachments: saved_attachments,
             status: "done".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -194,6 +208,26 @@ pub fn get_chat_message_log(
         &group_id,
         &message_id,
     ))
+}
+
+/// 读取群聊消息中的单个附件内容（图片返回 data URL，文本返回原文）供前端预览
+#[tauri::command]
+pub fn read_chat_attachment(
+    state: State<'_, AppState>,
+    message_id: String,
+    attachment_id: String,
+) -> Result<String, String> {
+    let root = task_root(&state)?;
+    let attachment = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let msg = db::get_chat_message(&conn, &message_id)?
+            .ok_or_else(|| format!("群聊消息不存在: {message_id}"))?;
+        msg.attachments
+            .into_iter()
+            .find(|item| item.id == attachment_id)
+            .ok_or_else(|| "附件不存在".to_string())?
+    };
+    attachments::read_attachment(&root, &attachment)
 }
 
 /// 将群聊记录（或指定的一组消息）一键整理并沉淀为知识库 Markdown 文档

@@ -59,6 +59,7 @@ import type {
   WatchFolderInput,
   WatchFolderRecord,
   WatchScanResult,
+  WorkspaceAssetInfo,
 } from "./types";
 
 export interface TaskQuery {
@@ -92,6 +93,12 @@ export const api = {
   /** 批量导入本地文件 / 目录到知识库或会议中心 */
   importDocuments: (docType: "knowledge" | "meeting", paths: string[], tags: string[] = []) =>
     invoke<ImportResult>("import_documents", { docType, paths, tags }),
+  readWorkspaceAsset: (relPath: string) =>
+    invoke<WorkspaceAssetInfo>("read_workspace_asset", { relPath }),
+  openWorkspaceAsset: (relPath: string) =>
+    invoke<void>("open_workspace_asset", { relPath }),
+  saveDocPastedAsset: (docType: "knowledge" | "meeting", input: AttachmentInput) =>
+    invoke<string>("save_doc_pasted_asset", { docType, input }),
   readDocumentVersion: (versionId: number) =>
     invoke<string>("read_document_version", { versionId }),
   restoreDocumentVersion: (relPath: string, versionId: number) =>
@@ -332,8 +339,18 @@ export const api = {
       groupId,
       limit: limit ?? null,
     }),
-  sendChatMessage: (groupId: string, content: string) =>
-    invoke<SendChatMessageResult>("send_chat_message", { groupId, content }),
+  sendChatMessage: (
+    groupId: string,
+    content: string,
+    attachments?: AttachmentInput[],
+  ) =>
+    invoke<SendChatMessageResult>("send_chat_message", {
+      groupId,
+      content,
+      attachments: attachments && attachments.length > 0 ? attachments : undefined,
+    }),
+  readChatAttachment: (messageId: string, attachmentId: string) =>
+    invoke<string>("read_chat_attachment", { messageId, attachmentId }),
   abortChatMessage: (messageId: string) =>
     invoke<ChatMessage | null>("abort_chat_message", { messageId }),
   clearChatMessages: (groupId: string) =>

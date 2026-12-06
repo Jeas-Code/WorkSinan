@@ -231,6 +231,10 @@ pub fn build_chat_context_md(
             if item.content.chars().count() > 2000 {
                 out.push_str("\n…（历史消息已截断）");
             }
+            if !item.attachments.is_empty() {
+                let names: Vec<&str> = item.attachments.iter().map(|a| a.name.as_str()).collect();
+                out.push_str(&format!("\n\n> 附件: {}\n", names.join("、")));
+            }
             if !item.linked_task_ids.is_empty() {
                 out.push_str(&format!(
                     "\n\n> 关联任务 ID: {}\n",
@@ -242,8 +246,40 @@ pub fn build_chat_context_md(
     }
 
     out.push_str("\n## 当前消息\n\n");
-    out.push_str(user_message.content.trim());
-    out.push('\n');
+    if user_message.content.trim().is_empty() {
+        out.push_str("（用户仅发送了附件，请结合下方附件内容处理）\n");
+    } else {
+        out.push_str(user_message.content.trim());
+        out.push('\n');
+    }
+
+    if !user_message.attachments.is_empty() {
+        out.push_str("\n## 本次消息附件\n\n");
+        for att in &user_message.attachments {
+            let abs = crate::attachments::absolute_path(workspace_root, att);
+            out.push_str(&format!(
+                "- **{}**（类型：`{}`，大小：{} 字节，本地路径：`{}`）\n",
+                att.name,
+                att.kind,
+                att.size,
+                abs.display()
+            ));
+        }
+        for att in &user_message.attachments {
+            let abs = crate::attachments::absolute_path(workspace_root, att);
+            if let Some(extracted) = crate::import::extract_attachment_text(&abs, &att.kind) {
+                let trimmed = extracted.trim();
+                if !trimmed.is_empty() {
+                    let clipped: String = trimmed.chars().take(12_000).collect();
+                    out.push_str(&format!("\n### 附件正文：{}\n\n{}", att.name, clipped));
+                    if trimmed.chars().count() > 12_000 {
+                        out.push_str("\n\n…（附件正文已截断，完整内容请直接读取本地路径）");
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
 
     let limit = auto_context_limit.min(MAX_RECALLED_DOCS);
     if limit > 0 {
@@ -438,6 +474,7 @@ fn emit_system_notice(ctx: &RelayContext, content: String, linked_task_ids: Vec<
         reply_to_id: Some(ctx.user_message.id.clone()),
         linked_task_ids,
         tool_calls_log: Vec::new(),
+        attachments: Vec::new(),
         status: "done".to_string(),
         created_at: now.clone(),
         updated_at: now,
@@ -515,6 +552,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 reply_to_id: Some(ctx.user_message.id.clone()),
                 linked_task_ids: Vec::new(),
                 tool_calls_log: Vec::new(),
+                attachments: Vec::new(),
                 status: "running".to_string(),
                 created_at: now.clone(),
                 updated_at: now,
@@ -1039,9 +1077,34 @@ async fn run_cloud_llm_reply(
         ),
     );
 
+    let mut image_urls: Vec<String> = Vec::new();
+    for att in ctx
+        .user_message
+        .attachments
+        .iter()
+        .filter(|a| a.kind == "image")
+        .take(6)
+    {
+        if let Ok(data_url) = crate::attachments::read_attachment(&bundle.workspace_root, att) {
+            if data_url.starts_with("data:image/") {
+                image_urls.push(data_url);
+            }
+        }
+    }
+    let has_multimodal_images = !image_urls.is_empty();
+    let user_msg_json = if has_multimodal_images {
+        let mut parts = vec![json!({ "type": "text", "text": context_md })];
+        for url in image_urls {
+            parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+        }
+        json!({ "role": "user", "content": parts })
+    } else {
+        json!({ "role": "user", "content": context_md })
+    };
+
     let mut messages = vec![
         json!({ "role": "system", "content": system_prompt }),
-        json!({ "role": "user", "content": context_md }),
+        user_msg_json,
     ];
     let mut total_tokens: i64 = 0;
     let mut tool_logs: Vec<ChatToolCallLog> = Vec::new();
@@ -1079,6 +1142,32 @@ async fn run_cloud_llm_reply(
 
         let step = match cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools).await {
             Ok(step) => step,
+            Err(err)
+                if round == 1
+                    && has_multimodal_images
+                    && (err.contains("HTTP 400") || err.contains("HTTP 422")) =>
+            {
+                let note =
+                    "[Cloud LLM] 当前云端模型不支持图片多模态输入，已自动降级为纯文本上下文重试…";
+                runner::append_log(&log_path, note);
+                let _ = ctx.app.emit(
+                    "chat-message-chunk",
+                    json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": note }),
+                );
+                messages[1] = json!({
+                    "role": "user",
+                    "content": format!("{context_md}\n\n> 注：当前云端模型不支持直接识图，图片附件已保存为本地路径。")
+                });
+                match cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools).await {
+                    Ok(step) => step,
+                    Err(retry_err) => {
+                        if let Ok(mut map) = ctx.running.lock() {
+                            map.remove(&running_key);
+                        }
+                        return Err(retry_err);
+                    }
+                }
+            }
             Err(err) => {
                 if let Ok(mut map) = ctx.running.lock() {
                     map.remove(&running_key);
@@ -1376,7 +1465,12 @@ async fn run_cli_agent_reply(
         .iter()
         .map(|a| runner::substitute(a, &vars))
         .collect();
-    let args = runner::augment_cli_args(&tool.executable, base_args, &workspace_root, &[]);
+    let args = runner::augment_cli_args(
+        &tool.executable,
+        base_args,
+        &workspace_root,
+        &ctx.user_message.attachments,
+    );
 
     runner::append_log(
         &log_path,
@@ -1659,6 +1753,7 @@ mod tests {
             reply_to_id: None,
             linked_task_ids: vec![task.id.clone()],
             tool_calls_log: vec![],
+            attachments: vec![],
             status: "done".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -1673,6 +1768,7 @@ mod tests {
             reply_to_id: None,
             linked_task_ids: vec![],
             tool_calls_log: vec![],
+            attachments: vec![],
             status: "done".to_string(),
             created_at: now.clone(),
             updated_at: now,

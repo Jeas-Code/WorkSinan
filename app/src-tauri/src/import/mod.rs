@@ -26,14 +26,20 @@ use self::docx::{collapse_blank_lines, docx_to_markdown};
 use self::pdf::pdf_to_markdown;
 use self::xlsx::xlsx_to_markdown;
 
-/// 单个文件最大处理体积
+/// 单个文档类文件最大处理体积（20 MB）
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// 媒体 / 压缩包类文件最大处理体积（200 MB）
+const MAX_MEDIA_FILE_BYTES: u64 = 200 * 1024 * 1024;
 /// 单次导入最多处理的文件数
 const MAX_FILES: usize = 300;
 /// 目录递归最大层数
 const MAX_DEPTH: usize = 8;
 /// 单个文档转换后的最大字符数，超出部分截断并标注
 const MAX_CHARS: usize = 400_000;
+/// 压缩包内最多展开抽取正文的文件条目数
+const MAX_ZIP_EXTRACT_FILES: usize = 20;
+/// 压缩包内正文抽取总字符上限
+const MAX_ZIP_EXTRACT_CHARS: usize = 120_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,11 +67,46 @@ fn folder_for(doc_type: &str) -> Result<(&'static str, &'static str), String> {
     }
 }
 
+fn is_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico"
+    )
+}
+
+fn is_video_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v")
+}
+
+fn is_audio_ext(ext: &str) -> bool {
+    matches!(ext, "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg")
+}
+
+fn is_structured_text_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "json" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "html" | "htm" | "log" | "sql" | "tsv"
+    )
+}
+
 fn supported_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "md" | "markdown" | "txt" | "csv" | "docx" | "xlsx" | "pdf" | "doc" | "xls"
-    )
+        "md" | "markdown"
+            | "txt"
+            | "csv"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "pdf"
+            | "zip"
+            | "doc"
+            | "xls"
+            | "ppt"
+    ) || is_image_ext(ext)
+        || is_video_ext(ext)
+        || is_audio_ext(ext)
+        || is_structured_text_ext(ext)
 }
 
 pub(crate) fn skip_dir_name(name: &str) -> bool {
@@ -162,9 +203,202 @@ struct Converted {
     tags: Vec<String>,
     summary: String,
     body: String,
+    asset_rel_path: Option<String>,
 }
 
-fn convert_file(path: &Path) -> Result<Converted, String> {
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 将原始媒体 / 压缩包 / 演示文稿复制到工作区 `data/assets/<doc_type>/` 下，返回相对 `data/` 的路径
+pub(crate) fn copy_asset_to_workspace(
+    root: &Path,
+    doc_type: &str,
+    source_path: &Path,
+) -> Result<String, String> {
+    let sub = if doc_type == "meeting" {
+        "meetings"
+    } else {
+        "knowledge"
+    };
+    let target_dir = root.join("data").join("assets").join(sub);
+    fs::create_dir_all(&target_dir).map_err(|e| format!("创建资源目录失败: {e}"))?;
+    let raw_name = source_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "asset".to_string());
+    let clean = crate::attachments::sanitize_file_name(&raw_name);
+    let dest = unique_asset_file(&target_dir, &clean);
+    fs::copy(source_path, &dest).map_err(|e| format!("复制资源文件失败: {e}"))?;
+    let file_name = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or(clean);
+    Ok(format!("assets/{sub}/{file_name}"))
+}
+
+fn unique_asset_file(dir: &Path, name: &str) -> PathBuf {
+    if !dir.join(name).exists() {
+        return dir.join(name);
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "asset".to_string());
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for idx in 2..10_000 {
+        let candidate = if ext.is_empty() {
+            format!("{stem}-{idx}")
+        } else {
+            format!("{stem}-{idx}.{ext}")
+        };
+        if !dir.join(&candidate).exists() {
+            return dir.join(candidate);
+        }
+    }
+    dir.join(name)
+}
+
+/// 提取 PowerPoint (.pptx) 每页幻灯片正文（复用 zip 与 XML 文本解析）
+pub(crate) fn pptx_to_markdown(bytes: &[u8]) -> Result<String, String> {
+    let entries = zip::read_zip_entries(bytes)?;
+    let mut slides: Vec<(usize, &zip::ZipEntry)> = Vec::new();
+    for entry in &entries {
+        if let Some(rest) = entry.name.strip_prefix("ppt/slides/slide") {
+            if let Some(num_str) = rest.strip_suffix(".xml") {
+                if let Ok(num) = num_str.parse::<usize>() {
+                    slides.push((num, entry));
+                }
+            }
+        }
+    }
+    slides.sort_by_key(|(num, _)| *num);
+    if slides.is_empty() {
+        return Err("PPTX 中未找到幻灯片内容".to_string());
+    }
+    let mut sections = Vec::new();
+    for (num, entry) in slides {
+        if let Ok(data) = zip::read_zip_entry(bytes, entry) {
+            let xml = String::from_utf8_lossy(&data);
+            let text = docx_xml_to_text(&xml);
+            let cleaned = collapse_blank_lines(&text);
+            if !cleaned.trim().is_empty() {
+                sections.push(format!("## 第 {num} 页\n\n{}", cleaned.trim()));
+            }
+        }
+    }
+    if sections.is_empty() {
+        Ok("（PPTX 幻灯片未包含可提取的纯文本，可能主要为图片内容）".to_string())
+    } else {
+        Ok(sections.join("\n\n"))
+    }
+}
+
+/// 解析 ZIP 压缩包：生成文件清单并自动抽取其中可读文档正文，支持全文检索
+pub(crate) fn zip_to_markdown(
+    bytes: &[u8],
+    asset_rel_path: Option<&str>,
+) -> Result<String, String> {
+    let entries = zip::read_zip_entries(bytes)?;
+    let file_entries: Vec<&zip::ZipEntry> = entries
+        .iter()
+        .filter(|e| {
+            !e.name.ends_with('/')
+                && !e.name.starts_with("__MACOSX/")
+                && !e.name.contains("/.DS_Store")
+        })
+        .collect();
+
+    let mut out = String::new();
+    if let Some(rel) = asset_rel_path {
+        out.push_str(&format!("[打开原压缩包](worksinan-asset://{rel})\n\n"));
+    }
+    out.push_str(&format!(
+        "共包含 **{}** 个文件条目：\n\n| 文件路径 | 压缩体积 |\n| --- | --- |\n",
+        file_entries.len()
+    ));
+    for entry in file_entries.iter().take(100) {
+        let safe_name = entry.name.replace('|', "\\|");
+        out.push_str(&format!(
+            "| `{safe_name}` | {} |\n",
+            format_byte_size(entry.compressed_size as u64)
+        ));
+    }
+    if file_entries.len() > 100 {
+        out.push_str(&format!(
+            "\n> 清单共 {} 项，仅展示前 100 项。\n",
+            file_entries.len()
+        ));
+    }
+
+    let mut extracted_files = 0usize;
+    let mut extracted_chars = 0usize;
+    let mut contents = Vec::new();
+    for entry in file_entries {
+        if extracted_files >= MAX_ZIP_EXTRACT_FILES || extracted_chars >= MAX_ZIP_EXTRACT_CHARS {
+            break;
+        }
+        if entry.compressed_size > 10 * 1024 * 1024 {
+            continue;
+        }
+        let ext = Path::new(&entry.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let extracted = match ext.as_str() {
+            "md" | "markdown" | "txt" | "log" | "json" | "jsonl" | "yaml" | "yml" | "toml"
+            | "xml" | "sql" | "tsv" => zip::read_zip_entry(bytes, entry)
+                .ok()
+                .map(|b| collapse_blank_lines(&String::from_utf8_lossy(&b))),
+            "csv" => zip::read_zip_entry(bytes, entry)
+                .ok()
+                .map(|b| csv_to_markdown(&String::from_utf8_lossy(&b))),
+            "docx" => zip::read_zip_entry(bytes, entry)
+                .ok()
+                .and_then(|b| docx_to_markdown(&b).ok()),
+            "xlsx" => zip::read_zip_entry(bytes, entry)
+                .ok()
+                .and_then(|b| xlsx_to_markdown(&b).ok()),
+            "pptx" => zip::read_zip_entry(bytes, entry)
+                .ok()
+                .and_then(|b| pptx_to_markdown(&b).ok()),
+            "pdf" => zip::read_zip_entry(bytes, entry)
+                .ok()
+                .and_then(|b| pdf_to_markdown(&b).ok()),
+            _ => None,
+        };
+        if let Some(text) = extracted {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let remain = MAX_ZIP_EXTRACT_CHARS.saturating_sub(extracted_chars);
+            let take = remain.min(10_000);
+            let clipped: String = trimmed.chars().take(take).collect();
+            extracted_chars += clipped.chars().count();
+            extracted_files += 1;
+            contents.push(format!("### {}\n\n{clipped}", entry.name));
+        }
+    }
+
+    if !contents.is_empty() {
+        out.push_str("\n## 压缩包内可读文档摘录\n\n");
+        out.push_str(&contents.join("\n\n"));
+    }
+    Ok(out)
+}
+
+fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, String> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -174,11 +408,82 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "导入的文档".to_string());
     let meta = fs::metadata(path).map_err(|e| format!("读取文件信息失败: {e}"))?;
-    if meta.len() > MAX_FILE_BYTES {
+    let size_limit = if is_image_ext(&ext)
+        || is_video_ext(&ext)
+        || is_audio_ext(&ext)
+        || ext == "zip"
+        || ext == "pptx"
+    {
+        MAX_MEDIA_FILE_BYTES
+    } else {
+        MAX_FILE_BYTES
+    };
+    if meta.len() > size_limit {
         return Err(format!(
             "文件超过 {} MB，暂不支持导入",
-            MAX_FILE_BYTES / 1024 / 1024
+            size_limit / 1024 / 1024
         ));
+    }
+    if is_image_ext(&ext) {
+        let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+        let size_text = format_byte_size(meta.len());
+        let body = format!(
+            "![{fallback}](worksinan-asset://{asset_rel})\n\n- 文件类型：图片（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
+        );
+        return Ok(Converted {
+            title: fallback.clone(),
+            tags: vec!["图片".to_string()],
+            summary: format!("图片资源（.{ext} · {size_text}）"),
+            body,
+            asset_rel_path: Some(asset_rel),
+        });
+    }
+    if is_video_ext(&ext) {
+        let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+        let size_text = format_byte_size(meta.len());
+        let body = format!(
+            "[点击播放视频：{fallback}](worksinan-asset://{asset_rel})\n\n- 文件类型：视频（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
+        );
+        return Ok(Converted {
+            title: fallback.clone(),
+            tags: vec!["视频".to_string()],
+            summary: format!("视频资源（.{ext} · {size_text}）"),
+            body,
+            asset_rel_path: Some(asset_rel),
+        });
+    }
+    if is_audio_ext(&ext) {
+        let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+        let size_text = format_byte_size(meta.len());
+        let body = format!(
+            "[点击播放音频：{fallback}](worksinan-asset://{asset_rel})\n\n- 文件类型：音频（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
+        );
+        return Ok(Converted {
+            title: fallback.clone(),
+            tags: vec!["音频".to_string()],
+            summary: format!("音频资源（.{ext} · {size_text}）"),
+            body,
+            asset_rel_path: Some(asset_rel),
+        });
+    }
+    if is_structured_text_ext(&ext) {
+        let raw = read_text(path)?;
+        let body = if ext == "tsv" {
+            csv_to_markdown(&raw.replace('\t', ","))
+        } else {
+            format!("```{ext}\n{}\n```", raw.trim())
+        };
+        return Ok(Converted {
+            title: fallback.clone(),
+            tags: vec![ext.to_uppercase()],
+            summary: format!(
+                "{} 文件（{}）",
+                ext.to_uppercase(),
+                format_byte_size(meta.len())
+            ),
+            body: truncate_body(&body),
+            asset_rel_path: None,
+        });
     }
     match ext.as_str() {
         "md" | "markdown" => {
@@ -195,6 +500,7 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 tags,
                 summary: parsed.summary,
                 body: truncate_body(&parsed.body),
+                asset_rel_path: None,
             })
         }
         "txt" => {
@@ -205,6 +511,7 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 tags: Vec::new(),
                 summary: summary_of(&body),
                 body: truncate_body(&body),
+                asset_rel_path: None,
             })
         }
         "csv" => {
@@ -215,6 +522,7 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 tags: Vec::new(),
                 summary: summary_of(&table),
                 body: truncate_body(&table),
+                asset_rel_path: None,
             })
         }
         "docx" => {
@@ -225,6 +533,7 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 tags: Vec::new(),
                 summary: summary_of(&body),
                 body: truncate_body(&body),
+                asset_rel_path: None,
             })
         }
         "xlsx" => {
@@ -235,6 +544,20 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 tags: Vec::new(),
                 summary: summary_of(&body),
                 body: truncate_body(&body),
+                asset_rel_path: None,
+            })
+        }
+        "pptx" => {
+            let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+            let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
+            let slides_md = pptx_to_markdown(&bytes)?;
+            let body = format!("[打开原 PPTX 文件](worksinan-asset://{asset_rel})\n\n{slides_md}");
+            Ok(Converted {
+                title: fallback.clone(),
+                tags: vec!["PPT".to_string()],
+                summary: summary_of(&slides_md),
+                body: truncate_body(&body),
+                asset_rel_path: Some(asset_rel),
             })
         }
         "pdf" => {
@@ -245,11 +568,24 @@ fn convert_file(path: &Path) -> Result<Converted, String> {
                 tags: Vec::new(),
                 summary: summary_of(&body),
                 body: truncate_body(&body),
+                asset_rel_path: None,
             })
         }
-        "doc" | "xls" => {
-            Err("旧版 .doc/.xls 暂不支持，请先在 Office 里另存为 .docx/.xlsx".to_string())
+        "zip" => {
+            let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+            let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
+            let body = zip_to_markdown(&bytes, Some(&asset_rel))?;
+            Ok(Converted {
+                title: fallback.clone(),
+                tags: vec!["压缩包".to_string()],
+                summary: format!("ZIP 压缩包（{}）", format_byte_size(meta.len())),
+                body: truncate_body(&body),
+                asset_rel_path: Some(asset_rel),
+            })
         }
+        "doc" | "xls" | "ppt" => Err(
+            "旧版 .doc/.xls/.ppt 暂不支持，请先在 Office 里另存为 .docx/.xlsx/.pptx".to_string(),
+        ),
         other => Err(format!("不支持的文件类型: .{other}")),
     }
 }
@@ -266,10 +602,10 @@ fn read_text(path: &Path) -> Result<String, String> {
 /// 附件正文内联读取的体积上限（10 MB），避免超大文件拖慢派发
 const MAX_INLINE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 
-/// 从任务附件中提取可读文本供上下文内联：
+/// 从任务或群聊附件中提取可读文本供上下文内联：
 /// - 文本类（md/txt/csv/json/yaml/代码等）直接读取（csv 转为 Markdown 表格）；
-/// - Office 文档（.docx / .xlsx）复用导入解析器提取正文；
-/// - 图片与其它二进制文件返回 None，由上下文与 Prompt 保留绝对路径（Codex 等 CLI 还会透传图片参数）。
+/// - Office / PDF / 压缩包（.docx / .xlsx / .pptx / .pdf / .zip）复用导入解析器提取正文；
+/// - 图片与音视频文件返回 None，由上下文与 Prompt 保留绝对路径（视觉模型或 CLI 会按多模态方式读取）。
 pub(crate) fn extract_attachment_text(path: &Path, kind: &str) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INLINE_ATTACHMENT_BYTES {
@@ -288,9 +624,17 @@ pub(crate) fn extract_attachment_text(path: &Path, kind: &str) -> Option<String>
             let bytes = fs::read(path).ok()?;
             xlsx_to_markdown(&bytes).ok()
         }
+        "pptx" => {
+            let bytes = fs::read(path).ok()?;
+            pptx_to_markdown(&bytes).ok()
+        }
         "pdf" => {
             let bytes = fs::read(path).ok()?;
             pdf_to_markdown(&bytes).ok()
+        }
+        "zip" => {
+            let bytes = fs::read(path).ok()?;
+            zip_to_markdown(&bytes, None).ok()
         }
         "csv" => read_text(path).ok().map(|raw| csv_to_markdown(&raw)),
         _ if kind == "text" => read_text(path).ok(),
@@ -314,7 +658,13 @@ pub(super) fn summary_of(body: &str) -> String {
     String::new()
 }
 
-fn frontmatter(title: &str, tags: &[String], summary: &str, source: &str) -> String {
+fn frontmatter(
+    title: &str,
+    tags: &[String],
+    summary: &str,
+    source: &str,
+    asset_path: Option<&str>,
+) -> String {
     let mut map = serde_yaml::Mapping::new();
     map.insert(
         serde_yaml::Value::String("title".into()),
@@ -338,6 +688,12 @@ fn frontmatter(title: &str, tags: &[String], summary: &str, source: &str) -> Str
         serde_yaml::Value::String("source".into()),
         serde_yaml::Value::String(source.to_string()),
     );
+    if let Some(asset) = asset_path {
+        map.insert(
+            serde_yaml::Value::String("assetPath".into()),
+            serde_yaml::Value::String(asset.to_string()),
+        );
+    }
     map.insert(
         serde_yaml::Value::String("importedAt".into()),
         serde_yaml::Value::String(db::now_string()),
@@ -390,7 +746,7 @@ pub(crate) fn import_single_file(
         });
     }
 
-    let converted = convert_file(source_path)?;
+    let converted = convert_file(root, doc_type, source_path)?;
     let mut doc_tags = extra_tags.to_vec();
     for tag in &converted.tags {
         if !doc_tags.iter().any(|item| item == tag) {
@@ -404,7 +760,8 @@ pub(crate) fn import_single_file(
             &converted.title,
             &doc_tags,
             &converted.summary,
-            &source_path.to_string_lossy()
+            &source_path.to_string_lossy(),
+            converted.asset_rel_path.as_deref()
         ),
         converted.title,
         if body.is_empty() {

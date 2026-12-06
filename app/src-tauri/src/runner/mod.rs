@@ -842,6 +842,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                             reply_to_id: source_message_id,
                             linked_task_ids: vec![task_id.clone()],
                             tool_calls_log: Vec::new(),
+                            attachments: Vec::new(),
                             status: final_msg_status.to_string(),
                             created_at: now.clone(),
                             updated_at: now,

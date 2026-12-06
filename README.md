@@ -20,8 +20,8 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **任务看板（多维统计与效率透视）**：独立「任务看板」视图基于全库 SQLite 实时聚合（不受分页截断影响），覆盖六项核心 KPI（任务总量与完成率、累计 AI 执行时长与均耗时、端到端平均交付周期、一次通过率与平均轮次、进行中/待拍板与自动执行占比、Token/费用估算）、每日任务吞吐与执行耗时双模式趋势图、状态环形图与优先级分布、多维度效率对比矩阵（按 AI 工具 / 分类标签 / 工作目录 / 优先级，含状态构成条与点击联动过滤）以及可排序任务明细与「耗时排行 Top 10」。支持按时间范围（全部 / 近7天 / 近30天 / 本月 / 近90天 / 自定义）、状态、AI 工具、分类标签、工作目录、优先级与关键词组合筛选，并随任务状态实时刷新。
 - **任务工作台与司南主动简报**：创建任务、挂载知识文档作为上下文（关联面板支持「从本地目录导入」，导入后自动勾选新文档），支持直接指派数字员工或一键派发给 CLI / 桌面 AI 工具；支持任务编辑与多次执行历史（token 用量与费用估算在「额度与工具监控」页按执行记录核对）。顶部提供可折叠的**司南主动简报**横幅，汇总最近 24 小时交付成果、待审核/待回复的 AI 提问、启用的定时触发器与工具额度提醒，并可一键跳转处理。详情抽屉分「产物 / 附件 / 执行历史 / 运行日志」四个页签，支持最大化 / 还原切换与从触发按钮位置平滑弹出/收起，运行日志实时流式刷新并按轮次追加分隔线。任务列表支持关键词搜索（匹配标题、描述与所分配的工具）、状态筛选与分页加载（每页 50 条，未加载完时提示「剩余 N 条」并提供「加载更多」，不会静默截断）。
 - **数字员工管理**：独立「数字员工」视图，支持为不同岗位创建专属 AI 员工，配置名称、唯一 `@handle`、角色定位、头像配色、人设提示词（`persona_prompt`）与最多 20 项技能 SOP（`skills`），以及默认工作目录与默认验收命令。支持两种执行模式：**`cli_agent`**（默认，绑定本地 CLI 工具并结合 MCP 能力执行，额度超限时自动按 `fallback_tools` 降级）与 **`cloud_llm`**（复用云端 OpenAI 兼容模型，支持最多 8 轮 Function Calling 进程内直接调用工作台工具）。提供三级权限级别（`readonly` / `workspace` / `full_local`）与 MCP 工具白名单控制。首次启动自动初始化三名内置预设员工——**Jase**（`@Jase`，AI 开发工程师）、**晓诗**（`@晓诗`，代码审查与测试工程师）与**司南资料官**（`@资料官`，知识库与会议管家），并支持幂等补齐；任务指派数字员工后会自动将其人设与技能注入执行上下文。
-- **多员工群聊编排**：独立「聊天群组」视图，支持组建多数字员工协作群组、置顶、配置群默认工作目录与历史上下文条数（默认 15 条，支持 1–100 条自定义）。在群聊中可按顺序 `@` 多个数字员工（如 `@Jase ... @晓诗 ...`）或使用 `@all` / `@全体` / `@全体成员`，编排器按提及顺序去重并**串行接力执行**（后一位员工自动看到前一位的回复与关联任务 ID）。执行前自动构造 `CHAT_CONTEXT.md`（聚合群组信息、员工人设/技能、项目长期记忆卡、个人工作画像、历史群聊记录与 FTS5 召回文档），实时推送运行日志、支持随时手动中止，并自动识别回复中的真实任务 UUID 渲染为可跳转的任务卡片。
-- **任务状态、进度与重启接管**：状态固定为待办（`todo`）→ 执行中（`running`）→ 待审核（`waiting_review`）→ 已完成（`done`）或失败（`failed`），审核打回会退回待办并保留上次的审核备注。筛选栏展示各状态数量，存在失败任务时角标标红。CLI 输出百分比时优先采用，未输出时按运行时长渐进到 92%，收尾才置 100%，进度条不会长时间停在起点。应用异常退出后重启，仅把遗留的本地 CLI 执行中任务复位为失败并结束未收尾的执行记录；桌面工具与 MCP 领取的外部执行任务会被**自动接管**（恢复 `running` 占位并重新挂上产物监听），避免误判失败或令 `claimToken` 失效。
+- **多员工群聊编排**：独立「聊天群组」视图，支持组建多数字员工协作群组、置顶、配置群默认工作目录与历史上下文条数（默认 15 条，支持 1–100 条自定义），消息支持附带图片与多格式文档附件（存 `data/attachments/chat-<msg_id>/`）。在群聊中可按顺序 `@` 多个数字员工（如 `@Jase ... @晓诗 ...`）或使用 `@all` / `@全体` / `@全体成员`，编排器按提及顺序去重并**串行接力执行**（后一位员工自动看到前一位的回复与关联任务 ID）。执行前自动构造 `CHAT_CONTEXT.md`（聚合群组信息、员工人设/技能、项目长期记忆卡、个人工作画像、历史群聊记录与 FTS5 召回文档），实时推送运行日志、支持随时手动中止，并自动识别回复中的真实任务 UUID 渲染为可跳转的任务卡片。群聊回复占位与真实任务并发配额相互隔离（不会因群聊执行占满并发位而阻塞 `dispatch_task`）；云端员工派发后台任务后最长实时等待 180 秒并每 3 秒推送状态与进度，超长后台任务完成后自动将结果与 `RESULT.md` 摘要回传至原群组，并优先**原地更新**触发该任务的同一张消息卡片避免刷屏重复。
+- **任务状态、进度、产物校验与重启接管**：状态固定为待办（`todo`）→ 执行中（`running`）→ 待审核（`waiting_review`）→ 已完成（`done`）或失败（`failed`），审核打回会退回待办并保留上次的审核备注。筛选栏展示各状态数量，存在失败任务时角标标红。CLI 输出百分比时优先采用，未输出时按运行时长渐进到 92%，收尾才置 100%，进度条不会长时间停在起点。CLI 退出码为 0 时仍会校验产物目录中至少存在一个非空有效交付文件（排除内部上下文文件与 `run.log`），防止因权限受阻或环境缺失静默空跑后误标成功；执行失败时同步把最新失败原因写入审核备注。应用异常退出后重启，仅把遗留的本地 CLI 执行中任务复位为失败并结束未收尾的执行记录；桌面工具与 MCP 领取的外部执行任务会被**自动接管**（恢复 `running` 占位并重新挂上产物监听），避免误判失败或令 `claimToken` 失效。
 - **任务自治闭环（优先级 / 依赖链 / 验收门禁 / 自愈重试 / 澄清协作）**：
   - 新建或编辑任务展开「高级自治设置」，可配置**调度优先级**（普通 / 高优先 / 紧急，巡检优先派发高优先级任务）、**前置依赖链**（`depends_on`，全部前置任务完成后自动解锁派发，并自动把前置任务的 `RESULT.md` 结论注入下游上下文）、**自动验收门禁命令**（`verify_cmd`，CLI 正常退出后在工作目录执行，最长等待 10 分钟）、**验收通过自动完成**（`auto_approve`，通过后直接流转 `done` 无需人工点击）以及**失败 / 验收不通过自动自愈重试**（`max_retries`，UI 可选 0–3 次、后端上限 5 次；失败、超时或验收不通过时自动把错误摘要写入审核备注并退回 `todo` 重跑）。
   - **人机澄清协作**：AI 执行遇到需求歧义或高风险决策时，可通过 MCP `request_clarification` 挂起任务、释放并发位并向用户提问；用户在简报或任务卡片提交回复后，答案自动注入上下文并可一键立即重跑。
@@ -44,7 +44,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Codex Desktop、Antigravity IDE、Claude Desktop、Gemini Desktop、WorkBuddy、TRAE CN、Cursor 十个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限时若配置了 `fallback_tools` 会**自动降级切换**至可用备用 CLI 并通知，否则拒绝派发；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
 - **本地 MCP Server 与 Webhook 自动建单**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **18 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问与参谋建议回写；同端口提供 `POST /webhook/task` 自动建单接口（支持 Bearer 令牌或 `X-WorkSinan-Token` 鉴权，方便 CI/CD 或脚本自动建单）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
-- **桌面体验**：单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、浅色 / 深色 / 跟随系统主题、记忆窗口大小与位置；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
+- **多主题外观、自定义壁纸与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
 ## 界面导览
 
@@ -59,7 +59,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 | 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入（含 PDF） |
 | 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务（或自动提取）、批量导入已有纪要 |
 | 额度与工具监控 | 查看工具在线状态、额度等级、Token / 费用与消耗流水 |
-| 系统设置 | 切换工作区、管理外部监控目录（Watch Folders）、定时触发器、主动工作引擎与自治参数、云端模型、回收站、主题、开机自启、`tools.yaml`、MCP 与 Webhook 接入 |
+| 系统设置 | 切换工作区、外观与主题皮肤/自定义壁纸、外部监控目录（Watch Folders）、定时触发器、主动工作引擎与自治参数、云端模型、回收站、开机自启、`tools.yaml`、MCP 与 Webhook 接入 |
 
 任务围绕五个状态流转：
 
@@ -239,7 +239,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **15**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）。
+当前 schema 版本为 **16**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）。
 
 ## MCP 与 Webhook 集成
 
@@ -261,7 +261,7 @@ WorkSinan/
 | `report_progress` | 携带 `claim_token` 上报 5–95% 执行进度与过程说明 |
 | `complete_task` | 携带 `claim_token` 回传摘要并标记完成；摘要与产物至少有一项非空 |
 | `fail_task` | 携带 `claim_token` 上报失败原因并结束执行记录 |
-| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`） |
+| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`，以及群聊来源与指派字段 `employee_id`、`source_group_id`、`source_message_id`） |
 | `dispatch_task` | 立即把指定任务派发给本地 CLI 模式 AI 工具执行（无需等待后台巡检周期），支持指定 `tool_key` 或自动路由首个额度未超限的 CLI 工具，受并发上限与前置依赖链约束 |
 | `get_task_result` | 查询任意任务的最新状态、进度、审核备注、澄清问答、执行历史、最近运行日志、产物清单及 `RESULT.md` 交付内容，也可按 `artifact_path` 读取指定文本产物 |
 | `request_clarification` | 遇需求歧义或高风险决策时携带 `claim_token` 挂起任务、释放并发位并向用户提问；用户回复后任务自动恢复 |
@@ -312,28 +312,32 @@ claude mcp add --transport http worksinan http://127.0.0.1:18765/mcp
 
 ```text
 start.bat / start.command          # 一键启动 / 打包脚本（Windows / macOS）
-.githooks/pre-commit               # 本地提交前自动执行 cargo fmt 钩子
-.githooks/pre-push                 # 本地推送前 Rust 格式 / Clippy / 测试校验钩子
+AGENTS.md                          # 人工与 AI 代理共用的开发及代码审查文档同步规范
+scripts/check-docs-sync.mjs        # 跨平台代码与文档一致性门禁脚本（硬事实校验 + 变更联动）
+.github/pull_request_template.md   # Pull Request 模板（含文档同步必检清单）
+.githooks/pre-commit               # 本地提交前自动执行 cargo fmt 与文档硬事实校验钩子
+.githooks/commit-msg               # 本地提交信息阶段校验 feat / 结构性改动是否同步更新文档
+.githooks/pre-push                 # 本地推送前 Rust 格式 / Clippy / 测试与文档一致性校验钩子
 app/src/
-├── components/                    # 通用 UI、Markdown、ErrorBoundary、ConfirmProvider
+├── components/                    # 通用 UI、Markdown、ErrorBoundary、ConfirmProvider、ThemeBackdropDecor、ThemeQuickModal
 │   └── doc-workbench/             # 知识库与会议共用的文档编辑器、侧栏与弹窗
-├── lib/                           # Tauri invoke 封装、类型定义、useTauriEvent 与工具函数
+├── lib/                           # Tauri invoke 封装、类型定义、useTauriEvent、theme 主题配置、wallpaperDb 壁纸存储与工具函数
 └── views/
     ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片
     ├── EmployeesView.tsx          # 数字员工管理：人设、技能 SOP、执行模式与权限白名单
     ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 导入导出弹窗、详情抽屉与表单字段
     ├── board/                     # 任务看板：KPI 指标、趋势图与状态环形图、多维效率矩阵、明细与耗时排行
     ├── monitor/                   # 工具探测、额度卡片与消耗流水
-    └── settings/                  # 外部监控目录、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
+    └── settings/                  # 外观与主题壁纸、外部监控目录、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
-├── db/                            # SQLite 模块：migrations(v15) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / watch_folders
+├── db/                            # SQLite 模块：migrations(v16) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip 解析转 Markdown
 ├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、18 个 tools 与 Webhook 自动建单
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
 ├── attachments.rs                 # 任务附件：落盘、文件名净化、预览读取、写系统剪贴板（CF_HDROP）
-├── chat_orchestrator.rs           # 多数字员工群聊编排器：@ 解析、串行接力、CLI / Cloud LLM 工具调用与日志流
+├── chat_orchestrator.rs           # 多数字员工群聊编排器：@ 解析、串行接力、CLI / Cloud LLM 工具调用、后台任务进度反馈与日志流
 ├── cloud_llm.rs                   # OpenAI 兼容云端模型：配置脱敏、对话 / Function Calling 与向量请求
 ├── memory.rs                      # 项目长期记忆卡（MEMORY.md）与全局个人工作画像
 ├── task_io.rs                     # 任务 JSON / CSV / Markdown 导入导出
@@ -348,12 +352,12 @@ app/src-tauri/src/
 
 ## 质量与回归
 
-- CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
-- 本地 Git 钩子：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt`）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy` 与 `cargo test`）。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v15 增量迁移含 FTS5 回填、自治字段、定时触发器、自我进化、向量缓存、数字员工、群聊与外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、上下文预算截断与 FTS5 自动召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、定时触发器周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pdf / 目录递归跳过）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管与产物判定、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、CLI 运行期参数兼容补齐、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
+- 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v15 增量迁移含 FTS5 回填、自治字段、定时触发器、自我进化、向量缓存、数字员工、群聊与外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、上下文预算截断与 FTS5 自动召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、定时触发器周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pdf / 目录递归跳过）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，以及 `taskFilters`、`views/tasks/helpers`、`views/board/helpers` 的状态过滤、分页去重与看板统计辅助函数。
 - CSP 回归清单（发布前手动验证一次）：
-  1. 浅色 / 深色主题切换正常，状态徽章、审核备注与提示条颜色可读。
+  1. 11 套主题皮肤、浅色 / 深色 / 跟随系统切换、侧栏快捷换肤弹窗以及自定义壁纸/毛玻璃参数调节正常，状态徽章、审核备注与提示条颜色可读。
   2. 知识库 / 会议全文检索（含中文双字与中英混排）能按相关性命中并显示上下文片段。
   3. Markdown 渲染（表格、代码块、任务列表、链接）正常。
   4. 任务派发、日志流、产物预览（文本 / 图片）、详情抽屉最大化/还原、审核与执行历史可用。
@@ -367,12 +371,12 @@ app/src-tauri/src/
   12. 关闭窗口后进程驻留托盘，托盘菜单「退出 WorkSinan」可完全退出；开启开机自启后重新登录会自动拉起。
   13. 一键拉起内置或自定义 Playbook 流水线能生成带 `depends_on` 依赖链的串联任务，上一步完成后自动解锁下一步并注入前置结论。
   14. 定时触发器支持「立即试跑」并按 `{date}` 替换生成待办；AI 发起澄清提问后，在司南主动简报或任务卡片回复可恢复执行。
-  15. 数字员工页可增删改人设、技能与权限级别；聊天群组中 `@` 多位数字员工可按顺序串行接力执行并实时展示日志与关联任务卡片。
+  15. 数字员工页可增删改人设、技能与权限级别；聊天群组中 `@` 多位数字员工可按顺序串行接力执行，后台任务支持实时进度反馈并在完成后自动原地更新消息卡片。
   16. 外部监控目录可探测或添加本地外部文件夹，新增文档自动去重入库，同路径修改后覆写并保留文档历史版本。
 
 ## 数据与隐私
 
-任务、文档、日志与产物都保存在本地工作区。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。界面偏好（主题、任务分组方式、最近使用的工作目录）只写入本机 `localStorage`；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
+任务、文档、日志与产物都保存在本地工作区。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。界面偏好（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录）只写入本机 `localStorage`，自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
 
 ## 许可证
 

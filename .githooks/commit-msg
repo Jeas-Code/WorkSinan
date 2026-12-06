@@ -1,0 +1,19 @@
+#!/bin/sh
+# 提交信息校验阶段同步执行文档一致性门禁：
+# 1. 强校验代码硬事实（数据库版本、MCP 工具、导航入口、主题数量、示例配置）与 README.md 一致；
+# 2. 当提交类型为 feat: 或改动结构性入口文件但未同步更新文档时阻断提交（可在提交信息加 [skip-docs] 显式豁免）。
+# 启用方式（每个克隆执行一次）：git config core.hooksPath .githooks
+set -e
+
+root=$(git rev-parse --show-toplevel)
+msg_file="$1"
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if ! command -v node >/dev/null 2>&1; then
+  echo "[commit-msg] 未找到 node，跳过文档同步门禁检查"
+  exit 0
+fi
+
+if [ -f "$root/scripts/check-docs-sync.mjs" ]; then
+  node "$root/scripts/check-docs-sync.mjs" --staged --commit-msg-file "$msg_file"
+fi

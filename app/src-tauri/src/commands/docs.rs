@@ -1,6 +1,11 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::attachments::{self, AttachmentInput};
 use crate::db::{self, Document};
 use crate::{import, workspace, AppState};
 
@@ -304,4 +309,209 @@ pub fn search_documents(
 ) -> Result<Vec<db::DocumentHit>, String> {
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     db::search_documents(&conn, &keyword, doc_type.as_deref())
+}
+
+// ------------------------------------------------------------------ 命令：多模态工作区资源
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceAssetInfo {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub name: String,
+    pub kind: String,
+    pub mime: String,
+    pub size: u64,
+    pub data_url: Option<String>,
+}
+
+fn resolve_safe_asset_path(root: &Path, rel_path: &str) -> Result<(String, PathBuf), String> {
+    let normalized = rel_path
+        .trim()
+        .trim_start_matches("worksinan-asset://")
+        .trim_start_matches('/')
+        .replace('\\', "/");
+    if normalized.is_empty() || normalized.contains("..") || !normalized.starts_with("assets/") {
+        return Err(format!("非法的资源路径: {rel_path}"));
+    }
+    let abs = root.join("data").join(&normalized);
+    if !abs.is_file() {
+        return Err(format!("资源文件不存在: {normalized}"));
+    }
+    Ok((normalized, abs))
+}
+
+fn classify_asset(ext: &str) -> (&'static str, &'static str) {
+    match ext {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "bmp" => ("image", "image/bmp"),
+        "svg" => ("image", "image/svg+xml"),
+        "avif" => ("image", "image/avif"),
+        "ico" => ("image", "image/x-icon"),
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "mov" => ("video", "video/quicktime"),
+        "webm" => ("video", "video/webm"),
+        "mkv" => ("video", "video/x-matroska"),
+        "avi" => ("video", "video/x-msvideo"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "m4a" => ("audio", "audio/mp4"),
+        "aac" => ("audio", "audio/aac"),
+        "flac" => ("audio", "audio/flac"),
+        "ogg" => ("audio", "audio/ogg"),
+        "zip" => ("archive", "application/zip"),
+        "pptx" => (
+            "file",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        _ => ("file", "application/octet-stream"),
+    }
+}
+
+/// 读取工作区多模态资源元信息（图片 ≤ 12MB 自动返回 dataUrl，音视频返回绝对路径供播放器加载）
+#[tauri::command]
+pub fn read_workspace_asset(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<WorkspaceAssetInfo, String> {
+    let root = task_root(&state)?;
+    let (normalized, abs) = resolve_safe_asset_path(&root, &rel_path)?;
+    let meta = fs::metadata(&abs).map_err(|e| format!("读取资源属性失败: {e}"))?;
+    let name = abs
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "asset".to_string());
+    let ext = abs
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let (kind, mime) = classify_asset(&ext);
+    let data_url = if kind == "image" && meta.len() <= attachments::MAX_IMAGE_PREVIEW_BYTES {
+        fs::read(&abs)
+            .ok()
+            .map(|bytes| format!("data:{mime};base64,{}", attachments::base64_encode(&bytes)))
+    } else {
+        None
+    };
+    Ok(WorkspaceAssetInfo {
+        rel_path: normalized,
+        abs_path: abs.to_string_lossy().to_string(),
+        name,
+        kind: kind.to_string(),
+        mime: mime.to_string(),
+        size: meta.len(),
+        data_url,
+    })
+}
+
+/// 使用系统默认应用打开工作区多模态资源（视频播放器、解压工具、图片查看器等）
+#[tauri::command]
+pub fn open_workspace_asset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let root = task_root(&state)?;
+    let (_, abs) = resolve_safe_asset_path(&root, &rel_path)?;
+    app.opener()
+        .open_path(abs.to_string_lossy().to_string(), None::<String>)
+        .map_err(|e| format!("打开资源失败: {e}"))
+}
+
+/// 在知识库 / 会议纪要编辑器中直接粘贴截图或拖入文件，落盘到 `data/assets/<doc_type>/` 并返回可插入的 Markdown 片段
+#[tauri::command]
+pub fn save_doc_pasted_asset(
+    state: State<'_, AppState>,
+    doc_type: String,
+    input: AttachmentInput,
+) -> Result<String, String> {
+    let root = task_root(&state)?;
+    let sub = if doc_type == "meeting" {
+        "meetings"
+    } else {
+        "knowledge"
+    };
+    let target_dir = root.join("data").join("assets").join(sub);
+    fs::create_dir_all(&target_dir).map_err(|e| format!("创建资源目录失败: {e}"))?;
+
+    let (raw_name, bytes) = if let Some(path) = input.path.as_deref().map(str::trim) {
+        if path.is_empty() {
+            return Err("资源路径为空".to_string());
+        }
+        let src = PathBuf::from(path);
+        let meta = fs::metadata(&src).map_err(|_| format!("文件不存在：{path}"))?;
+        if !meta.is_file() {
+            return Err(format!("只支持文件，不能是文件夹：{path}"));
+        }
+        if meta.len() > 200 * 1024 * 1024 {
+            return Err("文件超过 200 MB 上限".to_string());
+        }
+        let name = input
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| {
+                src.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "asset".to_string())
+            });
+        let bytes = fs::read(&src).map_err(|e| format!("读取文件失败: {e}"))?;
+        (name, bytes)
+    } else if let Some(data) = input.data_base64.as_deref() {
+        let bytes = attachments::base64_decode(data)?;
+        if bytes.is_empty() {
+            return Err("粘贴的内容为空".to_string());
+        }
+        let name = input
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "粘贴的图片.png".to_string());
+        (name, bytes)
+    } else {
+        return Err("缺少资源内容".to_string());
+    };
+
+    let clean = attachments::sanitize_file_name(&raw_name);
+    let mut save_name = clean.clone();
+    if target_dir.join(&save_name).exists() {
+        let path = Path::new(&clean);
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "asset".to_string());
+        let ext = path
+            .extension()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for idx in 2..10_000 {
+            let cand = if ext.is_empty() {
+                format!("{stem}-{idx}")
+            } else {
+                format!("{stem}-{idx}.{ext}")
+            };
+            if !target_dir.join(&cand).exists() {
+                save_name = cand;
+                break;
+            }
+        }
+    }
+    fs::write(target_dir.join(&save_name), &bytes).map_err(|e| format!("保存资源失败: {e}"))?;
+
+    let rel_path = format!("assets/{sub}/{save_name}");
+    let ext = Path::new(&save_name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let (kind, _) = classify_asset(&ext);
+    let snippet = if kind == "image" {
+        format!("![{save_name}](worksinan-asset://{rel_path})")
+    } else {
+        format!("[{save_name}](worksinan-asset://{rel_path})")
+    };
+    Ok(snippet)
 }

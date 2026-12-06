@@ -1,4 +1,9 @@
-import type { RefObject } from "react";
+import { useState } from "react";
+import type {
+  ClipboardEvent as ReactClipboardEvent,
+  DragEvent as ReactDragEvent,
+  RefObject,
+} from "react";
 import {
   Columns2,
   Eye,
@@ -11,8 +16,10 @@ import {
   Tag,
   Trash2,
 } from "lucide-react";
-import type { DocumentItem } from "../../lib/types";
-import { cn } from "../../lib/utils";
+import { api } from "../../lib/api";
+import type { DocumentItem, ToastTone } from "../../lib/types";
+import { cn, errText } from "../../lib/utils";
+import { readFileAsDataUrl } from "../../views/tasks/helpers";
 import { MarkdownView } from "../Markdown";
 import { SecondaryButton } from "../ui";
 
@@ -20,6 +27,7 @@ export type EditorMode = "split" | "edit" | "preview";
 
 interface DocEditorPaneProps {
   doc: DocumentItem;
+  docType: "knowledge" | "meeting";
   content: string;
   onContentChange: (value: string) => void;
   dirty: boolean;
@@ -36,10 +44,12 @@ interface DocEditorPaneProps {
   onShowVersions: () => void;
   onOpenExternal: () => void;
   onDelete: () => void;
+  notify: (message: string, tone?: ToastTone) => void;
 }
 
 export function DocEditorPane({
   doc,
+  docType,
   content,
   onContentChange,
   dirty,
@@ -56,7 +66,67 @@ export function DocEditorPane({
   onShowVersions,
   onOpenExternal,
   onDelete,
+  notify,
 }: DocEditorPaneProps) {
+  const [dragActive, setDragActive] = useState(false);
+
+  const insertSnippetsAtCursor = (snippets: string[]) => {
+    if (snippets.length === 0) return;
+    const block = snippets.join("\n\n");
+    const el = textareaRef.current;
+    if (!el) {
+      onContentChange(`${content}${content.endsWith("\n") ? "" : "\n"}${block}\n`);
+      return;
+    }
+    const start = el.selectionStart ?? content.length;
+    const end = el.selectionEnd ?? content.length;
+    const before = content.slice(0, start);
+    const after = content.slice(end);
+    const prefix = before && !before.endsWith("\n") ? "\n" : "";
+    const suffix = after && !after.startsWith("\n") ? "\n" : "";
+    onContentChange(`${before}${prefix}${block}${suffix}${after}`);
+  };
+
+  const handleBrowserFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    const snippets: string[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      if (file.size > 50 * 1024 * 1024) {
+        notify(`「${file.name}」超过 50MB，请通过右上角「导入文件」导入大文件`, "error");
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const snippet = await api.saveDocPastedAsset(docType, {
+          name: file.name || `粘贴的图片-${i + 1}.png`,
+          dataBase64: dataUrl,
+        });
+        snippets.push(snippet);
+      } catch (error) {
+        notify(`插入「${file.name}」失败：${errText(error)}`, "error");
+      }
+    }
+    if (snippets.length > 0) {
+      insertSnippetsAtCursor(snippets);
+      notify(`已插入 ${snippets.length} 个资源（按 Cmd/Ctrl+S 保存生效）`, "success");
+    }
+  };
+
+  const handlePaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void handleBrowserFiles(files);
+  };
+
+  const handleDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) void handleBrowserFiles(files);
+  };
+
   return (
     <section className="flex min-w-0 flex-1 flex-col bg-white">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-3">
@@ -138,19 +208,36 @@ export function DocEditorPane({
         )}
       >
         {mode !== "preview" ? (
-          <textarea
-            ref={textareaRef}
-            value={content}
-            onChange={(event) => onContentChange(event.target.value)}
-            onKeyDown={(event) => {
-              if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-                event.preventDefault();
-                onSave();
-              }
+          <div
+            className="relative h-full w-full"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
             }}
-            spellCheck={false}
-            className="h-full w-full resize-none border-0 bg-white px-6 py-5 font-mono text-[12.5px] leading-6 text-slate-700 outline-none"
-          />
+            onDragLeave={() => setDragActive(false)}
+            onDrop={handleDrop}
+          >
+            {dragActive ? (
+              <div className="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-indigo-400 bg-indigo-50/90 text-xs font-medium text-indigo-700">
+                松手即可插入图片、音视频或压缩包到当前文档
+              </div>
+            ) : null}
+            <textarea
+              ref={textareaRef}
+              value={content}
+              onChange={(event) => onContentChange(event.target.value)}
+              onPaste={handlePaste}
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+                  event.preventDefault();
+                  onSave();
+                }
+              }}
+              spellCheck={false}
+              placeholder="支持 Markdown 编写，也可直接粘贴截图（Cmd/Ctrl+V）或拖拽图片/视频/文件到此处…"
+              className="h-full w-full resize-none border-0 bg-white px-6 py-5 font-mono text-[12.5px] leading-6 text-slate-700 outline-none"
+            />
+          </div>
         ) : null}
         {mode !== "edit" ? (
           <div className="h-full overflow-y-auto px-7 py-5">

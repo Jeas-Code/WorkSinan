@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import type {
+  ClipboardEvent as ReactClipboardEvent,
+  DragEvent as ReactDragEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AtSign,
@@ -8,10 +12,13 @@ import {
   Brain,
   ChevronUp,
   ExternalLink,
+  FileText,
   FolderOpen,
+  Image as ImageIcon,
   Info,
   Loader2,
   MessageSquare,
+  Paperclip,
   Pencil,
   Pin,
   Plus,
@@ -20,17 +27,26 @@ import {
   Terminal,
   Trash2,
   Users,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useConfirm } from "../lib/confirm";
 import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
+  Attachment,
+  AttachmentInput,
   ChatGroup,
   ChatGroupInput,
   ChatMessage,
   DigitalEmployee,
   ToastTone,
 } from "../lib/types";
+import {
+  ATTACHMENT_MAX_BYTES,
+  baseName,
+  readFileAsDataUrl,
+} from "./tasks/helpers";
+import type { PendingAttachment } from "./tasks/helpers";
 import { cn, errText } from "../lib/utils";
 import { MarkdownView } from "../components/Markdown";
 import {
@@ -123,6 +139,15 @@ export default function ChatGroupsView({
 
   // 日志查看弹窗
   const [logModal, setLogModal] = useState<{ title: string; content: string } | null>(null);
+  // 待发送的群聊附件（支持粘贴截图 / 拖拽 / 选择文件）
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  // 附件预览弹窗
+  const [previewModal, setPreviewModal] = useState<{
+    name: string;
+    kind: string;
+    content: string;
+  } | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -486,15 +511,120 @@ export default function ChatGroupsView({
     }
   };
 
+  const addBrowserFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    const accepted = files.filter((file) => {
+      if (file.size > ATTACHMENT_MAX_BYTES) {
+        notify(`「${file.name}」超过 50MB，未添加`, "error");
+        return false;
+      }
+      return true;
+    });
+    if (accepted.length === 0) return;
+    try {
+      const items = await Promise.all(
+        accepted.map(async (file, index) => {
+          const dataUrl = await readFileAsDataUrl(file);
+          const isImage = file.type.startsWith("image/");
+          return {
+            key: `${Date.now()}-${index}-${file.name}`,
+            name: file.name || `粘贴的图片-${index + 1}.png`,
+            size: file.size,
+            dataBase64: dataUrl,
+            preview: isImage ? dataUrl : undefined,
+          } satisfies PendingAttachment;
+        }),
+      );
+      setPendingAttachments((prev) => [...prev, ...items]);
+    } catch (error) {
+      notify(`读取附件失败：${errText(error)}`, "error");
+    }
+  };
+
+  const handleDraftPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void addBrowserFiles(files);
+  };
+
+  const handleComposerDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) void addBrowserFiles(files);
+  };
+
+  const pickChatAttachments = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: true,
+        title: "选择要发送的图片或文档附件",
+        filters: [
+          {
+            name: "图片与文档",
+            extensions: [
+              "png",
+              "jpg",
+              "jpeg",
+              "gif",
+              "webp",
+              "bmp",
+              "svg",
+              "pdf",
+              "docx",
+              "xlsx",
+              "csv",
+              "txt",
+              "md",
+              "json",
+              "yaml",
+              "yml",
+              "log",
+              "zip",
+            ],
+          },
+        ],
+      });
+      if (!picked) return;
+      const list = Array.isArray(picked) ? picked : [picked];
+      setPendingAttachments((prev) => {
+        const added: PendingAttachment[] = [];
+        for (const path of list) {
+          if (prev.some((item) => item.path === path)) continue;
+          added.push({ key: `path-${path}`, name: baseName(path), size: 0, path });
+        }
+        return [...prev, ...added];
+      });
+    } catch (error) {
+      notify(`选择附件失败：${errText(error)}`, "error");
+    }
+  };
+
+  const openChatAttachment = async (messageId: string, att: Attachment) => {
+    try {
+      const content = await api.readChatAttachment(messageId, att.id);
+      setPreviewModal({ name: att.name, kind: att.kind, content });
+    } catch (error) {
+      notify(errText(error), "info");
+    }
+  };
+
   const handleSend = async () => {
     if (!activeGroup || sending) return;
     const text = draft.trim();
-    if (!text) return;
+    if (!text && pendingAttachments.length === 0) return;
     setSending(true);
     setMentionQuery(null);
     try {
-      const res = await api.sendChatMessage(activeGroup.id, text);
+      const files: AttachmentInput[] = pendingAttachments.map((item) =>
+        item.path
+          ? { name: item.name, path: item.path }
+          : { name: item.name, dataBase64: item.dataBase64 },
+      );
+      const res = await api.sendChatMessage(activeGroup.id, text, files);
       setDraft("");
+      setPendingAttachments([]);
       setMessages((prev) =>
         prev.some((m) => m.id === res.userMessage.id) ? prev : [...prev, res.userMessage],
       );
@@ -777,10 +907,33 @@ export default function ChatGroupsView({
                   const chunks = liveLogs[msg.id] ?? [];
 
                   if (isUser) {
+                    const msgAtts = msg.attachments ?? [];
                     return (
                       <div key={msg.id} className="flex justify-end">
                         <div className="max-w-[78%] rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-3 text-xs leading-6 text-white shadow-sm">
-                          <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                          {msg.content ? (
+                            <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                          ) : null}
+                          {msgAtts.length > 0 ? (
+                            <div className={cn("flex flex-wrap gap-1.5", msg.content && "mt-2")}>
+                              {msgAtts.map((att) => (
+                                <button
+                                  key={att.id}
+                                  type="button"
+                                  onClick={() => void openChatAttachment(msg.id, att)}
+                                  className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1 text-[11px] text-white transition hover:bg-white/25"
+                                  title={`点击预览：${att.name}`}
+                                >
+                                  {att.kind === "image" ? (
+                                    <ImageIcon size={12} className="shrink-0" />
+                                  ) : (
+                                    <FileText size={12} className="shrink-0" />
+                                  )}
+                                  <span className="truncate">{att.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
                           <div className="mt-1.5 text-right text-[10px] text-indigo-200">
                             {msg.createdAt}
                           </div>
@@ -934,8 +1087,21 @@ export default function ChatGroupsView({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* 底部输入区 */}
-            <div className="relative border-t border-slate-200 bg-white px-5 py-3">
+            {/* 底部输入区（支持粘贴截图 / 拖拽文件 / 选择附件） */}
+            <div
+              className="relative border-t border-slate-200 bg-white px-5 py-3"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={handleComposerDrop}
+            >
+              {dragActive ? (
+                <div className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-xl border-2 border-dashed border-indigo-400 bg-indigo-50/90 text-xs font-medium text-indigo-700">
+                  松手即可将图片或文档添加为消息附件
+                </div>
+              ) : null}
               {/* @ 联想浮层 */}
               {mentionQuery !== null && mentionOptions.length > 0 ? (
                 <div className="absolute bottom-full left-5 z-20 mb-2 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
@@ -979,7 +1145,7 @@ export default function ChatGroupsView({
                 </div>
               ) : null}
 
-              {/* 快捷 @ 与目录插入栏 */}
+              {/* 快捷 @ 与附件/目录栏 */}
               <div className="mb-2 flex flex-wrap items-center gap-1.5">
                 {activeMembers
                   .filter((e) => e.enabled)
@@ -994,15 +1160,60 @@ export default function ChatGroupsView({
                       {emp.handle}
                     </button>
                   ))}
-                <button
-                  type="button"
-                  onClick={() => void insertLocalDirIntoDraft()}
-                  className="ml-auto inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600"
-                  title="选择本地目录路径插入消息"
-                >
-                  <FolderOpen size={12} /> 插入本地目录
-                </button>
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void pickChatAttachments()}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600"
+                    title="选择图片、PDF、Word、Excel、CSV 或代码文件（也可直接粘贴截图或拖拽）"
+                  >
+                    <Paperclip size={12} /> 添加附件
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void insertLocalDirIntoDraft()}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600"
+                    title="选择本地目录路径插入消息"
+                  >
+                    <FolderOpen size={12} /> 插入本地目录
+                  </button>
+                </div>
               </div>
+
+              {/* 待发送附件预览条 */}
+              {pendingAttachments.length > 0 ? (
+                <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                  {pendingAttachments.map((item) => (
+                    <span
+                      key={item.key}
+                      className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-[11px] text-indigo-800"
+                    >
+                      {item.preview ? (
+                        <img
+                          src={item.preview}
+                          alt={item.name}
+                          className="h-5 w-5 shrink-0 rounded object-cover"
+                        />
+                      ) : (
+                        <FileText size={12} className="shrink-0 text-indigo-500" />
+                      )}
+                      <span className="truncate" title={item.name}>
+                        {item.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) => prev.filter((p) => p.key !== item.key))
+                        }
+                        className="shrink-0 rounded p-0.5 text-indigo-400 hover:bg-indigo-100 hover:text-indigo-700"
+                        title="移除附件"
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
 
               <div className="flex items-end gap-2">
                 <textarea
@@ -1010,13 +1221,14 @@ export default function ChatGroupsView({
                   value={draft}
                   onChange={(e) => handleDraftChange(e.target.value, e.target.selectionStart)}
                   onKeyDown={handleKeyDown}
+                  onPaste={handleDraftPaste}
                   rows={2}
-                  placeholder="输入指令，使用 @Jase、@晓诗 触发数字员工（Enter 发送，Shift+Enter 换行）…"
+                  placeholder="输入指令并 @员工名（支持粘贴截图 / 拖拽 PDF、Word、Excel、图片；Enter 发送，Shift+Enter 换行）…"
                   className="max-h-36 flex-1 resize-y rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-5 text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
                 />
                 <PrimaryButton
                   onClick={() => void handleSend()}
-                  disabled={sending || !draft.trim()}
+                  disabled={sending || (!draft.trim() && pendingAttachments.length === 0)}
                   className="h-10 px-4"
                 >
                   {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
@@ -1303,6 +1515,28 @@ export default function ChatGroupsView({
         <pre className="max-h-[60vh] overflow-auto rounded-xl bg-slate-950 p-4 font-mono text-[11px] leading-5 text-slate-200">
           {logModal?.content}
         </pre>
+      </Modal>
+
+      {/* 附件预览弹窗 */}
+      <Modal
+        open={previewModal !== null}
+        onClose={() => setPreviewModal(null)}
+        title={previewModal?.name ?? "附件预览"}
+        width="max-w-3xl"
+      >
+        {previewModal?.kind === "image" ? (
+          <div className="flex max-h-[65vh] items-center justify-center overflow-auto rounded-xl bg-slate-100 p-3">
+            <img
+              src={previewModal.content}
+              alt={previewModal.name}
+              className="max-h-[60vh] max-w-full rounded-lg object-contain"
+            />
+          </div>
+        ) : (
+          <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 font-mono text-[11px] leading-5 text-slate-200">
+            {previewModal?.content}
+          </pre>
+        )}
       </Modal>
     </div>
   );

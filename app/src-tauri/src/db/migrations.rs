@@ -24,10 +24,11 @@ const MIGRATIONS: &[Migration] = &[
     (13, migrate_digital_employees_and_chat),
     (14, migrate_chat_group_context_limit),
     (15, migrate_watch_folders),
+    (16, migrate_chat_message_attachments),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 15;
+pub const LATEST_VERSION: i64 = 16;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -642,6 +643,16 @@ fn migrate_watch_folders(conn: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(|e| format!("创建外部监控目录表失败: {e}"))
+}
+
+/// v16：群聊消息支持图片与多格式文档附件（JSON 数组，文件落盘在 data/attachments/chat-<msg_id>/）
+fn migrate_chat_message_attachments(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(
+        conn,
+        "chat_messages",
+        "attachments",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
 }
 
 #[cfg(test)]

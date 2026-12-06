@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::now_string;
+use super::{now_string, Attachment};
 
 pub const DEFAULT_CONTEXT_MESSAGE_LIMIT: i64 = 15;
 
@@ -68,6 +68,9 @@ pub struct ChatMessage {
     pub linked_task_ids: Vec<String>,
     #[serde(default)]
     pub tool_calls_log: Vec<ChatToolCallLog>,
+    /// 消息附带的图片 / 文档附件
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     /// `done` / `streaming` / `running` / `failed` / `cancelled`
     pub status: String,
     pub created_at: String,
@@ -75,7 +78,7 @@ pub struct ChatMessage {
 }
 
 const GROUP_COLUMNS: &str = "id, name, COALESCE(description,''), default_work_dir, COALESCE(member_ids,'[]'), COALESCE(pinned,0), COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(context_message_limit,15)";
-const MESSAGE_COLUMNS: &str = "id, group_id, COALESCE(sender_type,'user'), COALESCE(sender_id,'user'), COALESCE(content,''), COALESCE(mentions,'[]'), reply_to_id, COALESCE(linked_task_ids,'[]'), COALESCE(tool_calls_log,'[]'), COALESCE(status,'done'), COALESCE(created_at,''), COALESCE(updated_at,'')";
+const MESSAGE_COLUMNS: &str = "id, group_id, COALESCE(sender_type,'user'), COALESCE(sender_id,'user'), COALESCE(content,''), COALESCE(mentions,'[]'), reply_to_id, COALESCE(linked_task_ids,'[]'), COALESCE(tool_calls_log,'[]'), COALESCE(status,'done'), COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(attachments,'[]')";
 
 const GROUP_NAME_MAX_LEN: usize = 60;
 
@@ -98,6 +101,7 @@ fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     let mentions_json: String = row.get(5)?;
     let linked_json: String = row.get(7)?;
     let tools_json: String = row.get(8)?;
+    let attachments_json: String = row.get(12)?;
     Ok(ChatMessage {
         id: row.get(0)?,
         group_id: row.get(1)?,
@@ -108,6 +112,7 @@ fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         reply_to_id: row.get(6)?,
         linked_task_ids: serde_json::from_str(&linked_json).unwrap_or_default(),
         tool_calls_log: serde_json::from_str(&tools_json).unwrap_or_default(),
+        attachments: serde_json::from_str(&attachments_json).unwrap_or_default(),
         status: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
@@ -322,8 +327,8 @@ pub fn insert_chat_message(conn: &Connection, msg: &ChatMessage) -> Result<(), S
     conn.execute(
         "INSERT INTO chat_messages (
             id, group_id, sender_type, sender_id, content, mentions,
-            reply_to_id, linked_task_ids, tool_calls_log, status, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            reply_to_id, linked_task_ids, tool_calls_log, attachments, status, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             msg.id,
             msg.group_id,
@@ -334,6 +339,7 @@ pub fn insert_chat_message(conn: &Connection, msg: &ChatMessage) -> Result<(), S
             msg.reply_to_id,
             serde_json::to_string(&msg.linked_task_ids).unwrap_or_else(|_| "[]".to_string()),
             serde_json::to_string(&msg.tool_calls_log).unwrap_or_else(|_| "[]".to_string()),
+            serde_json::to_string(&msg.attachments).unwrap_or_else(|_| "[]".to_string()),
             msg.status,
             msg.created_at,
             msg.updated_at,
@@ -472,6 +478,7 @@ mod tests {
             reply_to_id: None,
             linked_task_ids: vec![],
             tool_calls_log: vec![],
+            attachments: vec![],
             status: "done".to_string(),
             created_at: now.clone(),
             updated_at: now,

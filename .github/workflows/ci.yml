@@ -35,6 +35,22 @@ jobs:
       - name: 安装前端依赖
         run: npm ci
 
+      - name: 文档一致性门禁（硬事实校验）
+        working-directory: .
+        run: node scripts/check-docs-sync.mjs --facts
+
+      - name: PR 功能与文档同步联动门禁
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        shell: bash
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
+          node scripts/check-docs-sync.mjs --range "${BASE_SHA}...${HEAD_SHA}"
+
       - name: 前端静态检查
         run: npm run lint
 

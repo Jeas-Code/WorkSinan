@@ -309,11 +309,55 @@ export default function DocWorkbench({
     try {
       const picked = await openDialog({
         multiple: true,
-        title: docType === "knowledge" ? "选择要导入知识库的文件" : "选择要导入会议中心的文件",
+        title:
+          docType === "knowledge"
+            ? "选择要导入知识库的多模态文件或文档"
+            : "选择要导入会议中心的多模态文件或文档",
         filters: [
           {
-            name: "文档",
-            extensions: ["md", "markdown", "txt", "csv", "docx", "xlsx", "pdf"],
+            name: "全部支持格式（文档/图片/视频/音频/压缩包）",
+            extensions: [
+              "md",
+              "markdown",
+              "txt",
+              "csv",
+              "tsv",
+              "docx",
+              "xlsx",
+              "pptx",
+              "pdf",
+              "zip",
+              "json",
+              "jsonl",
+              "yaml",
+              "yml",
+              "toml",
+              "xml",
+              "html",
+              "htm",
+              "log",
+              "sql",
+              "png",
+              "jpg",
+              "jpeg",
+              "gif",
+              "webp",
+              "bmp",
+              "svg",
+              "avif",
+              "mp4",
+              "mov",
+              "webm",
+              "mkv",
+              "avi",
+              "m4v",
+              "mp3",
+              "wav",
+              "m4a",
+              "aac",
+              "flac",
+              "ogg",
+            ],
           },
         ],
       });
@@ -462,7 +506,7 @@ export default function DocWorkbench({
           <SecondaryButton
             onClick={() => void importFiles()}
             disabled={importing !== ""}
-            title="批量导入 md / txt / CSV / Word / Excel / PDF 文件"
+            title="批量导入图片、视频、音频、ZIP 压缩包、PDF、Word、Excel、PPT、Markdown、TXT 等文件"
           >
             {importing === "files" ? (
               <Loader2 size={14} className="animate-spin" />
@@ -512,6 +556,7 @@ export default function DocWorkbench({
         {selected ? (
           <DocEditorPane
             doc={selected}
+            docType={docType}
             content={content}
             onContentChange={setContent}
             dirty={dirty}
@@ -523,6 +568,7 @@ export default function DocWorkbench({
             extracting={extracting}
             onExtractTodos={() => void extractTodos()}
             onSave={() => void save()}
+            notify={notify}
             onRename={() => setShowRename(true)}
             onEditTags={() => setShowTags(true)}
             onShowVersions={() => setShowVersions(true)}

@@ -1138,7 +1138,7 @@ export default function ChatGroupsView({
                 if (!el) return;
                 isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
               }}
-              className="flex-1 space-y-4 overflow-y-auto px-6 py-5"
+              className="flex-1 space-y-4 overflow-y-auto px-5 py-5"
             >
               {messages.length >= msgLimit && msgLimit < 500 ? (
                 <div className="text-center">
@@ -1244,16 +1244,16 @@ export default function ChatGroupsView({
                   }
 
                   return (
-                    <div key={msg.id} className="flex items-start gap-3">
+                    <div key={msg.id} className="flex items-start gap-2.5">
                       <div
                         className={cn(
-                          "mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-semibold text-white shadow-sm",
+                          "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs font-semibold text-white shadow-sm",
                           empBg(emp?.avatarColor),
                         )}
                       >
                         {(emp?.name ?? "AI").slice(0, 1).toUpperCase()}
                       </div>
-                      <div className="min-w-0 max-w-[82%] flex-1">
+                      <div className="min-w-0 max-w-[94%] flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-2">
                           <span className="text-xs font-semibold text-slate-800">
                             {emp?.name ?? "数字员工"}
@@ -1282,7 +1282,7 @@ export default function ChatGroupsView({
                           ) : null}
                         </div>
 
-                        <div className="overflow-hidden rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-4 py-3 shadow-card">
+                        <div className="min-w-0 rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-4 py-3 shadow-card">
                           {isRunning ? (
                             <div className="space-y-2">
                               <div className="flex items-center justify-between gap-2">
@@ -1318,7 +1318,7 @@ export default function ChatGroupsView({
                           ) : (
                             <MarkdownView
                               content={msg.content || "（无正文）"}
-                              className="text-xs leading-6 text-slate-700"
+                              compact
                             />
                           )}
 

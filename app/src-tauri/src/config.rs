@@ -276,8 +276,8 @@ tools:
     name: "Antigravity CLI"
     mode: "cli"
     executable: "agy"
-    # 非交互无头模式使用 -p + --dangerously-skip-permissions 自动放行文件写入与终端命令。
-    args_template: ["--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "-p", "{{prompt}}"]
+    # 非交互无头模式默认使用 Orchestrator (Carbon)（gemini-pro-orchestrator），并自动放行文件写入与终端命令。
+    args_template: ["--model", "gemini-pro-orchestrator", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "-p", "{{prompt}}"]
     context_file: "GEMINI.md"
     usage_format: "json"
     quota:

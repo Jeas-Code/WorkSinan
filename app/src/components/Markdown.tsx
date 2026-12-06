@@ -170,12 +170,14 @@ function WorkspaceAssetEmbed({ href, label }: { href: string; label?: string }) 
 export function MarkdownView({
   content,
   className,
+  compact = false,
 }: {
   content: string;
   className?: string;
+  compact?: boolean;
 }) {
   return (
-    <div className={`markdown-body ${className ?? ""}`}>
+    <div className={`markdown-body ${compact ? "markdown-chat" : ""} ${className ?? ""}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         urlTransform={(url) => (url.startsWith(ASSET_PREFIX) ? url : url)}
@@ -195,6 +197,13 @@ export function MarkdownView({
               <a href={href} target="_blank" rel="noreferrer" {...props}>
                 {children}
               </a>
+            );
+          },
+          table({ children, ...props }) {
+            return (
+              <div className="markdown-table-wrap">
+                <table {...props}>{children}</table>
+              </div>
             );
           },
         }}

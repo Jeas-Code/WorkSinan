@@ -76,7 +76,7 @@ tools:
     mode: "cli"
     # 若 agy 不在 PATH 中，请改成绝对路径，例如 /Users/<用户名>/.antigravity/bin/agy
     executable: "agy"
-    args_template: ["--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "-p", "{prompt}"]
+    args_template: ["--model", "gemini-pro-orchestrator", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "-p", "{prompt}"]
     context_file: "GEMINI.md"
     usage_format: "json"
     mcp_enabled: true

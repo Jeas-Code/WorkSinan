@@ -849,10 +849,15 @@ main .bg-slate-50\/95 {
 ============================================================================ */
 
 .markdown-body {
-  @apply text-[14px] leading-7 text-slate-700;
+  @apply min-w-0 text-[14px] leading-7 text-slate-700;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .markdown-body > *:first-child {
   margin-top: 0;
+}
+.markdown-body > *:last-child {
+  margin-bottom: 0;
 }
 .markdown-body h1 {
   @apply mb-3 mt-7 text-2xl font-semibold tracking-tight text-slate-900;
@@ -862,6 +867,9 @@ main .bg-slate-50\/95 {
 }
 .markdown-body h3 {
   @apply mb-2 mt-5 text-[15px] font-semibold text-slate-900;
+}
+.markdown-body h4 {
+  @apply mb-1.5 mt-4 text-sm font-semibold text-slate-800;
 }
 .markdown-body p {
   @apply my-2;
@@ -887,28 +895,108 @@ main .bg-slate-50\/95 {
   background-color: rgba(var(--ws-accent-500), 0.08);
 }
 .markdown-body code {
-  @apply rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-700;
+  @apply rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-700;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .markdown-body pre {
-  @apply my-3 overflow-x-auto rounded-2xl bg-slate-900 p-4 text-slate-100;
+  @apply my-3 max-w-full overflow-x-auto rounded-2xl bg-slate-900 p-4 text-slate-100;
 }
 .markdown-body pre code {
   @apply bg-transparent p-0 text-[12.5px] text-slate-100;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.markdown-table-wrap {
+  @apply my-3 max-w-full overflow-x-auto rounded-xl border border-slate-200/90 bg-white/60;
 }
 .markdown-body table {
-  @apply my-3 w-full border-collapse overflow-hidden rounded-xl text-sm;
+  @apply w-full border-collapse text-sm;
+}
+.markdown-body .markdown-table-wrap table {
+  margin: 0;
 }
 .markdown-body th {
-  @apply border border-slate-200 bg-slate-50 px-3 py-2 text-left font-medium text-slate-700;
+  @apply border-b border-r border-slate-200/80 bg-slate-50/90 px-3 py-2 text-left text-xs font-semibold text-slate-700;
+  vertical-align: top;
 }
 .markdown-body td {
-  @apply border border-slate-200 px-3 py-2;
+  @apply border-b border-r border-slate-200/70 px-3 py-2 text-slate-700;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.markdown-body th:last-child,
+.markdown-body td:last-child {
+  border-right: 0;
+}
+.markdown-body tbody tr:last-child td {
+  border-bottom: 0;
+}
+.markdown-body tbody tr:hover td {
+  background-color: rgba(var(--ws-accent-500), 0.04);
 }
 .markdown-body hr {
   @apply my-5 border-slate-200;
 }
 .markdown-body img {
   @apply my-3 max-w-full rounded-xl;
+}
+
+/* 群聊消息卡片专用紧凑排版：防止宽表格与长哈希截断，保持清晰层级 */
+.markdown-body.markdown-chat {
+  @apply text-[13px] leading-[1.68] text-slate-700;
+}
+.markdown-body.markdown-chat h1 {
+  @apply mb-2 mt-4 text-[16px] font-semibold leading-snug text-slate-900;
+}
+.markdown-body.markdown-chat h2 {
+  @apply mb-1.5 mt-3.5 border-b border-slate-100 pb-1 text-[14.5px] font-semibold leading-snug text-slate-900;
+}
+.markdown-body.markdown-chat h3 {
+  @apply mb-1.5 mt-3 text-[13.5px] font-semibold leading-snug text-slate-900;
+}
+.markdown-body.markdown-chat h4 {
+  @apply mb-1 mt-2.5 text-[13px] font-semibold text-slate-800;
+}
+.markdown-body.markdown-chat p {
+  @apply my-1.5;
+}
+.markdown-body.markdown-chat ul,
+.markdown-body.markdown-chat ol {
+  @apply my-1.5 space-y-1 pl-4;
+}
+.markdown-body.markdown-chat blockquote {
+  @apply my-2 rounded-r-lg px-3 py-1.5 text-[12.5px];
+}
+.markdown-body.markdown-chat code {
+  @apply rounded border border-slate-200/70 bg-slate-100/90 px-1 py-[1px] text-[11.5px] leading-snug text-slate-700;
+}
+.markdown-body.markdown-chat pre {
+  @apply my-2.5 rounded-xl p-3 text-[12px] leading-5;
+}
+.markdown-body.markdown-chat pre code {
+  @apply border-0 bg-transparent p-0 text-[12px] text-slate-100;
+}
+.markdown-body.markdown-chat .markdown-table-wrap {
+  @apply my-2.5 rounded-xl;
+}
+.markdown-body.markdown-chat table {
+  @apply text-[12.5px] leading-[1.55];
+}
+.markdown-body.markdown-chat th {
+  @apply px-2.5 py-2 text-[11.5px] font-semibold;
+  white-space: nowrap;
+}
+.markdown-body.markdown-chat td {
+  @apply px-2.5 py-2;
+}
+.markdown-body.markdown-chat td:first-child {
+  min-width: 96px;
+  max-width: 190px;
+}
+.markdown-body.markdown-chat hr {
+  @apply my-3;
 }
 
 .terminal-scroll {
@@ -1278,7 +1366,8 @@ html.dark .markdown-body {
 }
 html.dark .markdown-body h1,
 html.dark .markdown-body h2,
-html.dark .markdown-body h3 {
+html.dark .markdown-body h3,
+html.dark .markdown-body h4 {
   color: #f1f5f9;
 }
 html.dark .markdown-body h2 {
@@ -1286,11 +1375,16 @@ html.dark .markdown-body h2 {
 }
 html.dark .markdown-body code {
   background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(255, 255, 255, 0.1);
   color: #e2e8f0;
 }
 html.dark .markdown-body blockquote {
   background: rgba(var(--ws-accent-500), 0.14);
   color: #cbd5e1;
+}
+html.dark .markdown-table-wrap {
+  background: rgba(15, 23, 42, 0.45);
+  border-color: rgba(255, 255, 255, 0.12);
 }
 html.dark .markdown-body th {
   background: rgba(15, 23, 42, 0.85);
@@ -1299,6 +1393,10 @@ html.dark .markdown-body th {
 }
 html.dark .markdown-body td {
   border-color: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+}
+html.dark .markdown-body tbody tr:hover td {
+  background-color: rgba(var(--ws-accent-400), 0.08);
 }
 html.dark .markdown-body hr {
   border-color: rgba(255, 255, 255, 0.08);

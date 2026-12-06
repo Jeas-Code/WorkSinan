@@ -2,9 +2,570 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ============================================================================
+   WorkSinan 主题皮肤引擎 & iOS 圆角毛玻璃设计系统
+   支持：海洋 / 枫叶 / 雨林 / 星空 / 沙漠 / 樱雾 / 极简 + 自定义背景图
+============================================================================ */
+
 :root {
   color-scheme: light;
+
+  /* 动态外观参数（由 theme.ts 注入） */
+  --ws-wallpaper-blur: 8px;
+  --ws-wallpaper-overlay: 0.24;
+  --ws-surface-alpha: 0.82;
+  --ws-stage-alpha: 0.68;
+  --ws-header-alpha: 0.72;
+  --ws-sidebar-alpha: 0.82;
+  --ws-stage-backdrop: blur(21px) saturate(157%);
+  --ws-header-backdrop: blur(18px) saturate(155%);
+  --ws-sidebar-backdrop: blur(24px) saturate(165%);
+  --ws-surface-backdrop: blur(18px) saturate(150%);
+
+  /* 统一对齐 macOS 原生窗口圆角体系 */
+  --ws-radius-window: 12px;
+  --ws-radius-panel: 10px;
+  --ws-radius-control: 8px;
+
+  /* 通用表面与文字（默认浅色） */
+  --ws-surface-rgb: 255, 255, 255;
+  --ws-stage-rgb: 255, 255, 255;
+  --ws-surface-muted-rgb: 248, 250, 252;
+  --ws-border-rgb: 255, 255, 255;
+  --ws-border-line-rgb: 148, 163, 184;
+  --ws-scrim-color: rgba(255, 255, 255, 0.92);
+
+  /* 默认皮肤：海洋 Ocean（浅色） */
+  --ws-accent-50: 240, 249, 255;
+  --ws-accent-100: 224, 242, 254;
+  --ws-accent-200: 186, 230, 253;
+  --ws-accent-300: 125, 211, 252;
+  --ws-accent-400: 56, 189, 248;
+  --ws-accent-500: 14, 165, 233;
+  --ws-accent-600: 2, 132, 199;
+  --ws-accent-700: 3, 105, 161;
+  --ws-accent-900: 12, 74, 110;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 12% 14%, rgba(56, 189, 248, 0.34), transparent 44%),
+    radial-gradient(circle at 86% 18%, rgba(45, 212, 191, 0.26), transparent 42%),
+    radial-gradient(circle at 65% 88%, rgba(59, 130, 246, 0.22), transparent 48%),
+    linear-gradient(135deg, #e0f2fe 0%, #ecfeff 48%, #dbeafe 100%);
+
+  --ws-sidebar-rgb-top: 12, 74, 110;
+  --ws-sidebar-rgb-mid: 14, 116, 144;
+  --ws-sidebar-rgb-bottom: 15, 62, 97;
+  --ws-sidebar-border: rgba(186, 230, 253, 0.24);
+  --ws-sidebar-active-bg: rgba(255, 255, 255, 0.2);
+  --ws-sidebar-active-ring: rgba(186, 230, 253, 0.38);
+  --ws-sidebar-hover-bg: rgba(255, 255, 255, 0.1);
+  --ws-sidebar-text: #f0f9ff;
+  --ws-sidebar-muted: rgba(224, 242, 254, 0.72);
+  --ws-sidebar-subtle: rgba(186, 230, 253, 0.54);
+  --ws-sidebar-divider: rgba(224, 242, 254, 0.16);
 }
+
+/* ---------------- 皮肤 1：海洋 Ocean ---------------- */
+html[data-skin="ocean"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 16%, rgba(14, 165, 233, 0.28), transparent 45%),
+    radial-gradient(circle at 85% 22%, rgba(20, 184, 166, 0.22), transparent 44%),
+    radial-gradient(circle at 52% 88%, rgba(30, 64, 175, 0.28), transparent 50%),
+    linear-gradient(145deg, #041322 0%, #071d33 50%, #051629 100%);
+  --ws-sidebar-rgb-top: 7, 30, 54;
+  --ws-sidebar-rgb-mid: 9, 38, 64;
+  --ws-sidebar-rgb-bottom: 10, 46, 74;
+  --ws-sidebar-border: rgba(56, 189, 248, 0.2);
+  --ws-accent-400: 56, 189, 248;
+  --ws-accent-500: 14, 165, 233;
+  --ws-accent-600: 14, 165, 233;
+  --ws-accent-700: 56, 189, 248;
+}
+
+/* ---------------- 皮肤 2：枫叶 Maple ---------------- */
+html[data-skin="maple"] {
+  --ws-accent-50: 255, 247, 237;
+  --ws-accent-100: 255, 237, 213;
+  --ws-accent-200: 254, 215, 170;
+  --ws-accent-300: 253, 186, 116;
+  --ws-accent-400: 249, 115, 22;
+  --ws-accent-500: 234, 88, 12;
+  --ws-accent-600: 217, 72, 50;
+  --ws-accent-700: 185, 50, 32;
+  --ws-accent-900: 124, 45, 18;
+
+  --ws-surface-rgb: 255, 252, 248;
+  --ws-stage-rgb: 255, 250, 245;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 12% 12%, rgba(251, 146, 60, 0.34), transparent 44%),
+    radial-gradient(circle at 88% 20%, rgba(244, 63, 94, 0.22), transparent 42%),
+    radial-gradient(circle at 52% 90%, rgba(251, 191, 36, 0.26), transparent 48%),
+    linear-gradient(135deg, #fff1e6 0%, #fde8e1 52%, #fef3c7 100%);
+
+  --ws-sidebar-rgb-top: 124, 37, 24;
+  --ws-sidebar-rgb-mid: 154, 52, 24;
+  --ws-sidebar-rgb-bottom: 110, 33, 22;
+  --ws-sidebar-border: rgba(254, 215, 170, 0.24);
+  --ws-sidebar-active-bg: rgba(255, 247, 237, 0.22);
+  --ws-sidebar-active-ring: rgba(254, 215, 170, 0.4);
+  --ws-sidebar-hover-bg: rgba(255, 247, 237, 0.11);
+  --ws-sidebar-text: #fff7ed;
+  --ws-sidebar-muted: rgba(255, 237, 213, 0.76);
+  --ws-sidebar-subtle: rgba(254, 215, 170, 0.56);
+  --ws-sidebar-divider: rgba(255, 237, 213, 0.18);
+}
+
+html[data-skin="maple"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 16%, rgba(234, 88, 12, 0.26), transparent 44%),
+    radial-gradient(circle at 86% 24%, rgba(225, 29, 72, 0.2), transparent 42%),
+    radial-gradient(circle at 52% 88%, rgba(217, 119, 6, 0.18), transparent 48%),
+    linear-gradient(145deg, #1b0d0a 0%, #26120d 52%, #180b09 100%);
+  --ws-sidebar-rgb-top: 56, 20, 14;
+  --ws-sidebar-rgb-mid: 65, 23, 16;
+  --ws-sidebar-rgb-bottom: 74, 26, 17;
+  --ws-sidebar-border: rgba(251, 146, 60, 0.22);
+  --ws-accent-400: 251, 146, 60;
+  --ws-accent-500: 234, 88, 12;
+  --ws-accent-600: 226, 86, 56;
+  --ws-accent-700: 251, 146, 60;
+}
+
+/* ---------------- 皮肤 3：雨林 Rainforest ---------------- */
+html[data-skin="rainforest"] {
+  --ws-accent-50: 236, 253, 245;
+  --ws-accent-100: 209, 250, 229;
+  --ws-accent-200: 167, 243, 208;
+  --ws-accent-300: 110, 231, 183;
+  --ws-accent-400: 52, 211, 153;
+  --ws-accent-500: 16, 185, 129;
+  --ws-accent-600: 5, 150, 105;
+  --ws-accent-700: 4, 120, 87;
+  --ws-accent-900: 6, 78, 59;
+
+  --ws-surface-rgb: 252, 255, 253;
+  --ws-stage-rgb: 249, 254, 251;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 12% 16%, rgba(52, 211, 153, 0.32), transparent 44%),
+    radial-gradient(circle at 86% 18%, rgba(45, 212, 191, 0.26), transparent 42%),
+    radial-gradient(circle at 60% 88%, rgba(163, 230, 53, 0.2), transparent 48%),
+    linear-gradient(135deg, #dcfce7 0%, #d1fae5 48%, #ecfccb 100%);
+
+  --ws-sidebar-rgb-top: 6, 78, 59;
+  --ws-sidebar-rgb-mid: 17, 94, 89;
+  --ws-sidebar-rgb-bottom: 6, 64, 52;
+  --ws-sidebar-border: rgba(167, 243, 208, 0.22);
+  --ws-sidebar-active-bg: rgba(236, 253, 245, 0.2);
+  --ws-sidebar-active-ring: rgba(167, 243, 208, 0.38);
+  --ws-sidebar-hover-bg: rgba(236, 253, 245, 0.1);
+  --ws-sidebar-text: #ecfdf5;
+  --ws-sidebar-muted: rgba(209, 250, 229, 0.74);
+  --ws-sidebar-subtle: rgba(167, 243, 208, 0.54);
+  --ws-sidebar-divider: rgba(209, 250, 229, 0.16);
+}
+
+html[data-skin="rainforest"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 16%, rgba(16, 185, 129, 0.24), transparent 45%),
+    radial-gradient(circle at 84% 24%, rgba(20, 184, 166, 0.2), transparent 42%),
+    radial-gradient(circle at 52% 88%, rgba(34, 197, 94, 0.16), transparent 48%),
+    linear-gradient(145deg, #051814 0%, #09241d 52%, #041511 100%);
+  --ws-sidebar-rgb-top: 6, 38, 30;
+  --ws-sidebar-rgb-mid: 9, 45, 38;
+  --ws-sidebar-rgb-bottom: 11, 52, 46;
+  --ws-sidebar-border: rgba(52, 211, 153, 0.2);
+  --ws-accent-400: 52, 211, 153;
+  --ws-accent-500: 16, 185, 129;
+  --ws-accent-600: 16, 185, 129;
+  --ws-accent-700: 52, 211, 153;
+}
+
+/* ---------------- 皮肤 4：星空 Starry Night ---------------- */
+html[data-skin="starry"] {
+  --ws-accent-50: 238, 242, 255;
+  --ws-accent-100: 224, 231, 255;
+  --ws-accent-200: 199, 210, 254;
+  --ws-accent-300: 165, 180, 252;
+  --ws-accent-400: 129, 140, 248;
+  --ws-accent-500: 99, 102, 241;
+  --ws-accent-600: 99, 102, 241;
+  --ws-accent-700: 79, 70, 229;
+  --ws-accent-900: 49, 46, 129;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 18% 18%, rgba(129, 140, 248, 0.32), transparent 44%),
+    radial-gradient(circle at 82% 20%, rgba(168, 85, 247, 0.26), transparent 42%),
+    radial-gradient(circle at 52% 86%, rgba(56, 189, 248, 0.22), transparent 48%),
+    linear-gradient(135deg, #e0e7ff 0%, #ede9fe 52%, #e0f2fe 100%);
+
+  --ws-sidebar-rgb-top: 24, 22, 66;
+  --ws-sidebar-rgb-mid: 40, 32, 92;
+  --ws-sidebar-rgb-bottom: 19, 21, 56;
+  --ws-sidebar-border: rgba(165, 180, 252, 0.24);
+  --ws-sidebar-active-bg: rgba(165, 180, 252, 0.22);
+  --ws-sidebar-active-ring: rgba(199, 210, 254, 0.42);
+  --ws-sidebar-hover-bg: rgba(255, 255, 255, 0.09);
+  --ws-sidebar-text: #eef2ff;
+  --ws-sidebar-muted: rgba(224, 231, 255, 0.72);
+  --ws-sidebar-subtle: rgba(165, 180, 252, 0.56);
+  --ws-sidebar-divider: rgba(199, 210, 254, 0.16);
+}
+
+html[data-skin="starry"].dark {
+  --ws-canvas-bg:
+    radial-gradient(1.5px 1.5px at 14% 24%, rgba(255, 255, 255, 0.75), transparent),
+    radial-gradient(1.5px 1.5px at 32% 12%, rgba(224, 231, 255, 0.65), transparent),
+    radial-gradient(2px 2px at 58% 18%, rgba(196, 181, 253, 0.7), transparent),
+    radial-gradient(1.5px 1.5px at 78% 10%, rgba(255, 255, 255, 0.6), transparent),
+    radial-gradient(1.5px 1.5px at 90% 34%, rgba(186, 230, 253, 0.65), transparent),
+    radial-gradient(1.5px 1.5px at 24% 78%, rgba(255, 255, 255, 0.55), transparent),
+    radial-gradient(2px 2px at 72% 82%, rgba(199, 210, 254, 0.6), transparent),
+    radial-gradient(circle at 16% 18%, rgba(99, 102, 241, 0.34), transparent 46%),
+    radial-gradient(circle at 84% 22%, rgba(168, 85, 247, 0.28), transparent 44%),
+    radial-gradient(circle at 50% 90%, rgba(56, 189, 248, 0.2), transparent 50%),
+    linear-gradient(145deg, #060918 0%, #111330 50%, #090d22 100%);
+  --ws-sidebar-rgb-top: 16, 19, 48;
+  --ws-sidebar-rgb-mid: 22, 22, 58;
+  --ws-sidebar-rgb-bottom: 27, 24, 68;
+  --ws-sidebar-border: rgba(129, 140, 248, 0.24);
+  --ws-accent-400: 165, 180, 252;
+  --ws-accent-500: 129, 140, 248;
+  --ws-accent-600: 129, 140, 248;
+  --ws-accent-700: 165, 180, 252;
+}
+
+/* ---------------- 皮肤 5：沙漠 Desert ---------------- */
+html[data-skin="desert"] {
+  --ws-accent-50: 255, 251, 235;
+  --ws-accent-100: 254, 243, 199;
+  --ws-accent-200: 253, 230, 138;
+  --ws-accent-300: 252, 211, 77;
+  --ws-accent-400: 245, 158, 11;
+  --ws-accent-500: 217, 119, 6;
+  --ws-accent-600: 196, 108, 28;
+  --ws-accent-700: 161, 82, 18;
+  --ws-accent-900: 120, 53, 15;
+
+  --ws-surface-rgb: 255, 253, 247;
+  --ws-stage-rgb: 255, 252, 244;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 14%, rgba(251, 191, 36, 0.34), transparent 44%),
+    radial-gradient(circle at 86% 22%, rgba(245, 158, 11, 0.24), transparent 44%),
+    radial-gradient(circle at 50% 90%, rgba(234, 88, 12, 0.18), transparent 48%),
+    linear-gradient(135deg, #fef3c7 0%, #fde8c8 50%, #ffedd5 100%);
+
+  --ws-sidebar-rgb-top: 112, 58, 22;
+  --ws-sidebar-rgb-mid: 142, 75, 26;
+  --ws-sidebar-rgb-bottom: 96, 48, 18;
+  --ws-sidebar-border: rgba(253, 230, 138, 0.24);
+  --ws-sidebar-active-bg: rgba(255, 251, 235, 0.22);
+  --ws-sidebar-active-ring: rgba(253, 230, 138, 0.4);
+  --ws-sidebar-hover-bg: rgba(255, 251, 235, 0.1);
+  --ws-sidebar-text: #fffbeb;
+  --ws-sidebar-muted: rgba(254, 243, 199, 0.76);
+  --ws-sidebar-subtle: rgba(253, 230, 138, 0.56);
+  --ws-sidebar-divider: rgba(254, 243, 199, 0.16);
+}
+
+html[data-skin="desert"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 16%, rgba(217, 119, 6, 0.26), transparent 45%),
+    radial-gradient(circle at 86% 24%, rgba(180, 83, 9, 0.22), transparent 44%),
+    radial-gradient(circle at 50% 88%, rgba(245, 158, 11, 0.14), transparent 48%),
+    linear-gradient(145deg, #1a1209 0%, #261a0c 52%, #170f07 100%);
+  --ws-sidebar-rgb-top: 52, 33, 14;
+  --ws-sidebar-rgb-mid: 60, 38, 16;
+  --ws-sidebar-rgb-bottom: 68, 42, 17;
+  --ws-sidebar-border: rgba(245, 158, 11, 0.22);
+  --ws-accent-400: 251, 191, 36;
+  --ws-accent-500: 245, 158, 11;
+  --ws-accent-600: 217, 119, 6;
+  --ws-accent-700: 251, 191, 36;
+}
+
+/* ---------------- 皮肤 6：樱雾 Sakura ---------------- */
+html[data-skin="sakura"] {
+  --ws-accent-50: 253, 242, 248;
+  --ws-accent-100: 252, 231, 243;
+  --ws-accent-200: 251, 207, 232;
+  --ws-accent-300: 249, 168, 212;
+  --ws-accent-400: 244, 114, 182;
+  --ws-accent-500: 236, 72, 153;
+  --ws-accent-600: 219, 39, 119;
+  --ws-accent-700: 190, 24, 93;
+  --ws-accent-900: 131, 24, 67;
+
+  --ws-surface-rgb: 255, 252, 254;
+  --ws-stage-rgb: 255, 250, 253;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 12% 14%, rgba(244, 114, 182, 0.3), transparent 44%),
+    radial-gradient(circle at 86% 20%, rgba(192, 132, 252, 0.24), transparent 44%),
+    radial-gradient(circle at 52% 88%, rgba(251, 113, 133, 0.22), transparent 48%),
+    linear-gradient(135deg, #fce7f3 0%, #f5e8ff 52%, #ffe4e6 100%);
+
+  --ws-sidebar-rgb-top: 131, 24, 67;
+  --ws-sidebar-rgb-mid: 126, 34, 108;
+  --ws-sidebar-rgb-bottom: 104, 22, 66;
+  --ws-sidebar-border: rgba(251, 207, 232, 0.24);
+  --ws-sidebar-active-bg: rgba(253, 242, 248, 0.22);
+  --ws-sidebar-active-ring: rgba(251, 207, 232, 0.42);
+  --ws-sidebar-hover-bg: rgba(253, 242, 248, 0.11);
+  --ws-sidebar-text: #fdf2f8;
+  --ws-sidebar-muted: rgba(252, 231, 243, 0.76);
+  --ws-sidebar-subtle: rgba(251, 207, 232, 0.56);
+  --ws-sidebar-divider: rgba(252, 231, 243, 0.18);
+}
+
+html[data-skin="sakura"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 16%, rgba(236, 72, 153, 0.26), transparent 44%),
+    radial-gradient(circle at 86% 24%, rgba(168, 85, 247, 0.22), transparent 44%),
+    radial-gradient(circle at 52% 88%, rgba(244, 63, 94, 0.18), transparent 48%),
+    linear-gradient(145deg, #1c0b16 0%, #271022 52%, #180914 100%);
+  --ws-sidebar-rgb-top: 56, 16, 40;
+  --ws-sidebar-rgb-mid: 62, 19, 49;
+  --ws-sidebar-rgb-bottom: 68, 22, 58;
+  --ws-sidebar-border: rgba(244, 114, 182, 0.22);
+  --ws-accent-400: 244, 114, 182;
+  --ws-accent-500: 236, 72, 153;
+  --ws-accent-600: 236, 72, 153;
+  --ws-accent-700: 244, 114, 182;
+}
+
+/* ---------------- 皮肤 7：赛博夜景 Cyber Night ---------------- */
+html[data-skin="cyberpunk"] {
+  --ws-accent-50: 253, 242, 248;
+  --ws-accent-100: 252, 231, 243;
+  --ws-accent-200: 251, 207, 232;
+  --ws-accent-300: 249, 168, 212;
+  --ws-accent-400: 244, 114, 182;
+  --ws-accent-500: 236, 72, 153;
+  --ws-accent-600: 219, 39, 119;
+  --ws-accent-700: 190, 24, 93;
+  --ws-accent-900: 131, 24, 67;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 18% 16%, rgba(236, 72, 153, 0.28), transparent 45%),
+    radial-gradient(circle at 82% 20%, rgba(34, 211, 238, 0.26), transparent 44%),
+    linear-gradient(135deg, #f5e1ff 0%, #e0f2fe 55%, #fce7f3 100%);
+
+  --ws-sidebar-rgb-top: 28, 10, 52;
+  --ws-sidebar-rgb-mid: 20, 18, 58;
+  --ws-sidebar-rgb-bottom: 10, 28, 52;
+  --ws-sidebar-border: rgba(34, 211, 238, 0.28);
+  --ws-sidebar-active-bg: rgba(236, 72, 153, 0.28);
+  --ws-sidebar-active-ring: rgba(34, 211, 238, 0.48);
+  --ws-sidebar-hover-bg: rgba(34, 211, 238, 0.12);
+  --ws-sidebar-text: #fdf2f8;
+  --ws-sidebar-muted: rgba(224, 242, 254, 0.76);
+  --ws-sidebar-subtle: rgba(165, 243, 252, 0.56);
+  --ws-sidebar-divider: rgba(34, 211, 238, 0.18);
+}
+
+html[data-skin="cyberpunk"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 16% 18%, rgba(236, 72, 153, 0.3), transparent 44%),
+    radial-gradient(circle at 84% 24%, rgba(34, 211, 238, 0.26), transparent 44%),
+    radial-gradient(circle at 50% 88%, rgba(168, 85, 247, 0.24), transparent 50%),
+    linear-gradient(145deg, #070312 0%, #15072b 52%, #061322 100%);
+  --ws-sidebar-rgb-top: 18, 7, 36;
+  --ws-sidebar-rgb-mid: 14, 14, 42;
+  --ws-sidebar-rgb-bottom: 8, 22, 42;
+  --ws-sidebar-border: rgba(34, 211, 238, 0.26);
+  --ws-accent-400: 244, 114, 182;
+  --ws-accent-500: 236, 72, 153;
+  --ws-accent-600: 236, 72, 153;
+  --ws-accent-700: 34, 211, 238;
+}
+
+/* ---------------- 皮肤 8：白皑雪山 Alpine Snow ---------------- */
+html[data-skin="snow_mountain"] {
+  --ws-accent-50: 240, 249, 255;
+  --ws-accent-100: 224, 242, 254;
+  --ws-accent-200: 186, 230, 253;
+  --ws-accent-300: 125, 211, 252;
+  --ws-accent-400: 56, 189, 248;
+  --ws-accent-500: 14, 165, 233;
+  --ws-accent-600: 2, 132, 199;
+  --ws-accent-700: 3, 105, 161;
+  --ws-accent-900: 12, 74, 110;
+
+  --ws-surface-rgb: 255, 255, 255;
+  --ws-stage-rgb: 248, 251, 255;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 18% 12%, rgba(255, 255, 255, 0.9), transparent 46%),
+    radial-gradient(circle at 84% 18%, rgba(186, 230, 253, 0.55), transparent 48%),
+    linear-gradient(155deg, #e2edf8 0%, #f1f5f9 48%, #dbeafe 100%);
+
+  --ws-sidebar-rgb-top: 30, 58, 95;
+  --ws-sidebar-rgb-mid: 45, 78, 116;
+  --ws-sidebar-rgb-bottom: 26, 48, 82;
+  --ws-sidebar-border: rgba(224, 242, 254, 0.3);
+  --ws-sidebar-active-bg: rgba(255, 255, 255, 0.22);
+  --ws-sidebar-active-ring: rgba(224, 242, 254, 0.45);
+  --ws-sidebar-hover-bg: rgba(255, 255, 255, 0.11);
+  --ws-sidebar-text: #f8fafc;
+  --ws-sidebar-muted: rgba(224, 242, 254, 0.78);
+  --ws-sidebar-subtle: rgba(186, 230, 253, 0.58);
+  --ws-sidebar-divider: rgba(224, 242, 254, 0.18);
+}
+
+html[data-skin="snow_mountain"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 18% 16%, rgba(186, 230, 253, 0.2), transparent 44%),
+    radial-gradient(circle at 82% 24%, rgba(56, 189, 248, 0.18), transparent 44%),
+    linear-gradient(150deg, #0b1322 0%, #162238 52%, #0d172a 100%);
+  --ws-sidebar-rgb-top: 17, 30, 52;
+  --ws-sidebar-rgb-mid: 22, 38, 64;
+  --ws-sidebar-rgb-bottom: 15, 26, 46;
+  --ws-sidebar-border: rgba(186, 230, 253, 0.2);
+  --ws-accent-400: 125, 211, 252;
+  --ws-accent-500: 56, 189, 248;
+  --ws-accent-600: 14, 165, 233;
+  --ws-accent-700: 125, 211, 252;
+}
+
+/* ---------------- 皮肤 9：竞速赛车 Tesla Model 3 Performance ---------------- */
+html[data-skin="racing"] {
+  --ws-accent-50: 255, 241, 242;
+  --ws-accent-100: 255, 228, 230;
+  --ws-accent-200: 254, 205, 211;
+  --ws-accent-300: 253, 164, 175;
+  --ws-accent-400: 251, 113, 133;
+  --ws-accent-500: 244, 63, 94;
+  --ws-accent-600: 225, 29, 72;
+  --ws-accent-700: 190, 18, 60;
+  --ws-accent-900: 136, 19, 55;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 80% 70%, rgba(225, 29, 72, 0.24), transparent 46%),
+    linear-gradient(135deg, #e5e7eb 0%, #f3f4f6 52%, #fee2e2 100%);
+
+  --ws-sidebar-rgb-top: 20, 14, 18;
+  --ws-sidebar-rgb-mid: 30, 14, 20;
+  --ws-sidebar-rgb-bottom: 16, 16, 22;
+  --ws-sidebar-border: rgba(251, 113, 133, 0.24);
+  --ws-sidebar-active-bg: rgba(225, 29, 72, 0.28);
+  --ws-sidebar-active-ring: rgba(251, 113, 133, 0.48);
+  --ws-sidebar-hover-bg: rgba(255, 255, 255, 0.08);
+  --ws-sidebar-text: #fff1f2;
+  --ws-sidebar-muted: rgba(228, 228, 231, 0.74);
+  --ws-sidebar-subtle: rgba(161, 161, 170, 0.62);
+  --ws-sidebar-divider: rgba(255, 255, 255, 0.12);
+}
+
+html[data-skin="racing"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 76% 68%, rgba(225, 29, 72, 0.3), transparent 46%),
+    radial-gradient(circle at 18% 18%, rgba(255, 255, 255, 0.06), transparent 42%),
+    linear-gradient(145deg, #090a0e 0%, #151015 52%, #0c0d12 100%);
+  --ws-sidebar-rgb-top: 16, 12, 16;
+  --ws-sidebar-rgb-mid: 24, 12, 18;
+  --ws-sidebar-rgb-bottom: 14, 14, 20;
+  --ws-sidebar-border: rgba(225, 29, 72, 0.26);
+  --ws-accent-400: 251, 113, 133;
+  --ws-accent-500: 244, 63, 94;
+  --ws-accent-600: 225, 29, 72;
+  --ws-accent-700: 251, 113, 133;
+}
+
+/* ---------------- 皮肤 10：SpaceX 火箭卫星 ---------------- */
+html[data-skin="spacex"] {
+  --ws-accent-50: 240, 249, 255;
+  --ws-accent-100: 224, 242, 254;
+  --ws-accent-200: 186, 230, 253;
+  --ws-accent-300: 125, 211, 252;
+  --ws-accent-400: 56, 189, 248;
+  --ws-accent-500: 14, 165, 233;
+  --ws-accent-600: 2, 132, 199;
+  --ws-accent-700: 3, 105, 161;
+  --ws-accent-900: 12, 74, 110;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 82% 24%, rgba(249, 115, 22, 0.2), transparent 40%),
+    radial-gradient(circle at 50% 95%, rgba(14, 165, 233, 0.3), transparent 52%),
+    linear-gradient(145deg, #dbeafe 0%, #e2e8f0 52%, #e0f2fe 100%);
+
+  --ws-sidebar-rgb-top: 7, 16, 32;
+  --ws-sidebar-rgb-mid: 10, 22, 44;
+  --ws-sidebar-rgb-bottom: 6, 14, 28;
+  --ws-sidebar-border: rgba(56, 189, 248, 0.24);
+  --ws-sidebar-active-bg: rgba(56, 189, 248, 0.22);
+  --ws-sidebar-active-ring: rgba(125, 211, 252, 0.44);
+  --ws-sidebar-hover-bg: rgba(255, 255, 255, 0.08);
+  --ws-sidebar-text: #f0f9ff;
+  --ws-sidebar-muted: rgba(203, 213, 225, 0.78);
+  --ws-sidebar-subtle: rgba(148, 163, 184, 0.62);
+  --ws-sidebar-divider: rgba(56, 189, 248, 0.16);
+}
+
+html[data-skin="spacex"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 84% 26%, rgba(249, 115, 22, 0.2), transparent 36%),
+    radial-gradient(circle at 50% 98%, rgba(14, 165, 233, 0.34), transparent 52%),
+    linear-gradient(150deg, #020612 0%, #071226 52%, #030916 100%);
+  --ws-sidebar-rgb-top: 6, 13, 28;
+  --ws-sidebar-rgb-mid: 9, 20, 40;
+  --ws-sidebar-rgb-bottom: 5, 11, 24;
+  --ws-sidebar-border: rgba(56, 189, 248, 0.22);
+  --ws-accent-400: 56, 189, 248;
+  --ws-accent-500: 14, 165, 233;
+  --ws-accent-600: 14, 165, 233;
+  --ws-accent-700: 125, 211, 252;
+}
+
+/* ---------------- 皮肤 11：极简 Classic ---------------- */
+html[data-skin="classic"] {
+  --ws-accent-50: 238, 242, 255;
+  --ws-accent-100: 224, 231, 255;
+  --ws-accent-200: 199, 210, 254;
+  --ws-accent-300: 165, 180, 252;
+  --ws-accent-400: 129, 140, 248;
+  --ws-accent-500: 99, 102, 241;
+  --ws-accent-600: 79, 70, 229;
+  --ws-accent-700: 67, 56, 202;
+  --ws-accent-900: 49, 46, 129;
+
+  --ws-canvas-bg:
+    radial-gradient(circle at 12% 14%, rgba(99, 102, 241, 0.16), transparent 44%),
+    radial-gradient(circle at 86% 84%, rgba(148, 163, 184, 0.22), transparent 48%),
+    linear-gradient(135deg, #f1f5f9 0%, #eef2ff 50%, #e2e8f0 100%);
+
+  --ws-sidebar-rgb-top: 15, 23, 42;
+  --ws-sidebar-rgb-mid: 23, 32, 51;
+  --ws-sidebar-rgb-bottom: 30, 41, 59;
+  --ws-sidebar-border: rgba(255, 255, 255, 0.12);
+  --ws-sidebar-active-bg: rgba(255, 255, 255, 0.14);
+  --ws-sidebar-active-ring: rgba(255, 255, 255, 0.22);
+  --ws-sidebar-hover-bg: rgba(255, 255, 255, 0.08);
+  --ws-sidebar-text: #f8fafc;
+  --ws-sidebar-muted: rgba(203, 213, 225, 0.78);
+  --ws-sidebar-subtle: rgba(148, 163, 184, 0.65);
+  --ws-sidebar-divider: rgba(255, 255, 255, 0.12);
+}
+
+html[data-skin="classic"].dark {
+  --ws-canvas-bg:
+    radial-gradient(circle at 14% 16%, rgba(99, 102, 241, 0.2), transparent 45%),
+    radial-gradient(circle at 84% 82%, rgba(51, 65, 85, 0.35), transparent 48%),
+    linear-gradient(145deg, #090e1a 0%, #111827 55%, #0b1120 100%);
+  --ws-sidebar-rgb-top: 15, 23, 42;
+  --ws-sidebar-rgb-mid: 20, 28, 47;
+  --ws-sidebar-rgb-bottom: 24, 33, 52;
+  --ws-accent-400: 129, 140, 248;
+  --ws-accent-500: 99, 102, 241;
+  --ws-accent-600: 99, 102, 241;
+  --ws-accent-700: 129, 140, 248;
+}
+
+/* ============================================================================
+   基础布局与滚动条
+============================================================================ */
 
 html,
 body,
@@ -14,8 +575,10 @@ body,
 
 body {
   margin: 0;
-  background: #f8fafc;
+  background: transparent;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
 }
 
 * {
@@ -23,19 +586,267 @@ body {
 }
 
 ::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.28);
+  background: rgba(100, 116, 139, 0.26);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.45);
+  background: rgba(100, 116, 139, 0.44);
 }
+
+/* ============================================================================
+   全局背景层与浮动壳体（iPhone / iPadOS 圆角玻璃风格）
+============================================================================ */
+
+.ws-backdrop-canvas {
+  background: var(--ws-canvas-bg);
+  transition: background 0.35s ease;
+}
+
+.ws-backdrop-image {
+  filter: blur(var(--ws-wallpaper-blur));
+  transform: scale(1.06);
+  transition: filter 0.2s ease, opacity 0.3s ease;
+}
+
+.ws-backdrop-scrim {
+  background: var(--ws-scrim-color);
+  opacity: var(--ws-wallpaper-overlay);
+  transition: opacity 0.2s ease, background 0.3s ease;
+}
+
+.ws-sidebar {
+  --ws-sidebar-text: #ffffff;
+  --ws-sidebar-muted: rgba(248, 250, 252, 0.9);
+  --ws-sidebar-subtle: rgba(226, 232, 240, 0.84);
+  background: linear-gradient(
+    180deg,
+    rgba(var(--ws-sidebar-rgb-top), var(--ws-sidebar-alpha)) 0%,
+    rgba(var(--ws-sidebar-rgb-mid), calc(var(--ws-sidebar-alpha) * 0.94)) 55%,
+    rgba(var(--ws-sidebar-rgb-bottom), var(--ws-sidebar-alpha)) 100%
+  );
+  border: 1px solid var(--ws-sidebar-border);
+  color: var(--ws-sidebar-text);
+  text-shadow: 0 1px 3px rgba(2, 6, 23, 0.42);
+  box-shadow:
+    0 18px 44px -16px rgba(15, 23, 42, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  backdrop-filter: var(--ws-sidebar-backdrop);
+  -webkit-backdrop-filter: var(--ws-sidebar-backdrop);
+}
+
+html[data-wallpaper="custom"] .ws-sidebar {
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.62);
+}
+
+.ws-sidebar-nav-active {
+  background: var(--ws-sidebar-active-bg);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 6px 16px -8px rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--ws-sidebar-active-ring);
+}
+
+.ws-sidebar-nav-idle {
+  color: var(--ws-sidebar-muted);
+  border: 1px solid transparent;
+}
+
+.ws-sidebar-nav-idle:hover {
+  background: var(--ws-sidebar-hover-bg);
+  color: #ffffff;
+}
+
+.ws-main-stage {
+  background-color: rgba(var(--ws-stage-rgb), var(--ws-stage-alpha));
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  box-shadow:
+    0 18px 48px -18px rgba(15, 23, 42, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  backdrop-filter: var(--ws-stage-backdrop);
+  -webkit-backdrop-filter: var(--ws-stage-backdrop);
+}
+
+html.dark .ws-main-stage {
+  border-color: rgba(255, 255, 255, 0.1);
+  text-shadow: 0 1px 2px rgba(2, 6, 23, 0.38);
+  box-shadow:
+    0 22px 54px -16px rgba(2, 6, 23, 0.68),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* 浅色模式在半透明毛玻璃与彩色主题背景下的高对比度文字增强 */
+html:not(.dark) .text-slate-600 {
+  color: #1e293b;
+}
+html:not(.dark) .text-slate-500 {
+  color: #334155;
+}
+html:not(.dark) .text-slate-400 {
+  color: #475569;
+}
+html:not(.dark) .text-slate-400\/80 {
+  color: rgba(71, 85, 105, 0.9);
+}
+html:not(.dark) .placeholder\:text-slate-400::placeholder {
+  color: #64748b;
+}
+
+/* ============================================================================
+   macOS 窗口统一圆角与毛玻璃卡片体系（全局对齐 12px 窗口圆角）
+============================================================================ */
+
+.rounded-2xl,
+.rounded-3xl {
+  border-radius: var(--ws-radius-window);
+}
+
+.ws-glass-card,
+.rounded-2xl.bg-white,
+.rounded-2xl.bg-white\/80,
+.rounded-2xl.bg-white\/60 {
+  background-color: rgba(var(--ws-surface-rgb), var(--ws-surface-alpha));
+  backdrop-filter: var(--ws-surface-backdrop);
+  -webkit-backdrop-filter: var(--ws-surface-backdrop);
+  border-color: rgba(var(--ws-border-line-rgb), 0.22);
+  box-shadow:
+    0 2px 10px -2px rgba(15, 23, 42, 0.05),
+    0 12px 28px -14px rgba(15, 23, 42, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.ws-glass-card:hover,
+.rounded-2xl.bg-white.hover\:shadow-card:hover {
+  box-shadow:
+    0 6px 18px -4px rgba(15, 23, 42, 0.08),
+    0 18px 36px -16px rgba(var(--ws-accent-600), 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+/* 顶部栏、底栏与分栏侧边面板统一随主界面不透明度联动 */
+main header.bg-white\/85,
+main header.bg-white,
+main .bg-white\/85,
+main aside.bg-white {
+  background-color: rgba(var(--ws-surface-rgb), var(--ws-header-alpha));
+  border-color: rgba(var(--ws-border-line-rgb), 0.18);
+  backdrop-filter: var(--ws-header-backdrop);
+  -webkit-backdrop-filter: var(--ws-header-backdrop);
+}
+
+main .bg-white\/60 {
+  background-color: rgba(var(--ws-surface-rgb), calc(var(--ws-header-alpha) * 0.78));
+}
+
+main .bg-slate-50\/95 {
+  background-color: rgba(var(--ws-stage-rgb), var(--ws-header-alpha));
+  backdrop-filter: var(--ws-header-backdrop);
+  -webkit-backdrop-filter: var(--ws-header-backdrop);
+  border-radius: var(--ws-radius-panel);
+}
+
+/* ============================================================================
+   主题强调色映射（将 indigo 工具类映射到当前皮肤强调色）
+============================================================================ */
+
+.bg-indigo-600 {
+  background-color: rgb(var(--ws-accent-600));
+}
+.hover\:bg-indigo-500:hover {
+  background-color: rgb(var(--ws-accent-500));
+}
+.hover\:bg-indigo-700:hover {
+  background-color: rgb(var(--ws-accent-700));
+}
+.bg-indigo-500 {
+  background-color: rgb(var(--ws-accent-500));
+}
+.bg-indigo-50 {
+  background-color: rgba(var(--ws-accent-500), 0.1);
+}
+.bg-indigo-50\/50,
+.bg-indigo-50\/60,
+.bg-indigo-50\/70,
+.bg-indigo-50\/80 {
+  background-color: rgba(var(--ws-accent-500), 0.09);
+}
+.bg-indigo-100 {
+  background-color: rgba(var(--ws-accent-500), 0.16);
+}
+.hover\:bg-indigo-50:hover,
+.hover\:bg-indigo-50\/50:hover {
+  background-color: rgba(var(--ws-accent-500), 0.14);
+}
+.hover\:bg-indigo-100:hover {
+  background-color: rgba(var(--ws-accent-500), 0.22);
+}
+
+.text-indigo-500 {
+  color: rgb(var(--ws-accent-500));
+}
+.text-indigo-600 {
+  color: rgb(var(--ws-accent-600));
+}
+.text-indigo-700,
+.text-indigo-800 {
+  color: rgb(var(--ws-accent-700));
+}
+.text-indigo-900 {
+  color: rgb(var(--ws-accent-900));
+}
+.hover\:text-indigo-600:hover,
+.hover\:text-indigo-700:hover {
+  color: rgb(var(--ws-accent-600));
+}
+
+.border-indigo-100 {
+  border-color: rgba(var(--ws-accent-500), 0.18);
+}
+.border-indigo-200,
+.border-indigo-200\/80 {
+  border-color: rgba(var(--ws-accent-500), 0.28);
+}
+.border-indigo-300 {
+  border-color: rgba(var(--ws-accent-500), 0.42);
+}
+.border-indigo-400,
+.border-indigo-500,
+.border-indigo-600 {
+  border-color: rgb(var(--ws-accent-500));
+}
+.hover\:border-indigo-200:hover,
+.hover\:border-indigo-300:hover {
+  border-color: rgba(var(--ws-accent-500), 0.45);
+}
+.focus\:border-indigo-400:focus {
+  border-color: rgb(var(--ws-accent-500));
+}
+.focus\:ring-indigo-100:focus {
+  --tw-ring-color: rgba(var(--ws-accent-500), 0.22);
+}
+.ring-indigo-100 {
+  --tw-ring-color: rgba(var(--ws-accent-500), 0.2);
+}
+.ring-indigo-200,
+.ring-indigo-300 {
+  --tw-ring-color: rgba(var(--ws-accent-500), 0.34);
+}
+.from-indigo-50\/70 {
+  --tw-gradient-from: rgba(var(--ws-accent-500), 0.12) var(--tw-gradient-from-position);
+  --tw-gradient-to: rgba(var(--ws-accent-500), 0) var(--tw-gradient-to-position);
+  --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+}
+
+/* ============================================================================
+   Markdown 排版
+============================================================================ */
 
 .markdown-body {
   @apply text-[14px] leading-7 text-slate-700;
@@ -65,22 +876,27 @@ body {
   @apply mr-1.5 align-middle;
 }
 .markdown-body a {
-  @apply text-indigo-600 underline decoration-indigo-200 underline-offset-2;
+  color: rgb(var(--ws-accent-600));
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--ws-accent-500), 0.35);
+  text-underline-offset: 2px;
 }
 .markdown-body blockquote {
-  @apply my-3 border-l-4 border-indigo-200 bg-indigo-50/50 px-4 py-2 text-slate-600;
+  @apply my-3 rounded-r-xl px-4 py-2 text-slate-600;
+  border-left: 4px solid rgba(var(--ws-accent-500), 0.45);
+  background-color: rgba(var(--ws-accent-500), 0.08);
 }
 .markdown-body code {
-  @apply rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-700;
+  @apply rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-700;
 }
 .markdown-body pre {
-  @apply my-3 overflow-x-auto rounded-xl bg-slate-900 p-4 text-slate-100;
+  @apply my-3 overflow-x-auto rounded-2xl bg-slate-900 p-4 text-slate-100;
 }
 .markdown-body pre code {
   @apply bg-transparent p-0 text-[12.5px] text-slate-100;
 }
 .markdown-body table {
-  @apply my-3 w-full border-collapse overflow-hidden rounded-lg text-sm;
+  @apply my-3 w-full border-collapse overflow-hidden rounded-xl text-sm;
 }
 .markdown-body th {
   @apply border border-slate-200 bg-slate-50 px-3 py-2 text-left font-medium text-slate-700;
@@ -92,144 +908,160 @@ body {
   @apply my-5 border-slate-200;
 }
 .markdown-body img {
-  @apply my-3 max-w-full rounded-lg;
+  @apply my-3 max-w-full rounded-xl;
 }
 
 .terminal-scroll {
   scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
 }
 
-/* ------------------------------------------------------------------
-   深色主题：通过 html.dark 覆盖常用工具类，保持浅色主题零改动
------------------------------------------------------------------- */
+/* ============================================================================
+   深色模式覆盖（兼容所有 7 套皮肤 + 自定义背景图）
+============================================================================ */
+
 html.dark {
   color-scheme: dark;
+  --ws-surface-rgb: 17, 24, 39;
+  --ws-stage-rgb: 13, 19, 34;
+  --ws-surface-muted-rgb: 23, 31, 48;
+  --ws-border-line-rgb: 148, 163, 184;
+  --ws-scrim-color: rgba(5, 10, 22, 0.92);
 }
 
 html.dark body {
-  background: #0b1120;
+  background: transparent;
   color: #cbd5e1;
 }
 
-html.dark .bg-white {
-  background-color: #111827;
+html.dark .ws-glass-card,
+html.dark .rounded-2xl.bg-white,
+html.dark .rounded-2xl.bg-white\/80,
+html.dark .rounded-2xl.bg-white\/60 {
+  background-color: rgba(var(--ws-surface-rgb), var(--ws-surface-alpha));
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 4px 16px -4px rgba(2, 6, 23, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
+
+html.dark .bg-white {
+  background-color: rgba(17, 24, 39, var(--ws-surface-alpha));
+}
+html.dark main header.bg-white,
+html.dark main aside.bg-white,
 html.dark .bg-white\/80,
 html.dark .bg-white\/85,
 html.dark .bg-white\/95 {
-  background-color: rgba(17, 24, 39, 0.92);
+  background-color: rgba(17, 24, 39, var(--ws-header-alpha));
 }
-html.dark .bg-white\/60 {
-  background-color: rgba(17, 24, 39, 0.6);
+html.dark .bg-white\/60,
+html.dark .bg-white\/70 {
+  background-color: rgba(17, 24, 39, calc(var(--ws-header-alpha) * 0.78));
 }
 html.dark .focus\:bg-white:focus {
   background-color: #111827;
 }
 html.dark .bg-slate-50 {
-  background-color: #0b1120;
+  background-color: rgba(11, 17, 32, 0.72);
 }
 html.dark .bg-slate-50\/50,
 html.dark .bg-slate-50\/60,
 html.dark .bg-slate-50\/70 {
-  background-color: rgba(15, 23, 42, 0.6);
+  background-color: rgba(15, 23, 42, 0.56);
 }
 html.dark .bg-slate-50\/95 {
-  background-color: rgba(11, 18, 32, 0.95);
+  background-color: rgba(13, 19, 34, var(--ws-header-alpha));
 }
-html.dark .bg-slate-100 {
-  background-color: #1e293b;
+html.dark .bg-slate-100,
+html.dark .bg-slate-100\/90 {
+  background-color: rgba(30, 41, 59, 0.82);
 }
 html.dark .bg-slate-200,
 html.dark .bg-slate-200\/70 {
-  background-color: #334155;
+  background-color: rgba(51, 65, 85, 0.72);
 }
-/* 深色下作为选中态底色的深色药丸需要抬亮，否则与页面背景融为一体 */
 html.dark .bg-slate-900 {
-  background-color: #334155;
+  background-color: rgb(var(--ws-accent-600));
 }
 html.dark .bg-slate-300 {
   background-color: #475569;
 }
 
-html.dark .border-slate-50 {
-  border-color: #1e293b;
-}
+html.dark .border-slate-50,
 html.dark .border-slate-100 {
-  border-color: #1e293b;
+  border-color: rgba(255, 255, 255, 0.07);
 }
-html.dark .border-slate-200 {
-  border-color: #1f2937;
-}
+html.dark .border-slate-200,
 html.dark .border-slate-200\/70,
 html.dark .border-slate-200\/80 {
-  border-color: rgba(31, 41, 55, 0.8);
+  border-color: rgba(255, 255, 255, 0.1);
 }
 html.dark .border-slate-300 {
-  border-color: #334155;
+  border-color: rgba(255, 255, 255, 0.16);
 }
 html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
-  border-color: #1e293b;
+  border-color: rgba(255, 255, 255, 0.07);
 }
 html.dark .ring-slate-200 {
-  --tw-ring-color: #1f2937;
+  --tw-ring-color: rgba(255, 255, 255, 0.1);
 }
 
 html.dark .text-slate-900 {
-  color: #f1f5f9;
+  color: #ffffff;
 }
 html.dark .text-slate-800 {
-  color: #e2e8f0;
+  color: #f8fafc;
 }
 html.dark .text-slate-700 {
-  color: #cbd5e1;
+  color: #eef2f6;
 }
 html.dark .text-slate-600 {
-  color: #94a3b8;
+  color: #dce5f2;
 }
 html.dark .text-slate-500 {
-  color: #94a3b8;
+  color: #d1dceb;
 }
 html.dark .text-slate-400 {
-  color: #64748b;
+  color: #bcc8da;
 }
 html.dark .text-slate-400\/80 {
-  color: rgba(100, 116, 139, 0.8);
+  color: rgba(203, 213, 225, 0.9);
 }
 
 html.dark .hover\:bg-slate-50:hover,
 html.dark .hover\:bg-slate-50\/70:hover {
-  background-color: #1e293b;
+  background-color: rgba(30, 41, 59, 0.78);
 }
 html.dark .hover\:bg-slate-100:hover {
-  background-color: #263449;
+  background-color: rgba(38, 52, 73, 0.85);
 }
 html.dark .hover\:bg-slate-200:hover {
-  background-color: #334155;
+  background-color: rgba(51, 65, 85, 0.85);
 }
 html.dark .hover\:bg-white:hover {
-  background-color: #1e293b;
+  background-color: rgba(30, 41, 59, 0.85);
 }
 html.dark .hover\:border-slate-200:hover {
-  border-color: #1f2937;
+  border-color: rgba(255, 255, 255, 0.14);
 }
 html.dark .hover\:border-slate-300:hover {
-  border-color: #334155;
+  border-color: rgba(255, 255, 255, 0.22);
 }
 html.dark .hover\:text-slate-500:hover {
-  color: #94a3b8;
-}
-html.dark .hover\:text-slate-600:hover {
-  color: #cbd5e1;
-}
-html.dark .hover\:text-slate-700:hover {
   color: #e2e8f0;
 }
-html.dark .hover\:text-slate-900:hover {
+html.dark .hover\:text-slate-600:hover {
+  color: #f1f5f9;
+}
+html.dark .hover\:text-slate-700:hover {
   color: #f8fafc;
+}
+html.dark .hover\:text-slate-900:hover {
+  color: #ffffff;
 }
 html.dark .hover\:text-indigo-600:hover,
 html.dark .hover\:text-indigo-700:hover {
-  color: #818cf8;
+  color: rgb(var(--ws-accent-400));
 }
 html.dark .hover\:text-emerald-600:hover {
   color: #34d399;
@@ -239,17 +1071,17 @@ html.dark .hover\:text-rose-600:hover {
 }
 html.dark .hover\:border-indigo-200:hover,
 html.dark .hover\:border-indigo-300:hover {
-  border-color: rgba(99, 102, 241, 0.5);
+  border-color: rgba(var(--ws-accent-400), 0.5);
 }
 html.dark .focus\:border-indigo-400:focus {
-  border-color: #818cf8;
+  border-color: rgb(var(--ws-accent-400));
 }
 html.dark .focus\:ring-indigo-100:focus {
-  --tw-ring-color: rgba(99, 102, 241, 0.25);
+  --tw-ring-color: rgba(var(--ws-accent-400), 0.28);
 }
 
 html.dark .placeholder\:text-slate-400::placeholder {
-  color: #475569;
+  color: #a8b6cc;
 }
 
 html.dark .bg-indigo-50,
@@ -258,29 +1090,28 @@ html.dark .bg-indigo-50\/60,
 html.dark .bg-indigo-50\/70,
 html.dark .bg-indigo-50\/80,
 html.dark .bg-indigo-100 {
-  background-color: rgba(79, 70, 229, 0.18);
+  background-color: rgba(var(--ws-accent-500), 0.2);
 }
 html.dark .hover\:bg-indigo-50:hover,
 html.dark .hover\:bg-indigo-50\/50:hover,
 html.dark .hover\:bg-indigo-100:hover {
-  background-color: rgba(79, 70, 229, 0.28);
+  background-color: rgba(var(--ws-accent-500), 0.3);
 }
 
-/* 浅色渐变停点在深色下统一映射为暗色表面渐变，避免卡片发白 */
 html.dark .from-indigo-50\/70 {
-  --tw-gradient-from: rgba(49, 46, 129, 0.35) var(--tw-gradient-from-position);
-  --tw-gradient-to: rgba(49, 46, 129, 0) var(--tw-gradient-to-position);
+  --tw-gradient-from: rgba(var(--ws-accent-600), 0.26) var(--tw-gradient-from-position);
+  --tw-gradient-to: rgba(var(--ws-accent-600), 0) var(--tw-gradient-to-position);
   --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
 }
 html.dark .via-white {
   --tw-gradient-to: rgba(17, 24, 39, 0) var(--tw-gradient-to-position);
-  --tw-gradient-stops: var(--tw-gradient-from), #111827 var(--tw-gradient-via-position), var(--tw-gradient-to);
+  --tw-gradient-stops: var(--tw-gradient-from), rgba(17, 24, 39, 0.85) var(--tw-gradient-via-position), var(--tw-gradient-to);
 }
 html.dark .to-slate-50\/70 {
-  --tw-gradient-to: rgba(15, 23, 42, 0.85) var(--tw-gradient-to-position);
+  --tw-gradient-to: rgba(15, 23, 42, 0.82) var(--tw-gradient-to-position);
 }
 
-/* 状态徽章 / 提示条语义色：深色下改为低透明度底色 + 高亮文字 */
+/* 状态徽章 / 提示条语义色 */
 html.dark .bg-emerald-50,
 html.dark .bg-emerald-50\/70 {
   background-color: rgba(16, 185, 129, 0.16);
@@ -373,10 +1204,10 @@ html.dark .text-sky-700 {
 html.dark .text-indigo-600,
 html.dark .text-indigo-700,
 html.dark .text-indigo-800 {
-  color: #818cf8;
+  color: rgb(var(--ws-accent-400));
 }
 html.dark .text-indigo-900 {
-  color: #c7d2fe;
+  color: rgb(var(--ws-accent-200));
 }
 
 html.dark .ring-emerald-200,
@@ -409,11 +1240,11 @@ html.dark .ring-orange-200 {
   --tw-ring-color: rgba(249, 115, 22, 0.4);
 }
 html.dark .ring-indigo-100 {
-  --tw-ring-color: rgba(99, 102, 241, 0.3);
+  --tw-ring-color: rgba(var(--ws-accent-400), 0.3);
 }
 html.dark .ring-indigo-200,
 html.dark .ring-indigo-300 {
-  --tw-ring-color: rgba(99, 102, 241, 0.45);
+  --tw-ring-color: rgba(var(--ws-accent-400), 0.45);
 }
 
 html.dark .border-teal-200 {
@@ -423,21 +1254,21 @@ html.dark .border-rose-200 {
   border-color: rgba(244, 63, 94, 0.4);
 }
 html.dark .border-indigo-100 {
-  border-color: rgba(99, 102, 241, 0.24);
+  border-color: rgba(var(--ws-accent-400), 0.24);
 }
 html.dark .border-indigo-200,
 html.dark .border-indigo-200\/80 {
-  border-color: rgba(99, 102, 241, 0.4);
+  border-color: rgba(var(--ws-accent-400), 0.4);
 }
 html.dark .border-indigo-300 {
-  border-color: rgba(99, 102, 241, 0.45);
+  border-color: rgba(var(--ws-accent-400), 0.48);
 }
 html.dark .hover\:bg-rose-50:hover,
 html.dark .hover\:bg-rose-100:hover {
   background-color: rgba(244, 63, 94, 0.22);
 }
 html.dark .divide-slate-100 {
-  border-color: #1e293b;
+  border-color: rgba(255, 255, 255, 0.08);
 }
 
 html.dark .markdown-body {
@@ -449,27 +1280,27 @@ html.dark .markdown-body h3 {
   color: #f1f5f9;
 }
 html.dark .markdown-body h2 {
-  border-color: #1e293b;
+  border-color: rgba(255, 255, 255, 0.08);
 }
 html.dark .markdown-body code {
-  background: #1e293b;
+  background: rgba(30, 41, 59, 0.85);
   color: #e2e8f0;
 }
 html.dark .markdown-body blockquote {
-  background: rgba(99, 102, 241, 0.12);
+  background: rgba(var(--ws-accent-500), 0.14);
   color: #cbd5e1;
 }
 html.dark .markdown-body th {
-  background: #0f172a;
-  border-color: #334155;
+  background: rgba(15, 23, 42, 0.85);
+  border-color: rgba(255, 255, 255, 0.12);
   color: #e2e8f0;
 }
 html.dark .markdown-body td {
-  border-color: #1e293b;
+  border-color: rgba(255, 255, 255, 0.08);
 }
 html.dark .markdown-body hr {
-  border-color: #1e293b;
+  border-color: rgba(255, 255, 255, 0.08);
 }
 html.dark .markdown-body a {
-  color: #818cf8;
+  color: rgb(var(--ws-accent-400));
 }

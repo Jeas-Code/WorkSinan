@@ -9,7 +9,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
-import type { Bootstrap, ThemeMode, ToastTone } from "../lib/types";
+import type {
+  AppearanceConfig,
+  Bootstrap,
+  ThemeSkin,
+  ToastTone,
+} from "../lib/types";
 import { cn, errText } from "../lib/utils";
 import {
   PrimaryButton,
@@ -19,6 +24,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { useConfirm } from "../lib/confirm";
+import { AppearanceSection } from "./settings/AppearanceSection";
 import { TrashSection } from "./settings/TrashSection";
 import { SchedulerSection } from "./settings/SchedulerSection";
 import { TriggersSection } from "./settings/TriggersSection";
@@ -30,16 +36,24 @@ interface Props {
   bootstrap: Bootstrap;
   refreshBootstrap: () => Promise<void>;
   notify: (message: string, tone?: ToastTone) => void;
-  theme: ThemeMode;
-  onThemeChange: (mode: ThemeMode) => void;
+  appearance: AppearanceConfig;
+  wallpaperUrl: string | null;
+  onChangeAppearance: (patch: Partial<AppearanceConfig>) => void;
+  onSelectSkin: (skin: ThemeSkin) => void;
+  onUploadWallpaper: (dataUrl: string) => Promise<void>;
+  onClearWallpaper: () => Promise<void>;
 }
 
 export default function SettingsView({
   bootstrap,
   refreshBootstrap,
   notify,
-  theme,
-  onThemeChange,
+  appearance,
+  wallpaperUrl,
+  onChangeAppearance,
+  onSelectSkin,
+  onUploadWallpaper,
+  onClearWallpaper,
 }: Props) {
   const confirm = useConfirm();
   const [yamlText, setYamlText] = useState(bootstrap.toolsYaml);
@@ -118,23 +132,33 @@ export default function SettingsView({
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">系统设置</h1>
           <p className="mt-1 text-xs text-slate-500">
-            管理工作区目录、主动巡检策略、工具注册表与本地 MCP 接入
+            个性化主题皮肤、工作区目录、主动巡检策略、工具注册表与本地 MCP 接入
           </p>
         </div>
       </header>
 
       <div className="flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto max-w-5xl space-y-5">
+          <AppearanceSection
+            appearance={appearance}
+            wallpaperUrl={wallpaperUrl}
+            onChangeAppearance={onChangeAppearance}
+            onSelectSkin={onSelectSkin}
+            onUploadWallpaper={onUploadWallpaper}
+            onClearWallpaper={onClearWallpaper}
+            notify={notify}
+          />
+
           <SectionCard
             title="工作区目录"
             description="所有知识、会议、任务数据库与产物都保存在工作区中，可随时切换"
             actions={
-              <span className="rounded-md bg-slate-100 px-2 py-1 text-[10px] text-slate-500">
+              <span className="rounded-lg bg-slate-100 px-2 py-1 text-[10px] text-slate-500">
                 个人数据与客户端源码分离
               </span>
             }
           >
-            <div className="rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3">
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/60 px-4 py-3">
               <p className="break-all font-mono text-xs text-slate-700">
                 {bootstrap.workspaceRoot}
               </p>
@@ -173,39 +197,10 @@ export default function SettingsView({
           <TrashSection notify={notify} />
 
           <SectionCard
-            title="外观"
-            description="跟随系统或手动切换浅色 / 深色主题，设置会保存在本机"
-          >
-            <div className="flex items-center gap-2">
-              {(
-                [
-                  ["system", "跟随系统"],
-                  ["light", "浅色"],
-                  ["dark", "深色"],
-                ] as const
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => onThemeChange(mode)}
-                  className={cn(
-                    "rounded-lg border px-3 py-1.5 text-xs transition",
-                    theme === mode
-                      ? "border-indigo-500 bg-indigo-50 text-indigo-600"
-                      : "border-slate-200 text-slate-500 hover:bg-slate-50",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </SectionCard>
-
-          <SectionCard
             title="启动与窗口"
             description="自动记忆窗口大小与位置，并控制是否随系统登录自动启动"
           >
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 px-4 py-3">
+            <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 px-4 py-3">
               <div>
                 <p className="text-xs text-slate-700">开机自动启动</p>
                 <p className="mt-0.5 text-[10.5px] text-slate-400">

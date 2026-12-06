@@ -2,6 +2,30 @@ export type ToastTone = "success" | "error" | "info";
 
 export type ThemeMode = "system" | "light" | "dark";
 
+export type ThemeSkin =
+  | "ocean"
+  | "maple"
+  | "rainforest"
+  | "starry"
+  | "desert"
+  | "sakura"
+  | "cyberpunk"
+  | "snow_mountain"
+  | "racing"
+  | "spacex"
+  | "classic";
+
+export interface AppearanceConfig {
+  skin: ThemeSkin;
+  mode: ThemeMode;
+  hasWallpaper: boolean;
+  wallpaperBlur: number;
+  wallpaperOverlay: number;
+  glassOpacity: number;
+  stageOpacity: number;
+  sidebarOpacity: number;
+}
+
 export interface McpStatus {
   running: boolean;
   url: string;

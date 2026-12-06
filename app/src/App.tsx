@@ -10,15 +10,35 @@ import {
   LayoutDashboard,
   Loader2,
   MessageSquare,
+  Palette,
   Settings2,
   XCircle,
 } from "lucide-react";
 import { api } from "./lib/api";
 import { useTauriEvent } from "./lib/useTauriEvent";
-import type { Bootstrap, McpStatus, ThemeMode, ToastTone } from "./lib/types";
+import type {
+  AppearanceConfig,
+  Bootstrap,
+  McpStatus,
+  ThemeSkin,
+  ToastTone,
+} from "./lib/types";
+import {
+  applyAppearanceToDocument,
+  getSkinMeta,
+  readAppearance,
+  saveAppearance,
+} from "./lib/theme";
+import {
+  clearCustomWallpaper,
+  loadCustomWallpaper,
+  saveCustomWallpaper,
+} from "./lib/wallpaperDb";
 import { cn, errText } from "./lib/utils";
 import { ConfirmProvider } from "./components/ConfirmProvider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ThemeQuickModal } from "./components/ThemeQuickModal";
+import { SidebarSkinAccent, ThemeBackdropDecor } from "./components/ThemeBackdropDecor";
 import TasksView from "./views/TasksView";
 import BoardView from "./views/BoardView";
 import ChatGroupsView from "./views/ChatGroupsView";
@@ -65,33 +85,69 @@ function ToastIcon({ tone }: { tone: ToastTone }) {
   return <Info size={16} className="text-indigo-500" />;
 }
 
-function applyTheme(mode: ThemeMode) {
-  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const dark = mode === "dark" || (mode === "system" && prefersDark);
-  document.documentElement.classList.toggle("dark", dark);
-}
-
-function readTheme(): ThemeMode {
-  const saved = localStorage.getItem("worksinan.theme");
-  return saved === "light" || saved === "dark" ? saved : "system";
-}
-
 export default function App() {
   const [view, setView] = useState<ViewKey>("tasks");
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [loadError, setLoadError] = useState("");
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [theme, setTheme] = useState<ThemeMode>(readTheme);
+  const [appearance, setAppearance] = useState<AppearanceConfig>(readAppearance);
+  const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
+  const [showThemeModal, setShowThemeModal] = useState(false);
 
+  // 应用主题皮肤与毛玻璃参数，并在跟随系统时监听系统明暗变化
   useEffect(() => {
-    applyTheme(theme);
-    localStorage.setItem("worksinan.theme", theme);
-    if (theme !== "system") return;
+    applyAppearanceToDocument(appearance);
+    saveAppearance(appearance);
+    if (appearance.mode !== "system") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const handler = () => applyTheme("system");
+    const handler = () => applyAppearanceToDocument(appearance);
     media.addEventListener("change", handler);
     return () => media.removeEventListener("change", handler);
-  }, [theme]);
+  }, [appearance]);
+
+  // 启动时从 IndexedDB 恢复自定义背景图
+  useEffect(() => {
+    let active = true;
+    loadCustomWallpaper()
+      .then((url) => {
+        if (!active) return;
+        if (url) {
+          setWallpaperUrl(url);
+          setAppearance((prev) => (prev.hasWallpaper ? prev : { ...prev, hasWallpaper: true }));
+        } else {
+          setAppearance((prev) => (prev.hasWallpaper ? { ...prev, hasWallpaper: false } : prev));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const updateAppearance = useCallback((patch: Partial<AppearanceConfig>) => {
+    setAppearance((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const selectSkin = useCallback((skin: ThemeSkin) => {
+    const meta = getSkinMeta(skin);
+    setAppearance((prev) => ({
+      ...prev,
+      skin,
+      mode: meta.defaultMode,
+    }));
+  }, []);
+
+  const uploadWallpaper = useCallback(async (dataUrl: string) => {
+    await saveCustomWallpaper(dataUrl);
+    setWallpaperUrl(dataUrl);
+    setAppearance((prev) => ({ ...prev, hasWallpaper: true }));
+  }, []);
+
+  const clearWallpaper = useCallback(async () => {
+    await clearCustomWallpaper();
+    setWallpaperUrl(null);
+    setAppearance((prev) => ({ ...prev, hasWallpaper: false }));
+  }, []);
 
   const notify = useCallback((message: string, tone: ToastTone = "info") => {
     const id = Date.now() + Math.random();
@@ -125,10 +181,13 @@ export default function App() {
     notify(`新会议文档已入库：${payload.title}`, "success");
   });
 
+  const currentSkinMeta = getSkinMeta(appearance.skin);
+
   if (loadError) {
     return (
-      <div className="flex h-full items-center justify-center bg-slate-50 p-8">
-        <div className="max-w-lg rounded-2xl border border-rose-200 bg-white p-8 text-center shadow-card">
+      <div className="relative flex h-full items-center justify-center p-8">
+        <div className="ws-backdrop-canvas fixed inset-0 -z-10" />
+        <div className="ws-glass-card max-w-lg rounded-xl border border-rose-200 bg-white p-8 text-center shadow-float">
           <XCircle className="mx-auto mb-3 text-rose-500" size={36} />
           <h1 className="text-lg font-semibold text-slate-900">WorkSinan 初始化失败</h1>
           <p className="mt-2 text-sm leading-6 text-slate-500">{loadError}</p>
@@ -145,9 +204,10 @@ export default function App() {
 
   if (!bootstrap) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 bg-slate-950 text-slate-300">
-        <Loader2 className="animate-spin" size={28} />
-        <p className="text-xs tracking-wide text-slate-400">正在启动 WorkSinan · 司南…</p>
+      <div className="relative flex h-full flex-col items-center justify-center gap-3 text-slate-600 dark:text-slate-300">
+        <div className="ws-backdrop-canvas fixed inset-0 -z-10" />
+        <Loader2 className="animate-spin text-indigo-500" size={28} />
+        <p className="text-xs tracking-wide opacity-80">正在启动 WorkSinan · 司南…</p>
       </div>
     );
   }
@@ -156,138 +216,221 @@ export default function App() {
 
   return (
     <ConfirmProvider>
-    <div className="flex h-full bg-slate-50 text-slate-800">
-      <aside className="flex w-60 shrink-0 flex-col bg-ink-950 text-slate-300">
-        <div className="flex items-center gap-3 px-5 pb-5 pt-6">
-          <img
-            src="/app-icon.png"
-            alt="WorkSinan"
-            className="h-9 w-9 shrink-0 rounded-xl shadow-lg shadow-indigo-900/40"
-          />
-          <div>
-            <p className="text-sm font-semibold text-white">WorkSinan</p>
-            <p className="text-[11px] text-slate-500">司南 · 本地 AI 工作指南针</p>
-          </div>
-        </div>
+      <div className="relative flex h-full overflow-hidden text-slate-800">
+        {/* 全局氛围主题背景层 + 主题元素矢量点缀 + 用户自定义壁纸层 */}
+        <div className="ws-backdrop-canvas pointer-events-none fixed inset-0 -z-30" />
+        {!wallpaperUrl ? <ThemeBackdropDecor skin={appearance.skin} /> : null}
+        {wallpaperUrl ? (
+          <>
+            <div
+              className="ws-backdrop-image pointer-events-none fixed inset-0 -z-20 bg-cover bg-center"
+              style={{ backgroundImage: `url(${wallpaperUrl})` }}
+            />
+            <div className="ws-backdrop-scrim pointer-events-none fixed inset-0 -z-10" />
+          </>
+        ) : null}
 
-        <nav className="flex-1 space-y-1 px-3">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = view === item.key;
-            return (
-              <button
-                key={item.key}
-                onClick={() => setView(item.key)}
-                className={cn(
-                  "flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] transition",
-                  active
-                    ? "bg-white/10 font-medium text-white shadow-inner"
-                    : "text-slate-400 hover:bg-white/5 hover:text-slate-200",
-                )}
+        {/* 与 macOS 窗口圆角统一的浮动毛玻璃侧边栏 */}
+        <aside className="ws-sidebar relative m-2.5 mr-0 flex w-64 shrink-0 flex-col overflow-hidden rounded-xl transition-all duration-300">
+          <SidebarSkinAccent skin={appearance.skin} />
+          <div className="flex items-center gap-3 px-4 pb-4 pt-5">
+            <img
+              src="/app-icon.png"
+              alt="WorkSinan"
+              className="h-9 w-9 shrink-0 rounded-[10px] shadow-lg ring-1 ring-white/25"
+            />
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold tracking-tight text-white">
+                WorkSinan
+              </p>
+              <p
+                className="truncate text-[11px]"
+                style={{ color: "var(--ws-sidebar-muted)" }}
               >
-                <Icon size={17} strokeWidth={1.9} />
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="space-y-2.5 border-t border-white/10 px-5 py-4 text-[11px] text-slate-500">
-          <div className="flex items-center justify-between">
-            <span>主动巡检</span>
-            <span className="flex items-center gap-1.5">
-              <span
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  bootstrap.scheduler.enabled ? "bg-emerald-400" : "bg-slate-500",
-                )}
-              />
-              {bootstrap.scheduler.enabled
-                ? `运行中 · ${bootstrap.scheduler.intervalSeconds}s`
-                : "已关闭"}
-            </span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span>MCP Server</span>
-            <span className="flex items-center gap-1.5">
-              <span
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  mcpRunning ? "bg-emerald-400" : "bg-rose-400",
-                )}
-              />
-              {mcpRunning ? `:${bootstrap.mcp.port}` : "未运行"}
-            </span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span>版本</span>
-            <span className="font-mono text-slate-400">v{bootstrap.appVersion}</span>
-          </div>
-          <p className="truncate pt-1 text-[10px] text-slate-600" title={bootstrap.workspaceRoot}>
-            {bootstrap.workspaceRoot}
-          </p>
-        </div>
-      </aside>
-
-      <main className="min-w-0 flex-1">
-        <ErrorBoundary
-          key={view}
-          scope={NAV_ITEMS.find((item) => item.key === view)?.label}
-        >
-          {view === "tasks" && (
-            <TasksView
-              bootstrap={bootstrap}
-              refreshBootstrap={refreshBootstrap}
-              notify={notify}
-            />
-          )}
-          {view === "board" && (
-            <BoardView bootstrap={bootstrap} notify={notify} />
-          )}
-          {view === "chat" && (
-            <ChatGroupsView
-              notify={notify}
-              onNavigateToTasks={() => setView("tasks")}
-            />
-          )}
-          {view === "employees" && (
-            <EmployeesView bootstrap={bootstrap} notify={notify} />
-          )}
-          {view === "knowledge" && (
-            <KnowledgeView bootstrap={bootstrap} notify={notify} />
-          )}
-          {view === "meetings" && (
-            <MeetingsView bootstrap={bootstrap} notify={notify} />
-          )}
-          {view === "monitor" && (
-            <MonitorView bootstrap={bootstrap} notify={notify} />
-          )}
-          {view === "settings" && (
-            <SettingsView
-              bootstrap={bootstrap}
-              refreshBootstrap={refreshBootstrap}
-              notify={notify}
-              theme={theme}
-              onThemeChange={setTheme}
-            />
-          )}
-        </ErrorBoundary>
-      </main>
-
-      <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex w-80 flex-col gap-2">
-        {toasts.map((toast) => (
-          <div
-            key={toast.id}
-            className="pointer-events-auto flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-700 shadow-xl"
-          >
-            <div className="mt-0.5">
-              <ToastIcon tone={toast.tone} />
+                司南 · 本地 AI 工作指南针
+              </p>
             </div>
-            <p className="flex-1 leading-5">{toast.message}</p>
           </div>
-        ))}
+
+          <nav className="flex-1 space-y-1 overflow-y-auto px-2.5">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = view === item.key;
+              return (
+                <button
+                  key={item.key}
+                  onClick={() => setView(item.key)}
+                  className={cn(
+                    "flex w-full items-center gap-3 rounded-[10px] px-3 py-2 text-[13px] transition-all duration-200 active:scale-[0.98]",
+                    active
+                      ? "ws-sidebar-nav-active font-medium"
+                      : "ws-sidebar-nav-idle",
+                  )}
+                >
+                  <Icon size={17} strokeWidth={active ? 2.1 : 1.85} />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* 快捷主题皮肤与自定义背景入口 */}
+          <div className="px-2.5 pb-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowThemeModal(true)}
+              className="ws-sidebar-nav-idle flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left text-xs transition"
+              title="切换主题皮肤或自定义背景图"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg shadow-sm ring-1 ring-white/30"
+                  style={{ background: currentSkinMeta.preview.canvas }}
+                >
+                  <Palette
+                    size={12}
+                    style={{ color: currentSkinMeta.preview.accent }}
+                  />
+                </span>
+                <span className="truncate font-medium text-white/95">
+                  {currentSkinMeta.name}主题
+                </span>
+              </span>
+              <span
+                className="shrink-0 rounded-md px-2 py-0.5 text-[10px]"
+                style={{
+                  background: "var(--ws-sidebar-hover-bg)",
+                  color: "var(--ws-sidebar-muted)",
+                }}
+              >
+                {wallpaperUrl ? "自定义壁纸" : "换肤"}
+              </span>
+            </button>
+          </div>
+
+          <div
+            className="space-y-2 border-t px-5 py-4 text-[11px]"
+            style={{
+              borderColor: "var(--ws-sidebar-divider)",
+              color: "var(--ws-sidebar-muted)",
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <span>主动巡检</span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    bootstrap.scheduler.enabled ? "bg-emerald-400" : "bg-white/40",
+                  )}
+                />
+                {bootstrap.scheduler.enabled
+                  ? `运行中 · ${bootstrap.scheduler.intervalSeconds}s`
+                  : "已关闭"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>MCP Server</span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    mcpRunning ? "bg-emerald-400" : "bg-rose-400",
+                  )}
+                />
+                {mcpRunning ? `:${bootstrap.mcp.port}` : "未运行"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>版本</span>
+              <span className="font-mono text-white/80">v{bootstrap.appVersion}</span>
+            </div>
+            <p
+              className="truncate pt-0.5 text-[10px]"
+              style={{ color: "var(--ws-sidebar-subtle)" }}
+              title={bootstrap.workspaceRoot}
+            >
+              {bootstrap.workspaceRoot}
+            </p>
+          </div>
+        </aside>
+
+        {/* 与 macOS 窗口圆角统一的浮动毛玻璃主舞台 */}
+        <main className="ws-main-stage m-2.5 min-w-0 flex-1 overflow-hidden rounded-xl transition-all duration-300">
+          <ErrorBoundary
+            key={view}
+            scope={NAV_ITEMS.find((item) => item.key === view)?.label}
+          >
+            {view === "tasks" && (
+              <TasksView
+                bootstrap={bootstrap}
+                refreshBootstrap={refreshBootstrap}
+                notify={notify}
+              />
+            )}
+            {view === "board" && (
+              <BoardView bootstrap={bootstrap} notify={notify} />
+            )}
+            {view === "chat" && (
+              <ChatGroupsView
+                notify={notify}
+                onNavigateToTasks={() => setView("tasks")}
+              />
+            )}
+            {view === "employees" && (
+              <EmployeesView bootstrap={bootstrap} notify={notify} />
+            )}
+            {view === "knowledge" && (
+              <KnowledgeView bootstrap={bootstrap} notify={notify} />
+            )}
+            {view === "meetings" && (
+              <MeetingsView bootstrap={bootstrap} notify={notify} />
+            )}
+            {view === "monitor" && (
+              <MonitorView bootstrap={bootstrap} notify={notify} />
+            )}
+            {view === "settings" && (
+              <SettingsView
+                bootstrap={bootstrap}
+                refreshBootstrap={refreshBootstrap}
+                notify={notify}
+                appearance={appearance}
+                wallpaperUrl={wallpaperUrl}
+                onChangeAppearance={updateAppearance}
+                onSelectSkin={selectSkin}
+                onUploadWallpaper={uploadWallpaper}
+                onClearWallpaper={clearWallpaper}
+              />
+            )}
+          </ErrorBoundary>
+        </main>
+
+        <ThemeQuickModal
+          open={showThemeModal}
+          onClose={() => setShowThemeModal(false)}
+          appearance={appearance}
+          wallpaperUrl={wallpaperUrl}
+          onChangeAppearance={updateAppearance}
+          onSelectSkin={selectSkin}
+          onUploadWallpaper={uploadWallpaper}
+          onClearWallpaper={clearWallpaper}
+          notify={notify}
+        />
+
+        <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex w-80 flex-col gap-2">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className="ws-glass-card pointer-events-auto flex items-start gap-2.5 rounded-xl border border-slate-200/80 bg-white px-4 py-3 text-xs text-slate-700 shadow-float"
+            >
+              <div className="mt-0.5">
+                <ToastIcon tone={toast.tone} />
+              </div>
+              <p className="flex-1 leading-5">{toast.message}</p>
+            </div>
+          ))}
+        </div>
       </div>
-    </div>
     </ConfirmProvider>
   );
 }

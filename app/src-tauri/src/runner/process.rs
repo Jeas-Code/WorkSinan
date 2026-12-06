@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(not(target_os = "windows"))]
+use std::os::unix::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -297,7 +299,7 @@ pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<
             || (a == "--output-format" && out.get(i + 1).map(String::as_str) == Some("stream-json"))
     });
     let has_verbose = out.iter().any(|a| a == "--verbose");
-    if has_print && has_stream_json && !has_verbose {
+    if is_claude && has_print && has_stream_json && !has_verbose {
         if let Some(pos) = out
             .iter()
             .position(|a| a == "--output-format" || a == "--output-format=stream-json")
@@ -358,39 +360,115 @@ pub(crate) fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand
         let mut cmd = TokioCommand::new(shell);
         cmd.env("PATH", enhanced_unix_path());
         cmd.arg("-l").arg("-c").arg(line);
+        // 让子进程自成进程组：中止时可按进程组整体回收，
+        // 避免只杀掉登录 shell、真正的子进程变成孤儿继续执行。
+        cmd.as_std_mut().process_group(0);
         cmd
     }
 }
 
-pub(crate) fn kill_pid(pid: u32) -> Result<(), String> {
+/// 向整棵进程树发送温和终止信号（Unix 按进程组 `SIGTERM`，Windows 用 `taskkill /T /F`）。
+///
+/// CLI 工具在 Unix 上由登录 shell（`/bin/zsh -l -c ...`）包裹启动，且通过 `process_group(0)`
+/// 自成独立进程组；只按 PID 杀 shell 时真正干活的孙进程会变孤儿并继续占住 stdout/stderr 管道。
+/// 若目标进程在发信号前已退出，返回 `Ok(())` 避免向前端误报「中止失败」。
+pub(crate) fn terminate_process_tree(pid: u32) -> Result<(), String> {
     if pid == 0 {
-        return Err("未获取到子进程 PID".to_string());
+        return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
-        let status = std::process::Command::new("taskkill")
+        let output = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(0x0800_0000)
-            .status()
+            .output()
             .map_err(|e| format!("执行 taskkill 失败: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("taskkill 退出码异常: {status}"))
+        if output.status.success() {
+            return Ok(());
         }
+        // Windows 下进程刚好先退出时 taskkill 会返回 128（找不到进程），视为已中止
+        if output.status.code() == Some(128) {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not found") || stderr.contains("没有找到") {
+            return Ok(());
+        }
+        Err(format!("taskkill 退出码异常: {}", output.status))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let status = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+        let pgid = format!("-{pid}");
+        let pid_text = pid.to_string();
+        let group_ok = std::process::Command::new("kill")
+            .args(["-TERM", &pgid])
             .status()
-            .map_err(|e| format!("执行 kill 失败: {e}"))?;
-        if status.success() {
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let direct_ok = std::process::Command::new("kill")
+            .args(["-TERM", &pid_text])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if group_ok || direct_ok {
+            return Ok(());
+        }
+        // 进程或进程组已不存在时视为已经结束，不再返回错误
+        let still_alive = std::process::Command::new("kill")
+            .args(["-0", &pid_text])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !still_alive {
             Ok(())
         } else {
-            Err(format!("kill 退出码异常: {status}"))
+            Err(format!("kill 进程组 {pid} 失败"))
         }
     }
+}
+
+/// 强制击杀整棵进程树（Unix 发送 `SIGKILL` 到进程组与直接 PID，Windows 调用 `taskkill /T /F`）。
+pub(crate) fn force_kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let pgid = format!("-{pid}");
+        let pid_text = pid.to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pgid])
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid_text])
+            .status();
+    }
+}
+
+/// 确定性地中止并回收异步子进程：先发温和终止信号，最多等待 1.2 秒让子进程优雅退出；
+/// 若仍未退出则同步对整棵进程树补发 `SIGKILL` 并回收，避免分离线程延迟发信号带来的 PID 复用隐患。
+pub(crate) async fn stop_child_process(child: &mut tokio::process::Child, pid: u32) -> i32 {
+    let _ = terminate_process_tree(pid);
+    if let Ok(wait_res) =
+        tokio::time::timeout(std::time::Duration::from_millis(1200), child.wait()).await
+    {
+        return wait_res.ok().and_then(|s| s.code()).unwrap_or(-1);
+    }
+    force_kill_process_tree(pid);
+    let _ = child.kill().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .and_then(|s| s.code())
+        .unwrap_or(-1)
 }
 
 /// 探测单个命令是否可执行（供工具状态监控使用）
@@ -413,6 +491,9 @@ pub fn shell_command(line: &str) -> TokioCommand {
         let mut cmd = TokioCommand::new(shell);
         cmd.env("PATH", enhanced_unix_path());
         cmd.arg("-l").arg("-c").arg(line);
+        // 让子进程自成进程组：中止时可按进程组整体回收，
+        // 避免只杀掉登录 shell、真正的子进程变成孤儿继续执行。
+        cmd.as_std_mut().process_group(0);
         cmd
     }
 }
@@ -486,6 +567,23 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(super::normalize_cli_args("claude", &scoped), scoped);
+
+        // Antigravity CLI (agy) 不支持 --verbose，不应被误注入 Claude 专属参数
+        let agy_args: Vec<String> = [
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "-p",
+            "hello",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::normalize_cli_args("agy", &agy_args), agy_args);
+        assert_eq!(
+            super::normalize_cli_args("/Users/dev/.antigravity/bin/agy", &agy_args),
+            agy_args
+        );
     }
 
     /// 工具名应能解析到真实可执行文件（npm 的 .cmd 包装脚本）

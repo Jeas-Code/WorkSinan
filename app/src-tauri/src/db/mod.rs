@@ -19,10 +19,13 @@ pub use analytics::{
     TOOL_UNASSIGNED,
 };
 pub use chat::{
-    clear_chat_messages, delete_chat_group, get_chat_group, get_chat_message, insert_chat_group,
-    insert_chat_message, list_chat_groups, list_chat_messages, reset_interrupted_chat_messages,
-    seed_default_chat_group, update_chat_group, update_chat_message, ChatGroup, ChatGroupInput,
-    ChatMessage, ChatToolCallLog,
+    clear_chat_messages, delete_chat_group, delete_chat_message_thread, delete_chat_replies,
+    get_chat_group, get_chat_message, insert_chat_group, insert_chat_message, list_chat_groups,
+    list_chat_messages, list_group_attachment_message_ids, list_running_replies,
+    list_running_replies_in_group, list_running_tasks_for_chat_message,
+    reset_interrupted_chat_messages, seed_default_chat_group, update_chat_group,
+    update_chat_message, update_chat_message_content, ChatGroup, ChatGroupInput, ChatMessage,
+    ChatToolCallLog,
 };
 pub use documents::{
     all_document_rel_paths, delete_document_by_rel, get_document_by_id, get_document_by_rel,

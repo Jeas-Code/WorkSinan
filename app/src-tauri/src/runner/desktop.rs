@@ -137,14 +137,9 @@ pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
     if let Ok(mut map) = running.lock() {
         map.insert(
             task.id.clone(),
-            RunningProc {
-                pid: 0,
-                tool_key: tool_key.to_string(),
-                aborted: false,
-                kind: RunKind::Desktop,
-                work_dir: task.work_dir.clone(),
-                token: slot_token.clone(),
-            },
+            RunningProc::new(0, tool_key.to_string(), RunKind::Desktop)
+                .with_work_dir(task.work_dir.clone())
+                .with_token(slot_token.clone()),
         );
     }
 
@@ -396,14 +391,9 @@ pub fn adopt_external_runs(
                 } else {
                     map.insert(
                         run.task_id.clone(),
-                        RunningProc {
-                            pid: 0,
-                            tool_key: run.tool_key.clone(),
-                            aborted: false,
-                            kind,
-                            work_dir,
-                            token: token.clone(),
-                        },
+                        RunningProc::new(0, run.tool_key.clone(), kind)
+                            .with_work_dir(work_dir)
+                            .with_token(token.clone()),
                     );
                     true
                 }

@@ -384,6 +384,153 @@ pub fn update_chat_message(
     get_chat_message(conn, id)
 }
 
+/// 仅更新一条群聊消息的正文与 @ 提及（用于用户重新编辑已发送的指令，保留附件与关联信息）
+pub fn update_chat_message_content(
+    conn: &Connection,
+    id: &str,
+    content: &str,
+    mentions: &[String],
+) -> Result<Option<ChatMessage>, String> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE chat_messages SET content=?1, mentions=?2, updated_at=?3 WHERE id=?4",
+        params![
+            content,
+            serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string()),
+            now,
+            id,
+        ],
+    )
+    .map_err(|e| format!("更新群聊消息正文失败: {e}"))?;
+    get_chat_message(conn, id)
+}
+
+/// 删除一条群聊消息及其直接回复（`reply_to_id` 指向它的员工/系统消息），
+/// 返回实际删除的消息 ID，便于前端逐条移除并刷新列表。
+pub fn delete_chat_message_thread(
+    conn: &Connection,
+    group_id: &str,
+    message_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM chat_messages
+             WHERE group_id = ?1 AND (id = ?2 OR reply_to_id = ?2)",
+        )
+        .map_err(|e| format!("查询待删除群聊消息失败: {e}"))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![group_id, message_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取待删除群聊消息失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析待删除群聊消息失败: {e}"))?;
+    drop(stmt);
+    conn.execute(
+        "DELETE FROM chat_messages WHERE group_id = ?1 AND (id = ?2 OR reply_to_id = ?2)",
+        params![group_id, message_id],
+    )
+    .map_err(|e| format!("删除群聊消息失败: {e}"))?;
+    Ok(ids)
+}
+
+/// 返回某条用户指令下仍在执行中的员工回复 ID（用于删除 / 编辑前主动中止）
+pub fn list_running_replies(conn: &Connection, message_id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM chat_messages
+             WHERE reply_to_id = ?1 AND status IN ('running','streaming')",
+        )
+        .map_err(|e| format!("查询执行中回复失败: {e}"))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![message_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取执行中回复失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析执行中回复失败: {e}"))?;
+    Ok(ids)
+}
+
+/// 返回某条群聊回复消息派发、且当前仍处于 `running` 状态的后台任务 ID（用于群聊中止时联动中止子任务）
+pub fn list_running_tasks_for_chat_message(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM tasks
+             WHERE source_message_id = ?1 AND status = 'running'",
+        )
+        .map_err(|e| format!("查询群聊关联运行中任务失败: {e}"))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![message_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取群聊关联运行中任务失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析群聊关联运行中任务失败: {e}"))?;
+    Ok(ids)
+}
+
+/// 返回指定群组内全部仍处于 `running` / `streaming` 状态的回复 ID（用于清空群聊 / 删除群组前联动中止）
+pub fn list_running_replies_in_group(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM chat_messages
+             WHERE group_id = ?1 AND status IN ('running','streaming')",
+        )
+        .map_err(|e| format!("查询群组执行中回复失败: {e}"))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![group_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取群组执行中回复失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析群组执行中回复失败: {e}"))?;
+    Ok(ids)
+}
+
+/// 返回指定群组内带附件的消息 ID（用于清空群聊 / 删除群组时清理磁盘附件目录）
+pub fn list_group_attachment_message_ids(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM chat_messages
+             WHERE group_id = ?1 AND attachments IS NOT NULL AND attachments != '' AND attachments != '[]'",
+        )
+        .map_err(|e| format!("查询群组附件消息失败: {e}"))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![group_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取群组附件消息失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析群组附件消息失败: {e}"))?;
+    Ok(ids)
+}
+
+/// 删除某条用户指令下的全部直接回复（保留用户消息本身），返回删除的回复 ID。
+pub fn delete_chat_replies(
+    conn: &Connection,
+    group_id: &str,
+    message_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM chat_messages
+             WHERE group_id = ?1 AND reply_to_id = ?2",
+        )
+        .map_err(|e| format!("查询待删除回复失败: {e}"))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![group_id, message_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取待删除回复失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析待删除回复失败: {e}"))?;
+    drop(stmt);
+    conn.execute(
+        "DELETE FROM chat_messages WHERE group_id = ?1 AND reply_to_id = ?2",
+        params![group_id, message_id],
+    )
+    .map_err(|e| format!("删除群聊回复失败: {e}"))?;
+    Ok(ids)
+}
+
 /// 按时间正序返回群聊最近的 `limit` 条消息
 pub fn list_chat_messages(
     conn: &Connection,
@@ -520,5 +667,78 @@ mod tests {
             .expect("首次应创建默认群组");
         assert_eq!(created.member_ids.len(), 3);
         assert!(seed_default_chat_group(&conn).unwrap().is_none());
+    }
+
+    #[test]
+    fn edit_content_and_delete_message_thread() {
+        let (_dir, conn) = test_conn();
+        let seeded = db::seed_default_employees(&conn, true).unwrap();
+        let member_ids: Vec<String> = seeded.iter().map(|e| e.id.clone()).collect();
+        let group = insert_chat_group(
+            &conn,
+            &ChatGroupInput {
+                name: "编辑与删除测试".to_string(),
+                description: None,
+                default_work_dir: None,
+                member_ids: Some(member_ids.clone()),
+                pinned: None,
+                context_message_limit: None,
+            },
+        )
+        .unwrap();
+        let now = now_string();
+        let user_msg = ChatMessage {
+            id: "user-msg".to_string(),
+            group_id: group.id.clone(),
+            sender_type: "user".to_string(),
+            sender_id: "user".to_string(),
+            content: "@Jase 旧内容".to_string(),
+            mentions: vec![member_ids[0].clone()],
+            reply_to_id: None,
+            linked_task_ids: vec![],
+            tool_calls_log: vec![],
+            attachments: vec![],
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        insert_chat_message(&conn, &user_msg).unwrap();
+        let reply = ChatMessage {
+            id: "reply-msg".to_string(),
+            group_id: group.id.clone(),
+            sender_type: "employee".to_string(),
+            sender_id: member_ids[0].clone(),
+            content: "旧回复".to_string(),
+            mentions: vec![],
+            reply_to_id: Some(user_msg.id.clone()),
+            linked_task_ids: vec![],
+            tool_calls_log: vec![],
+            attachments: vec![],
+            status: "running".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        insert_chat_message(&conn, &reply).unwrap();
+
+        // 编辑后正文与 @ 提及同步更新，附件等字段保持
+        let edited = update_chat_message_content(
+            &conn,
+            &user_msg.id,
+            "@晓诗 新内容",
+            &[member_ids[1].clone()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(edited.content, "@晓诗 新内容");
+        assert_eq!(edited.mentions, vec![member_ids[1].clone()]);
+
+        // 运行中的回复可被识别，随后随消息线程一并删除
+        assert_eq!(
+            list_running_replies(&conn, &user_msg.id).unwrap(),
+            vec!["reply-msg".to_string()]
+        );
+        let deleted = delete_chat_message_thread(&conn, &group.id, &user_msg.id).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(list_chat_messages(&conn, &group.id, 50).unwrap().is_empty());
     }
 }

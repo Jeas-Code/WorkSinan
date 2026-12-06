@@ -61,11 +61,18 @@ interface Props {
   bootstrap: Bootstrap;
   refreshBootstrap: () => Promise<void>;
   notify: (message: string, tone?: ToastTone) => void;
+  initialTaskId?: string | null;
+  onConsumeInitialTaskId?: () => void;
 }
 
 const TASK_PROGRESS_EVENTS = ["task-updated", "task-output"] as const;
 
-export default function TasksView({ bootstrap, notify }: Props) {
+export default function TasksView({
+  bootstrap,
+  notify,
+  initialTaskId,
+  onConsumeInitialTaskId,
+}: Props) {
   const confirm = useConfirm();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
@@ -90,7 +97,8 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const [showExport, setShowExport] = useState(false);
   const [editTask, setEditTask] = useState<TaskItem | null>(null);
   const [detail, setDetail] = useState<{
-    task: TaskItem;
+    taskId: string;
+    fallbackTask: TaskItem;
     tab: DetailTabKey;
     origin?: { x: number; y: number };
   } | null>(null);
@@ -234,6 +242,33 @@ export default function TasksView({ bootstrap, notify }: Props) {
     return map;
   }, [tasks]);
 
+  // 始终从最新 tasks 列表解析抽屉内展示的任务，避免后台状态变更后抽屉停留在旧快照
+  const activeDetailTask = useMemo(
+    () => (detail ? (taskMap.get(detail.taskId) ?? detail.fallbackTask) : null),
+    [detail, taskMap],
+  );
+
+  // 从群聊点击关联任务跳转而来时，自动定位并打开该任务的详情抽屉
+  useEffect(() => {
+    if (!initialTaskId || loading) return;
+    const hit = taskMap.get(initialTaskId);
+    if (hit) {
+      setDetail({
+        taskId: hit.id,
+        fallbackTask: hit,
+        tab: hit.status === "running" ? "log" : "artifacts",
+      });
+      onConsumeInitialTaskId?.();
+      return;
+    }
+    if (filter !== "all" || keyword.trim() !== "") {
+      setFilter("all");
+      setKeyword("");
+      return;
+    }
+    onConsumeInitialTaskId?.();
+  }, [initialTaskId, loading, taskMap, filter, keyword, onConsumeInitialTaskId]);
+
   const downstreamMap = useMemo(() => countDownstreamDependents(tasks), [tasks]);
 
   const pipelineView = useMemo(
@@ -326,7 +361,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
 
   const handleOpenDetail = useCallback(
     (task: TaskItem, tab: DetailTabKey, origin?: { x: number; y: number }) => {
-      setDetail({ task, tab, origin });
+      setDetail({ taskId: task.id, fallbackTask: task, tab, origin });
     },
     [],
   );
@@ -662,9 +697,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
         onSaved={() => void loadTasks()}
       />
 
-      {detail ? (
+      {detail && activeDetailTask ? (
         <TaskDetailDrawer
-          task={detail.task}
+          task={activeDetailTask}
           initialTab={detail.tab}
           origin={detail.origin}
           onClose={() => setDetail(null)}

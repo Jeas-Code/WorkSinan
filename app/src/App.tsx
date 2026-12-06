@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -19,10 +19,22 @@ import { useTauriEvent } from "./lib/useTauriEvent";
 import type {
   AppearanceConfig,
   Bootstrap,
+  ChatMessage,
   McpStatus,
   ThemeSkin,
   ToastTone,
 } from "./lib/types";
+import {
+  clearGroupUnread,
+  formatUnreadBadge,
+  getTotalUnreadCount,
+  pruneDeletedGroups,
+  readUnreadMap,
+  recordUnreadMessage,
+  removeUnreadMessage,
+  saveUnreadMap,
+} from "./lib/chatUnread";
+import type { ChatUnreadMap } from "./lib/chatUnread";
 import {
   applyAppearanceToDocument,
   getSkinMeta,
@@ -89,6 +101,9 @@ function ToastIcon({ tone }: { tone: ToastTone }) {
 
 export default function App() {
   const [view, setView] = useState<ViewKey>("tasks");
+  const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
+  const [activeChatGroupId, setActiveChatGroupId] = useState<string | null>(null);
+  const [chatUnreadMap, setChatUnreadMap] = useState<ChatUnreadMap>(readUnreadMap);
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [loadError, setLoadError] = useState("");
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -183,6 +198,46 @@ export default function App() {
     notify(`新会议文档已入库：${payload.title}`, "success");
   });
 
+  // 持久化群聊未读红点，并在切入当前群组时自动清零
+  useEffect(() => {
+    saveUnreadMap(chatUnreadMap);
+  }, [chatUnreadMap]);
+
+  useEffect(() => {
+    if (view === "chat" && activeChatGroupId) {
+      setChatUnreadMap((prev) => clearGroupUnread(prev, activeChatGroupId));
+    }
+  }, [view, activeChatGroupId]);
+
+  useTauriEvent<ChatMessage>("chat-message-created", (msg) => {
+    setChatUnreadMap((prev) =>
+      recordUnreadMessage(prev, msg, {
+        isViewingChat: view === "chat",
+        activeGroupId: activeChatGroupId,
+      }),
+    );
+  });
+  useTauriEvent<ChatMessage>("chat-message-updated", (msg) => {
+    setChatUnreadMap((prev) =>
+      recordUnreadMessage(prev, msg, {
+        isViewingChat: view === "chat",
+        activeGroupId: activeChatGroupId,
+      }),
+    );
+  });
+  useTauriEvent<{ groupId: string; messageId: string }>("chat-message-deleted", (payload) => {
+    setChatUnreadMap((prev) => removeUnreadMessage(prev, payload.groupId, payload.messageId));
+  });
+  useTauriEvent<{ groupId: string }>("chat-messages-cleared", (payload) => {
+    setChatUnreadMap((prev) => clearGroupUnread(prev, payload.groupId));
+  });
+
+  const handleChatGroupsLoaded = useCallback((groupIds: string[]) => {
+    setChatUnreadMap((prev) => pruneDeletedGroups(prev, groupIds));
+  }, []);
+
+  const totalChatUnread = useMemo(() => getTotalUnreadCount(chatUnreadMap), [chatUnreadMap]);
+
   const currentSkinMeta = getSkinMeta(appearance.skin);
 
   if (loadError) {
@@ -271,6 +326,15 @@ export default function App() {
                 >
                   <Icon size={17} strokeWidth={active ? 2.1 : 1.85} />
                   <span className="truncate">{item.label}</span>
+                  {item.key === "chat" && totalChatUnread > 0 ? (
+                    <span
+                      className="ml-auto inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[#FA5151] px-1.5 text-[10px] font-semibold leading-none text-white shadow-sm ring-2 ring-white/20"
+                      title={`${totalChatUnread} 条数字员工新回复`}
+                      aria-label={`${totalChatUnread} 条未读消息`}
+                    >
+                      {formatUnreadBadge(totalChatUnread)}
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
@@ -375,6 +439,8 @@ export default function App() {
                   bootstrap={bootstrap}
                   refreshBootstrap={refreshBootstrap}
                   notify={notify}
+                  initialTaskId={pendingTaskId}
+                  onConsumeInitialTaskId={() => setPendingTaskId(null)}
                 />
               )}
               {view === "board" && (
@@ -383,7 +449,14 @@ export default function App() {
               {view === "chat" && (
                 <ChatGroupsView
                   notify={notify}
-                  onNavigateToTasks={() => setView("tasks")}
+                  activeGroupId={activeChatGroupId}
+                  onActiveGroupChange={setActiveChatGroupId}
+                  unreadMap={chatUnreadMap}
+                  onGroupsLoaded={handleChatGroupsLoaded}
+                  onNavigateToTasks={(taskId?: string) => {
+                    setPendingTaskId(taskId ?? null);
+                    setView("tasks");
+                  }}
                 />
               )}
               {view === "employees" && (

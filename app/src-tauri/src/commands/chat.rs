@@ -59,15 +59,70 @@ pub fn update_chat_group(
     Ok(updated)
 }
 
+/// 清理群聊单条消息对应的磁盘附件与运行日志目录（静默忽略不存在的目录）
+fn cleanup_chat_message_files(root: &std::path::Path, group_id: &str, message_ids: &[String]) {
+    for id in message_ids {
+        let att_dir = root
+            .join("data")
+            .join("attachments")
+            .join(format!("chat-{id}"));
+        let _ = std::fs::remove_dir_all(&att_dir);
+        let run_dir = chat_orchestrator::chat_run_dir(root, group_id, id);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+}
+
+/// 清理整个群组下的附件目录与运行日志目录
+fn cleanup_chat_group_files(root: &std::path::Path, group_id: &str, att_msg_ids: &[String]) {
+    for id in att_msg_ids {
+        let att_dir = root
+            .join("data")
+            .join("attachments")
+            .join(format!("chat-{id}"));
+        let _ = std::fs::remove_dir_all(&att_dir);
+    }
+    let group_out_dir = root.join("outputs").join("chat").join(group_id);
+    let _ = std::fs::remove_dir_all(&group_out_dir);
+}
+
+/// 中止指定群组内全部正在执行的回复与排队接力（清空群聊 / 删除群组前调用）
+fn abort_group_running_work(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    group_id: &str,
+) -> Result<(), String> {
+    chat_orchestrator::cancel_group_relays(group_id);
+    let running_ids = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_running_replies_in_group(&conn, group_id)?
+    };
+    for reply_id in &running_ids {
+        let _ = chat_orchestrator::abort_chat_message(&state.db, &state.running, reply_id);
+    }
+    if !running_ids.is_empty() {
+        let _ = app.emit(
+            "tasks-changed",
+            json!({ "reason": "chat-group-abort", "groupId": group_id }),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn delete_chat_group(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    {
+    abort_group_running_work(&app, &state, &id)?;
+    let att_msg_ids = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let ids = db::list_group_attachment_message_ids(&conn, &id).unwrap_or_default();
         db::delete_chat_group(&conn, &id)?;
+        ids
+    };
+    if let Ok(root) = task_root(&state) {
+        cleanup_chat_group_files(&root, &id, &att_msg_ids);
     }
     let _ = app.emit(
         "chat-groups-changed",
@@ -176,7 +231,169 @@ pub fn abort_chat_message(
     if let Some(ref msg) = updated {
         let _ = app.emit("chat-message-updated", msg);
     }
+    let _ = app.emit(
+        "tasks-changed",
+        json!({ "reason": "chat-abort", "messageId": message_id }),
+    );
     Ok(updated)
+}
+
+/// 取消一条正在排队等待群串行锁的用户消息接力
+#[tauri::command]
+pub fn cancel_queued_chat_message(
+    app: AppHandle,
+    group_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    chat_orchestrator::cancel_user_message_relay(&message_id);
+    let _ = app.emit(
+        "chat-message-queued",
+        json!({ "groupId": group_id, "messageId": message_id, "queued": false }),
+    );
+    Ok(())
+}
+
+/// 中止某条用户消息下仍在执行的员工回复及其排队中的接力（删除 / 重新编辑前调用），并推送状态更新。
+fn abort_replies_for_message(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    message_id: &str,
+) -> Result<(), String> {
+    chat_orchestrator::cancel_user_message_relay(message_id);
+    let running_ids = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_running_replies(&conn, message_id)?
+    };
+    for reply_id in &running_ids {
+        if let Ok(Some(updated)) =
+            chat_orchestrator::abort_chat_message(&state.db, &state.running, reply_id)
+        {
+            let _ = app.emit("chat-message-updated", &updated);
+        }
+    }
+    if !running_ids.is_empty() {
+        let _ = app.emit(
+            "tasks-changed",
+            json!({ "reason": "chat-abort", "messageId": message_id }),
+        );
+    }
+    Ok(())
+}
+
+/// 删除一条用户消息及其全部直接回复；正在执行或排队中的回复会先被中止。
+#[tauri::command]
+pub fn delete_chat_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<(), String> {
+    let msg = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::get_chat_message(&conn, &message_id)?
+    };
+    let Some(msg) = msg else {
+        return Ok(());
+    };
+    if msg.sender_type != "user" {
+        return Err("只能删除自己发送的消息".to_string());
+    }
+    abort_replies_for_message(&app, &state, &message_id)?;
+    let deleted = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::delete_chat_message_thread(&conn, &msg.group_id, &message_id)?
+    };
+    if let Ok(root) = task_root(&state) {
+        cleanup_chat_message_files(&root, &msg.group_id, &deleted);
+    }
+    for id in deleted {
+        let _ = app.emit(
+            "chat-message-deleted",
+            json!({ "groupId": msg.group_id, "messageId": id }),
+        );
+    }
+    Ok(())
+}
+
+/// 重新编辑一条已发送的用户指令：更新正文、中止并移除旧回复，再按新正文重新触发被 @ 的员工。
+#[tauri::command]
+pub fn edit_chat_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    message_id: String,
+    content: String,
+) -> Result<ChatMessage, String> {
+    let text = content.trim().to_string();
+    if text.is_empty() {
+        return Err("消息内容不能为空".to_string());
+    }
+
+    let existing = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let msg = db::get_chat_message(&conn, &message_id)?
+            .ok_or_else(|| format!("聊天消息不存在: {message_id}"))?;
+        if msg.group_id != group_id {
+            return Err("消息不属于当前聊天群组".to_string());
+        }
+        if msg.sender_type != "user" {
+            return Err("只能重新编辑自己发送的消息".to_string());
+        }
+        msg
+    };
+
+    abort_replies_for_message(&app, &state, &message_id)?;
+    let removed_replies = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::delete_chat_replies(&conn, &group_id, &message_id)?
+    };
+    if let Ok(root) = task_root(&state) {
+        for id in &removed_replies {
+            let run_dir = chat_orchestrator::chat_run_dir(&root, &group_id, id);
+            let _ = std::fs::remove_dir_all(&run_dir);
+        }
+    }
+    for id in removed_replies {
+        let _ = app.emit(
+            "chat-message-deleted",
+            json!({ "groupId": group_id, "messageId": id }),
+        );
+    }
+
+    let (group, targets, user_message) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let group = db::get_chat_group(&conn, &group_id)?
+            .ok_or_else(|| format!("聊天群组不存在: {group_id}"))?;
+        let all_employees = db::list_employees(&conn, true)?;
+        let members: Vec<db::DigitalEmployee> = if group.member_ids.is_empty() {
+            all_employees
+        } else {
+            all_employees
+                .into_iter()
+                .filter(|e| group.member_ids.iter().any(|id| id == &e.id))
+                .collect()
+        };
+        let targets = chat_orchestrator::parse_mentions(&text, &members);
+        let mention_ids: Vec<String> = targets.iter().map(|e| e.id.clone()).collect();
+        let updated = db::update_chat_message_content(&conn, &existing.id, &text, &mention_ids)?
+            .ok_or_else(|| "更新消息失败".to_string())?;
+        (group, targets, updated)
+    };
+
+    let _ = app.emit("chat-message-updated", &user_message);
+
+    if !targets.is_empty() {
+        chat_orchestrator::spawn_group_relay(RelayContext {
+            app: app.clone(),
+            db: state.db.clone(),
+            cfg: state.config.clone(),
+            running: state.running.clone(),
+            group,
+            user_message: user_message.clone(),
+            targets,
+        });
+    }
+
+    Ok(user_message)
 }
 
 #[tauri::command]
@@ -185,10 +402,16 @@ pub fn clear_chat_messages(
     state: State<'_, AppState>,
     group_id: String,
 ) -> Result<i64, String> {
-    let deleted = {
+    abort_group_running_work(&app, &state, &group_id)?;
+    let (att_msg_ids, deleted) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::clear_chat_messages(&conn, &group_id)?
+        let ids = db::list_group_attachment_message_ids(&conn, &group_id).unwrap_or_default();
+        let count = db::clear_chat_messages(&conn, &group_id)?;
+        (ids, count)
     };
+    if let Ok(root) = task_root(&state) {
+        cleanup_chat_group_files(&root, &group_id, &att_msg_ids);
+    }
     let _ = app.emit(
         "chat-messages-cleared",
         json!({ "groupId": group_id, "deleted": deleted }),

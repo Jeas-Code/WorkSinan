@@ -436,6 +436,7 @@ fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
         }
     }
     let mut json_chunks: Vec<String> = Vec::new();
+    let mut stream_deltas = String::new();
     let mut plain_lines: Vec<String> = Vec::new();
     for line in raw_stdout_lines {
         let trimmed = line.trim();
@@ -448,10 +449,18 @@ fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
                     if !text.trim().is_empty() {
                         json_chunks.push(text.trim().to_string());
                     }
+                } else if let Some(text) = v.pointer("/response").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        json_chunks.push(text.trim().to_string());
+                    }
                 } else if let Some(text) = v.pointer("/item/text").and_then(Value::as_str) {
                     if !text.trim().is_empty() {
                         json_chunks.push(text.trim().to_string());
                     }
+                } else if let Some(delta) =
+                    v.pointer("/step_update/text_delta").and_then(Value::as_str)
+                {
+                    stream_deltas.push_str(delta);
                 } else if let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) {
                     for part in arr {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
@@ -468,6 +477,10 @@ fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
     }
     if !json_chunks.is_empty() {
         return json_chunks.join("\n\n");
+    }
+    let trimmed_deltas = stream_deltas.trim();
+    if !trimmed_deltas.is_empty() {
+        return trimmed_deltas.to_string();
     }
     let joined = plain_lines.join("\n").trim().to_string();
     if joined.is_empty() {
@@ -487,18 +500,145 @@ pub struct RelayContext {
     pub targets: Vec<DigitalEmployee>,
 }
 
-static GROUP_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+static WORK_DIR_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+static RELAY_CANCELS: OnceLock<Mutex<HashMap<String, Arc<RelayCancel>>>> = OnceLock::new();
 
-/// 获取指定群组的串行执行锁，确保同群连续发出的 @ 指令按顺序排队执行，
-/// 避免多个数字员工同时操作同一本地 Git 仓库导致锁冲突或文件踩踏。
-fn group_serial_lock(group_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let locks = GROUP_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+struct RelayCancel {
+    group_id: String,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl RelayCancel {
+    fn new(group_id: &str) -> Self {
+        let (tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            group_id: group_id.to_string(),
+            tx,
+        }
+    }
+
+    fn cancel(&self) {
+        self.tx.send_replace(true);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|&v| v).await;
+    }
+}
+
+struct RelayCancelGuard {
+    user_message_id: String,
+    handle: Arc<RelayCancel>,
+}
+
+impl Drop for RelayCancelGuard {
+    fn drop(&mut self) {
+        if let Some(registry) = RELAY_CANCELS.get() {
+            if let Ok(mut map) = registry.lock() {
+                if map
+                    .get(&self.user_message_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.handle))
+                {
+                    map.remove(&self.user_message_id);
+                }
+            }
+        }
+    }
+}
+
+fn register_relay_cancel(group_id: &str, user_message_id: &str) -> Arc<RelayCancel> {
+    let registry = RELAY_CANCELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let handle = Arc::new(RelayCancel::new(group_id));
+    if let Ok(mut map) = registry.lock() {
+        if let Some(prev) = map.insert(user_message_id.to_string(), handle.clone()) {
+            prev.cancel();
+        }
+    }
+    handle
+}
+
+/// 取消某条用户消息关联的群聊接力协程（含排队等待群锁与多员工接力间隙）。
+pub fn cancel_user_message_relay(user_message_id: &str) {
+    if let Some(registry) = RELAY_CANCELS.get() {
+        if let Ok(map) = registry.lock() {
+            if let Some(handle) = map.get(user_message_id) {
+                handle.cancel();
+            }
+        }
+    }
+}
+
+/// 取消指定群组内全部正在执行或排队等待的接力协程（清空群聊 / 删除群组前调用）。
+pub fn cancel_group_relays(group_id: &str) {
+    if let Some(registry) = RELAY_CANCELS.get() {
+        if let Ok(map) = registry.lock() {
+            for handle in map.values() {
+                if handle.group_id == group_id {
+                    handle.cancel();
+                }
+            }
+        }
+    }
+}
+
+/// 计算当前员工执行所需的本地目录互斥锁键：
+/// - 仅当以 CLI 模式运行、具备 `full_local` 写权限且绑定了有效本地工作目录时，
+///   才按规范化目录路径加互斥锁，防止并发修改同一 Git 仓库导致锁冲突或文件踩踏；
+/// - `cloud_llm` 员工（底层 `dispatch_task` 已有目录互斥与并发控制）、只读/工作区员工
+///   以及未绑定目录的员工均返回 `None`，允许同群多条 @ 指令直接并行执行。
+pub(crate) fn relay_serial_lock_key(
+    group: &ChatGroup,
+    employee: &DigitalEmployee,
+) -> Option<String> {
+    if employee.runtime_mode == "cloud_llm" || employee.permission_level != "full_local" {
+        return None;
+    }
+    let dir = group
+        .default_work_dir
+        .as_deref()
+        .or(employee.default_work_dir.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(format!("workdir:{}", runner::normalize_work_dir_key(dir)))
+}
+
+/// 获取指定工作目录键的串行执行锁。
+fn work_dir_serial_lock(lock_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = WORK_DIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = locks.lock() else {
         return Arc::new(tokio::sync::Mutex::new(()));
     };
-    map.entry(group_id.to_string())
+    map.entry(lock_key.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// 判断 `dispatch_task` 的失败是否属于可自动排程重试的资源占用冲突（同目录写锁或并发上限）。
+pub(crate) fn is_retryable_dispatch_conflict(err_text: &str) -> bool {
+    err_text.contains("正被其他运行中任务") || err_text.contains("并发已达上限")
+}
+
+/// 检查当前全局运行槽位是否允许派发指定工作目录的任务（同时校验并发上限与跨群/全局同目录互斥）。
+pub(crate) fn can_dispatch_work_dir_now(
+    running: &HashMap<String, RunningProc>,
+    max_concurrency: usize,
+    work_dir: Option<&str>,
+) -> bool {
+    if runner::active_task_count(running) >= max_concurrency.max(1) {
+        return false;
+    }
+    if let Some(wd) = work_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if runner::work_dir_busy_by(running, wd, None).is_some() {
+            return false;
+        }
+    }
+    true
 }
 
 fn emit_system_notice(ctx: &RelayContext, content: String, linked_task_ids: Vec<String>) {
@@ -529,16 +669,20 @@ const RELAY_UPSTREAM_WAIT_MAX_SECS: u64 = 300;
 
 /// 在多员工接力场景中，若上游员工仍有正在后台执行的关联任务，
 /// 等待其全部进入终态后再唤醒下游员工，防止下游抢跑。
-/// 返回 `Ok(())` 表示可继续接力；`Err(reason)` 表示上游任务失败或等待超时，应中止接力。
+/// 返回 `Ok(())` 表示可继续接力；`Err(reason)` 表示上游任务失败、超时或被手动中止。
 async fn wait_upstream_tasks_for_relay(
     ctx: &RelayContext,
     task_ids: &[String],
+    relay_cancel: &RelayCancel,
 ) -> Result<(), String> {
     if task_ids.is_empty() {
         return Ok(());
     }
     let mut waited = 0u64;
     loop {
+        if relay_cancel.is_cancelled() {
+            return Err("已被手动中止".to_string());
+        }
         let mut active_ids = Vec::new();
         let mut failed_titles = Vec::new();
         if let Ok(conn) = ctx.db.lock() {
@@ -567,18 +711,69 @@ async fn wait_upstream_tasks_for_relay(
                 RELAY_UPSTREAM_WAIT_MAX_SECS
             ));
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = relay_cancel.wait() => return Err("已被手动中止".to_string()),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
         waited += 2;
     }
 }
 
-/// 异步启动多数字员工串行接力执行（同群自动排队、上游失败熔断、长任务防抢跑）
+/// 异步启动群聊数字员工执行（可控并行 + 同目录写互斥 + 多员工串行接力 + 上游失败熔断 + 全阶段可即时中止）
 pub fn spawn_group_relay(ctx: RelayContext) {
+    let relay_cancel = register_relay_cancel(&ctx.group.id, &ctx.user_message.id);
     tauri::async_runtime::spawn(async move {
-        let lock = group_serial_lock(&ctx.group.id);
-        let _guard = lock.lock().await;
+        let _cancel_guard = RelayCancelGuard {
+            user_message_id: ctx.user_message.id.clone(),
+            handle: relay_cancel.clone(),
+        };
 
         for (idx, employee) in ctx.targets.iter().enumerate() {
+            if relay_cancel.is_cancelled() {
+                break;
+            }
+
+            // 仅在 full_local CLI 操作同一本地工作目录时按目录粒度串行排队，其余场景直接并行
+            let dir_lock_arc =
+                relay_serial_lock_key(&ctx.group, employee).map(|key| work_dir_serial_lock(&key));
+            let _dir_guard = if let Some(ref lock) = dir_lock_arc {
+                match lock.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        let _ = ctx.app.emit(
+                            "chat-message-queued",
+                            json!({
+                                "groupId": ctx.group.id,
+                                "messageId": ctx.user_message.id,
+                                "queued": true
+                            }),
+                        );
+                        let acquired = tokio::select! {
+                            _ = relay_cancel.wait() => None,
+                            guard = lock.lock() => Some(guard),
+                        };
+                        let _ = ctx.app.emit(
+                            "chat-message-queued",
+                            json!({
+                                "groupId": ctx.group.id,
+                                "messageId": ctx.user_message.id,
+                                "queued": false
+                            }),
+                        );
+                        match acquired {
+                            Some(guard) => Some(guard),
+                            None => return,
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            if relay_cancel.is_cancelled() {
+                break;
+            }
+
             let reply_id = uuid::Uuid::new_v4().to_string();
             let now = db::now_string();
             let placeholder = ChatMessage {
@@ -602,10 +797,15 @@ pub fn spawn_group_relay(ctx: RelayContext) {
             let _ = ctx.app.emit("chat-message-created", &placeholder);
 
             let outcome = if employee.runtime_mode == "cloud_llm" {
-                run_cloud_llm_reply(&ctx, employee, &reply_id).await
+                run_cloud_llm_reply(&ctx, employee, &reply_id, &relay_cancel).await
             } else {
-                run_cli_agent_reply(&ctx, employee, &reply_id).await
+                run_cli_agent_reply(&ctx, employee, &reply_id, &relay_cancel).await
             };
+            drop(_dir_guard);
+
+            if relay_cancel.is_cancelled() {
+                break;
+            }
 
             let (final_status, linked_ids) = match outcome {
                 Ok((content, linked_task_ids, tool_logs, status)) => {
@@ -668,15 +868,19 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 break;
             }
 
-            if let Err(reason) = wait_upstream_tasks_for_relay(&ctx, &linked_ids).await {
-                emit_system_notice(
-                    &ctx,
-                    format!(
-                        "{reason}，已暂停后续接力（未触发：{}）。",
-                        skipped_names.join("、")
-                    ),
-                    linked_ids,
-                );
+            if let Err(reason) =
+                wait_upstream_tasks_for_relay(&ctx, &linked_ids, &relay_cancel).await
+            {
+                if !relay_cancel.is_cancelled() {
+                    emit_system_notice(
+                        &ctx,
+                        format!(
+                            "{reason}，已暂停后续接力（未触发：{}）。",
+                            skipped_names.join("、")
+                        ),
+                        linked_ids,
+                    );
+                }
                 break;
             }
         }
@@ -951,33 +1155,32 @@ pub(crate) fn build_cloud_fallback_reply(
     sections.join("\n\n")
 }
 
-/// 温和等待异步派发的本地任务完成（最多 `CLOUD_TASK_WAIT_MAX_SECS` 秒，支持随时手动中止）。
+/// 温和等待单个异步派发的本地任务完成（最多 `CLOUD_TASK_WAIT_MAX_SECS` 秒，支持即时手动中止）。
 /// 返回 `Ok(true)` 表示任务已进入终态（非 running/todo）；`Ok(false)` 表示超时仍在运行；`Err(())` 表示用户手动中止。
-async fn wait_for_task_completion(
-    ctx: &RelayContext,
-    reply_id: &str,
-    running_key: &str,
-    log_path: &Path,
-    task_id: &str,
+#[allow(clippy::too_many_arguments)]
+async fn wait_single_task_completion(
+    app: AppHandle,
+    db: Arc<Mutex<Connection>>,
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    group_id: String,
+    reply_id: String,
+    running_key: String,
+    cancel: Arc<tokio::sync::watch::Sender<bool>>,
+    relay_cancel: Arc<RelayCancel>,
+    log_path: PathBuf,
+    task_id: String,
 ) -> Result<bool, ()> {
     let started = Instant::now();
-    let short = short_id(task_id);
+    let short = short_id(&task_id);
     for elapsed in 1..=CLOUD_TASK_WAIT_MAX_SECS {
-        let is_aborted = ctx
-            .running
-            .lock()
-            .ok()
-            .and_then(|map| map.get(running_key).map(|r| r.aborted))
-            .unwrap_or(false);
-        if is_aborted {
+        if runner::is_aborted(&running, &running_key) || relay_cancel.is_cancelled() {
             return Err(());
         }
 
-        let task_snapshot = ctx
-            .db
+        let task_snapshot = db
             .lock()
             .ok()
-            .and_then(|conn| db::get_task(&conn, task_id).ok().flatten());
+            .and_then(|conn| db::get_task(&conn, &task_id).ok().flatten());
         let is_still_active = task_snapshot
             .as_ref()
             .map(|t| matches!(t.status.as_str(), "running" | "todo"))
@@ -987,15 +1190,15 @@ async fn wait_for_task_completion(
                 "[后台任务 {short}] 执行已结束（耗时 {}s），正在整理结果…",
                 started.elapsed().as_secs()
             );
-            runner::append_log(log_path, &done_line);
-            let _ = ctx.app.emit(
+            runner::append_log(&log_path, &done_line);
+            let _ = app.emit(
                 "chat-message-chunk",
-                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": done_line }),
+                json!({ "groupId": group_id, "messageId": reply_id, "line": done_line }),
             );
             return Ok(true);
         }
 
-        if elapsed == 1 || elapsed % 3 == 0 {
+        if elapsed == 1 || elapsed.is_multiple_of(3) {
             let (status_zh, progress) = task_snapshot
                 .as_ref()
                 .map(|t| (task_status_label(&t.status), t.progress))
@@ -1004,31 +1207,193 @@ async fn wait_for_task_completion(
                 "[后台任务 {short}] {status_zh} · 进度 {progress}% · 已耗时 {}s",
                 started.elapsed().as_secs()
             );
-            runner::append_log(log_path, &line);
-            let _ = ctx.app.emit(
+            runner::append_log(&log_path, &line);
+            let _ = app.emit(
                 "chat-message-chunk",
-                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": line }),
+                json!({ "groupId": group_id, "messageId": reply_id, "line": line }),
             );
         }
 
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = runner::wait_cancel(&cancel) => return Err(()),
+            _ = relay_cancel.wait() => return Err(()),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 
-    let is_still_active = ctx
-        .db
+    let is_still_active = db
         .lock()
         .ok()
-        .and_then(|conn| db::get_task(&conn, task_id).ok().flatten())
+        .and_then(|conn| db::get_task(&conn, &task_id).ok().flatten())
         .map(|t| matches!(t.status.as_str(), "running" | "todo"))
         .unwrap_or(false);
     Ok(!is_still_active)
+}
+
+/// 并发等待同一轮内派发的多个后台任务完成，并返回与输入严格对应的完成状态（支持任一中止信号立即全量退出）。
+#[allow(clippy::too_many_arguments)]
+async fn wait_tasks_concurrently(
+    ctx: &RelayContext,
+    reply_id: &str,
+    running_key: &str,
+    cancel: &Arc<tokio::sync::watch::Sender<bool>>,
+    relay_cancel: &Arc<RelayCancel>,
+    log_path: &Path,
+    pending: Vec<(usize, String)>,
+) -> Result<Vec<(usize, String, bool)>, ()> {
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for (entry_idx, tid) in pending {
+        let app = ctx.app.clone();
+        let db = ctx.db.clone();
+        let running = ctx.running.clone();
+        let group_id = ctx.group.id.clone();
+        let reply_id = reply_id.to_string();
+        let running_key = running_key.to_string();
+        let cancel = cancel.clone();
+        let relay_cancel = relay_cancel.clone();
+        let log_path = log_path.to_path_buf();
+        join_set.spawn(async move {
+            let done = wait_single_task_completion(
+                app,
+                db,
+                running,
+                group_id,
+                reply_id,
+                running_key,
+                cancel,
+                relay_cancel,
+                log_path,
+                tid.clone(),
+            )
+            .await;
+            (entry_idx, tid, done)
+        });
+    }
+
+    let mut outcomes = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((entry_idx, tid, Ok(done))) => outcomes.push((entry_idx, tid, done)),
+            Ok((_, _, Err(()))) | Err(_) => {
+                join_set.abort_all();
+                return Err(());
+            }
+        }
+    }
+    outcomes.sort_by_key(|(entry_idx, _, _)| *entry_idx);
+    Ok(outcomes)
+}
+
+/// 等待跨群或外部任务释放工作目录互斥锁或并发位（最多持续至 `deadline`，支持即时中止）。
+/// 返回 `Ok(true)` 表示至少有一个延后任务已具备派发条件；`Ok(false)` 表示等待超时；`Err(())` 表示已中止。
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_dispatch_slot(
+    ctx: &RelayContext,
+    reply_id: &str,
+    running_key: &str,
+    cancel: &Arc<tokio::sync::watch::Sender<bool>>,
+    relay_cancel: &Arc<RelayCancel>,
+    log_path: &Path,
+    max_concurrency: usize,
+    deferred_work_dirs: &[Option<String>],
+    deadline: Instant,
+) -> Result<bool, ()> {
+    let started = Instant::now();
+    let mut tick: u64 = 0;
+    loop {
+        if runner::is_aborted(&ctx.running, running_key) || relay_cancel.is_cancelled() {
+            return Err(());
+        }
+        let slot_ready = ctx
+            .running
+            .lock()
+            .map(|map| {
+                deferred_work_dirs
+                    .iter()
+                    .any(|wd| can_dispatch_work_dir_now(&map, max_concurrency, wd.as_deref()))
+            })
+            .unwrap_or(false);
+        if slot_ready {
+            if tick > 0 {
+                let ready_line = format!(
+                    "[跨群排队] 目录或并发槽位已释放（等待 {}s），正在自动补发任务…",
+                    started.elapsed().as_secs()
+                );
+                runner::append_log(log_path, &ready_line);
+                let _ = ctx.app.emit(
+                    "chat-message-chunk",
+                    json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": ready_line }),
+                );
+            }
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            let timeout_line =
+                "[跨群排队] 等待其他任务释放目录或并发位超时，将向模型反馈当前冲突状态。"
+                    .to_string();
+            runner::append_log(log_path, &timeout_line);
+            let _ = ctx.app.emit(
+                "chat-message-chunk",
+                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": timeout_line }),
+            );
+            return Ok(false);
+        }
+        if tick.is_multiple_of(5) {
+            let wait_line = format!(
+                "[跨群排队] 工作目录或并发槽位正被其他任务占用，排队等待释放（已等待 {}s）…",
+                started.elapsed().as_secs()
+            );
+            runner::append_log(log_path, &wait_line);
+            let _ = ctx.app.emit(
+                "chat-message-chunk",
+                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": wait_line }),
+            );
+        }
+        tick += 1;
+        tokio::select! {
+            _ = runner::wait_cancel(cancel) => return Err(()),
+            _ = relay_cancel.wait() => return Err(()),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+struct RunningSlotGuard {
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    key: String,
+}
+
+impl Drop for RunningSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.running.lock() {
+            map.remove(&self.key);
+        }
+    }
 }
 
 async fn run_cloud_llm_reply(
     ctx: &RelayContext,
     employee: &DigitalEmployee,
     reply_id: &str,
+    relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
+    // 必须在任何异步调用前登记占位，防止在 try_embed_query 等窗口期点中止时查不到记录
+    let running_key = format!("{RUNNING_KEY_PREFIX}{reply_id}");
+    let proc_entry = RunningProc::new(0, "cloud_llm".to_string(), runner::RunKind::Mcp);
+    let cancel = proc_entry.cancel.clone();
+    if let Ok(mut map) = ctx.running.lock() {
+        map.insert(running_key.clone(), proc_entry);
+    }
+    let _slot_guard = RunningSlotGuard {
+        running: ctx.running.clone(),
+        key: running_key.clone(),
+    };
+    let is_cancelled =
+        || runner::is_aborted(&ctx.running, &running_key) || relay_cancel.is_cancelled();
+
     let bundle = ctx
         .cfg
         .read()
@@ -1042,12 +1407,32 @@ async fn run_cloud_llm_reply(
     let _ = fs::create_dir_all(&out_dir);
     let log_path = out_dir.join("run.log");
 
+    if is_cancelled() {
+        return Ok((
+            "本次回复已被手动中止。".to_string(),
+            Vec::new(),
+            Vec::new(),
+            "cancelled".to_string(),
+        ));
+    }
+
     let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
-        crate::advisor::try_embed_query(&bundle.workspace_root, ctx.user_message.content.trim())
-            .await
+        tokio::select! {
+            _ = runner::wait_cancel(&cancel) => None,
+            _ = relay_cancel.wait() => None,
+            res = crate::advisor::try_embed_query(&bundle.workspace_root, ctx.user_message.content.trim()) => res,
+        }
     } else {
         None
     };
+    if is_cancelled() {
+        return Ok((
+            "本次回复已被手动中止。".to_string(),
+            Vec::new(),
+            Vec::new(),
+            "cancelled".to_string(),
+        ));
+    }
 
     let (context_md, system_prompt) = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -1086,8 +1471,9 @@ async fn run_cloud_llm_reply(
         let sys = format!(
             "{base_persona}\n\n你已具备 WorkSinan 工具调用能力。请遵守以下执行与回复规范：\n\
              1. 需要操作本地代码/仓库/终端或执行工程任务时，先调用 `create_subtask`（填写准确 `work_dir` 与清晰任务描述），再调用 `dispatch_task` 派发执行；系统会自动短暂等待短任务跑完并返回结果。\n\
-             2. 严禁对同一个正在运行中的任务重复调用 `dispatch_task`，也不要反复空转轮询 `get_task_result`。\n\
-             3. 最终回复必须直接呈现真实执行结果，结构清晰简洁：\n\
+             2. 当用户在一条消息里布置了多个相互独立的任务时，可以在同一轮批量调用多个 `create_subtask`，并在下一轮同时调用多个 `dispatch_task`；系统会自动并行执行无目录冲突的任务、对同目录任务自动安全排程，并严格按调用顺序返回结果。\n\
+             3. 严禁对同一个正在运行中的任务重复调用 `dispatch_task`，也不要反复空转轮询 `get_task_result`。\n\
+             4. 最终回复必须直接呈现真实执行结果，且若包含多个任务，请严格按照用户布置任务的先后顺序逐项编号汇总：\n\
                 - 若任务已完成（`done` / `waiting_review`）：明确给出执行结论、关键输出（如 `resultMarkdown`、拉取的提交/分支状态、修改文件、测试结果等）及任务 ID。\n\
                 - 若任务失败（`failed`）：直接说明失败原因（基于 `recentLog` 或错误信息）和排查建议。\n\
                 - 若任务仍在后台运行（`running`）：明确告知任务已成功派发、当前进度、执行工具与任务 ID，并提示可到任务工作台查看实时进展。"
@@ -1105,14 +1491,6 @@ async fn run_cloud_llm_reply(
             app: ctx.app.clone(),
         }),
     });
-
-    let running_key = format!("{RUNNING_KEY_PREFIX}{reply_id}");
-    if let Ok(mut map) = ctx.running.lock() {
-        map.insert(
-            running_key.clone(),
-            RunningProc::new(0, "cloud_llm".to_string(), runner::RunKind::Mcp),
-        );
-    }
 
     runner::append_log(
         &log_path,
@@ -1163,13 +1541,7 @@ async fn run_cloud_llm_reply(
     let mut cancelled = false;
 
     for round in 1..=CLOUD_TOOL_MAX_ROUNDS {
-        let is_aborted = ctx
-            .running
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&running_key).map(|r| r.aborted))
-            .unwrap_or(false);
-        if is_aborted {
+        if is_cancelled() {
             cancelled = true;
             break;
         }
@@ -1189,7 +1561,22 @@ async fn run_cloud_llm_reply(
             compact_old_tool_messages(&mut messages, 4);
         }
 
-        let step = match cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools).await {
+        let step_result = tokio::select! {
+            _ = runner::wait_cancel(&cancel) => {
+                cancelled = true;
+                break;
+            }
+            _ = relay_cancel.wait() => {
+                cancelled = true;
+                break;
+            }
+            res = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools) => res,
+        };
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let step = match step_result {
             Ok(step) => step,
             Err(err)
                 if round == 1
@@ -1207,25 +1594,31 @@ async fn run_cloud_llm_reply(
                     "role": "user",
                     "content": format!("{context_md}\n\n> 注：当前云端模型不支持直接识图，图片附件已保存为本地路径。")
                 });
-                match cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools).await {
-                    Ok(step) => step,
-                    Err(retry_err) => {
-                        if let Ok(mut map) = ctx.running.lock() {
-                            map.remove(&running_key);
-                        }
-                        return Err(retry_err);
+                let retry_res = tokio::select! {
+                    _ = runner::wait_cancel(&cancel) => {
+                        cancelled = true;
+                        break;
                     }
+                    _ = relay_cancel.wait() => {
+                        cancelled = true;
+                        break;
+                    }
+                    res = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools) => res,
+                };
+                if is_cancelled() {
+                    cancelled = true;
+                    break;
                 }
+                retry_res?
             }
-            Err(err) => {
-                if let Ok(mut map) = ctx.running.lock() {
-                    map.remove(&running_key);
-                }
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         };
         total_tokens += step.total_tokens;
 
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
         if step.tool_calls.is_empty() {
             final_reply = step.content;
             break;
@@ -1233,7 +1626,23 @@ async fn run_cloud_llm_reply(
 
         messages.push(step.assistant_message);
 
+        struct RoundToolEntry {
+            id: String,
+            name: String,
+            raw_output: String,
+            is_err: bool,
+        }
+
+        // 阶段 1：立即执行本轮所有工具调用（dispatch_task 不在此处阻塞，便于多任务并发启动）
+        let mut round_entries: Vec<RoundToolEntry> = Vec::with_capacity(step.tool_calls.len());
+        let mut pending_waits: Vec<(usize, String)> = Vec::new();
+        let mut deferred_dispatches: Vec<(usize, Value, Option<String>)> = Vec::new();
+
         for tc in step.tool_calls {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
             let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
             if tc.name == "create_subtask" {
                 if let Some(obj) = args.as_object_mut() {
@@ -1252,11 +1661,35 @@ async fn run_cloud_llm_reply(
                 json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": call_line }),
             );
 
-            let (mut raw_output, is_err) =
-                mcp::execute_tool_in_process(&mcp_shared, &tc.name, &args).await;
+            let (mut raw_output, is_err) = tokio::select! {
+                _ = runner::wait_cancel(&cancel) => {
+                    cancelled = true;
+                    break;
+                }
+                _ = relay_cancel.wait() => {
+                    cancelled = true;
+                    break;
+                }
+                res = mcp::execute_tool_in_process(&mcp_shared, &tc.name, &args) => res,
+            };
 
-            // 若刚派发了异步任务或查到任务仍在运行，自动温和等待短任务跑完并附带真实结果，
-            // 避免云端模型 0 间隔反复轮询烧光轮次或重复派发。
+            if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
+                if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {
+                    if !tid.is_empty() {
+                        runner::register_child_task(&ctx.running, &running_key, tid);
+                        if !discovered_task_ids.iter().any(|x| x == tid) {
+                            discovered_task_ids.push(tid.to_string());
+                        }
+                    }
+                }
+            }
+
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
+
+            let entry_idx = round_entries.len();
             if !is_err && matches!(tc.name.as_str(), "dispatch_task" | "get_task_result") {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&raw_output) {
                     let status = parsed.get("status").and_then(Value::as_str).unwrap_or("");
@@ -1266,37 +1699,8 @@ async fn run_cloud_llm_reply(
                         .unwrap_or("")
                         .to_string();
                     if status == "running" && !tid.is_empty() {
-                        let newly_waited = waited_task_ids.insert(tid.clone());
-                        let finished = if newly_waited {
-                            match wait_for_task_completion(
-                                ctx,
-                                reply_id,
-                                &running_key,
-                                &log_path,
-                                &tid,
-                            )
-                            .await
-                            {
-                                Ok(done) => done,
-                                Err(()) => {
-                                    cancelled = true;
-                                    break;
-                                }
-                            }
-                        } else {
-                            false
-                        };
-
-                        if finished {
-                            let (res_out, res_err) = mcp::execute_tool_in_process(
-                                &mcp_shared,
-                                "get_task_result",
-                                &json!({ "task_id": tid, "include_log_lines": 60 }),
-                            )
-                            .await;
-                            if !res_err {
-                                raw_output = res_out;
-                            }
+                        if waited_task_ids.insert(tid.clone()) {
+                            pending_waits.push((entry_idx, tid));
                         } else if let Ok(mut enriched) = serde_json::from_str::<Value>(&raw_output)
                         {
                             if let Some(obj) = enriched.as_object_mut() {
@@ -1309,21 +1713,205 @@ async fn run_cloud_llm_reply(
                         }
                     }
                 }
+            } else if is_err
+                && tc.name == "dispatch_task"
+                && is_retryable_dispatch_conflict(&raw_output)
+            {
+                // 同目录或并发上限冲突时暂存（含跨群/外部任务占用场景），等待资源释放后自动补发
+                let task_wd = args.get("task_id").and_then(Value::as_str).and_then(|tid| {
+                    ctx.db
+                        .lock()
+                        .ok()
+                        .and_then(|conn| db::get_task(&conn, tid).ok().flatten())
+                        .and_then(|t| t.work_dir)
+                });
+                deferred_dispatches.push((entry_idx, args, task_wd));
             }
 
-            if cancelled {
+            round_entries.push(RoundToolEntry {
+                id: tc.id,
+                name: tc.name,
+                raw_output,
+                is_err,
+            });
+        }
+
+        if cancelled || is_cancelled() {
+            cancelled = true;
+            break;
+        }
+
+        // 阶段 2：并发等待本轮所有运行中的后台任务完成，并支持跨群/同轮资源释放后自动补发延后的 dispatch_task
+        let max_concurrency = bundle.tools.scheduler.max_concurrency.max(1);
+        let slot_wait_deadline = Instant::now() + Duration::from_secs(CLOUD_TASK_WAIT_MAX_SECS);
+        let max_schedule_waves = deferred_dispatches.len().saturating_add(2).min(10);
+        for _wave in 0..max_schedule_waves {
+            if pending_waits.is_empty() && deferred_dispatches.is_empty() {
                 break;
             }
 
-            let clipped_output: String = raw_output
+            let mut can_retry_deferred = false;
+            if !pending_waits.is_empty() {
+                if pending_waits.len() > 1 {
+                    let parallel_line = format!(
+                        "[并行编排] 正在并行执行 {} 个后台任务，完成后将按原始顺序汇总…",
+                        pending_waits.len()
+                    );
+                    runner::append_log(&log_path, &parallel_line);
+                    let _ = ctx.app.emit(
+                        "chat-message-chunk",
+                        json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": parallel_line }),
+                    );
+                }
+
+                let batch = std::mem::take(&mut pending_waits);
+                let outcomes = match wait_tasks_concurrently(
+                    ctx,
+                    reply_id,
+                    &running_key,
+                    &cancel,
+                    relay_cancel,
+                    &log_path,
+                    batch,
+                )
+                .await
+                {
+                    Ok(list) => list,
+                    Err(()) => {
+                        cancelled = true;
+                        break;
+                    }
+                };
+
+                for (entry_idx, tid, finished) in outcomes {
+                    if finished {
+                        can_retry_deferred = true;
+                        let (res_out, res_err) = mcp::execute_tool_in_process(
+                            &mcp_shared,
+                            "get_task_result",
+                            &json!({ "task_id": tid, "include_log_lines": 60 }),
+                        )
+                        .await;
+                        if !res_err {
+                            round_entries[entry_idx].raw_output = res_out;
+                            round_entries[entry_idx].is_err = false;
+                        }
+                    } else if let Ok(mut enriched) =
+                        serde_json::from_str::<Value>(&round_entries[entry_idx].raw_output)
+                    {
+                        if let Some(obj) = enriched.as_object_mut() {
+                            obj.insert(
+                                "_note".to_string(),
+                                json!("任务仍在后台持续执行中，请勿重复调用 dispatch_task 或继续轮询 get_task_result，请直接向用户汇报任务已派发、当前状态与任务 ID。"),
+                            );
+                            round_entries[entry_idx].raw_output = enriched.to_string();
+                        }
+                    }
+                }
+            } else {
+                // 本轮无自派发任务在跑，说明目录或并发位正被其他群聊/工作台任务占用，跨群温和排队等待释放
+                let deferred_wds: Vec<Option<String>> = deferred_dispatches
+                    .iter()
+                    .map(|(_, _, wd)| wd.clone())
+                    .collect();
+                match wait_for_dispatch_slot(
+                    ctx,
+                    reply_id,
+                    &running_key,
+                    &cancel,
+                    relay_cancel,
+                    &log_path,
+                    max_concurrency,
+                    &deferred_wds,
+                    slot_wait_deadline,
+                )
+                .await
+                {
+                    Ok(true) => can_retry_deferred = true,
+                    Ok(false) => break,
+                    Err(()) => {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+
+            if cancelled || is_cancelled() || deferred_dispatches.is_empty() || !can_retry_deferred
+            {
+                break;
+            }
+
+            let retry_queue = std::mem::take(&mut deferred_dispatches);
+            let mut progressed = false;
+            for (entry_idx, args, task_wd) in retry_queue {
+                if is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let (raw_output, is_err) = tokio::select! {
+                    _ = runner::wait_cancel(&cancel) => {
+                        cancelled = true;
+                        break;
+                    }
+                    _ = relay_cancel.wait() => {
+                        cancelled = true;
+                        break;
+                    }
+                    res = mcp::execute_tool_in_process(&mcp_shared, "dispatch_task", &args) => res,
+                };
+                round_entries[entry_idx].raw_output = raw_output.clone();
+                round_entries[entry_idx].is_err = is_err;
+                if !is_err {
+                    progressed = true;
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw_output) {
+                        let status = parsed.get("status").and_then(Value::as_str).unwrap_or("");
+                        let tid = parsed
+                            .get("taskId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if !tid.is_empty() {
+                            runner::register_child_task(&ctx.running, &running_key, &tid);
+                            if !discovered_task_ids.iter().any(|x| x == &tid) {
+                                discovered_task_ids.push(tid.clone());
+                            }
+                            if status == "running" && waited_task_ids.insert(tid.clone()) {
+                                pending_waits.push((entry_idx, tid));
+                            }
+                        }
+                    }
+                } else if is_retryable_dispatch_conflict(&raw_output) {
+                    deferred_dispatches.push((entry_idx, args, task_wd));
+                }
+            }
+
+            if cancelled || is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if !progressed && pending_waits.is_empty() && Instant::now() >= slot_wait_deadline {
+                break;
+            }
+        }
+
+        if cancelled || is_cancelled() {
+            cancelled = true;
+            break;
+        }
+
+        // 阶段 3：严格按原始工具调用顺序记录摘要并回填给云端模型
+        for entry in round_entries {
+            let clipped_output: String = entry
+                .raw_output
                 .chars()
                 .take(CLOUD_TOOL_RESULT_MAX_CHARS)
                 .collect();
-            let human_summary = summarize_tool_call_output(&tc.name, &raw_output, is_err);
+            let human_summary =
+                summarize_tool_call_output(&entry.name, &entry.raw_output, entry.is_err);
             let result_line = format!(
                 "[工具返回] {} -> {}（{}）",
-                tc.name,
-                if is_err { "失败" } else { "成功" },
+                entry.name,
+                if entry.is_err { "失败" } else { "成功" },
                 human_summary
             );
             runner::append_log(&log_path, &result_line);
@@ -1332,23 +1920,15 @@ async fn run_cloud_llm_reply(
                 json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": result_line }),
             );
 
-            if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
-                if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {
-                    if !tid.is_empty() && !discovered_task_ids.iter().any(|x| x == tid) {
-                        discovered_task_ids.push(tid.to_string());
-                    }
-                }
-            }
-
             tool_logs.push(ChatToolCallLog {
-                tool: tc.name.clone(),
+                tool: entry.name,
                 summary: human_summary,
-                status: if is_err { "error" } else { "ok" }.to_string(),
+                status: if entry.is_err { "error" } else { "ok" }.to_string(),
             });
 
             messages.push(json!({
                 "role": "tool",
-                "tool_call_id": tc.id,
+                "tool_call_id": entry.id,
                 "content": clipped_output
             }));
         }
@@ -1359,7 +1939,7 @@ async fn run_cloud_llm_reply(
     }
 
     // 若多轮工具调用结束后模型仍未输出正文，追加一轮不带 tools 的强制总结请求
-    if !cancelled && final_reply.trim().is_empty() {
+    if !cancelled && !is_cancelled() && final_reply.trim().is_empty() {
         let synth_line = "[Cloud LLM · 汇总] 正在整理最终执行结果…".to_string();
         runner::append_log(&log_path, &synth_line);
         let _ = ctx.app.emit(
@@ -1370,7 +1950,14 @@ async fn run_cloud_llm_reply(
             "role": "user",
             "content": "工具调用已结束，请不要再调用任何工具。请直接根据以上已获取的全部工具结果，用清晰简洁的中文向用户汇报最终执行结果、关键输出/产物、关联任务状态与后续建议。"
         }));
-        if let Ok(step) = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &[]).await {
+        let synth_res = tokio::select! {
+            _ = runner::wait_cancel(&cancel) => None,
+            _ = relay_cancel.wait() => None,
+            res = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &[]) => Some(res),
+        };
+        if is_cancelled() {
+            cancelled = true;
+        } else if let Some(Ok(step)) = synth_res {
             total_tokens += step.total_tokens;
             if !step.content.trim().is_empty() {
                 final_reply = step.content;
@@ -1378,11 +1965,10 @@ async fn run_cloud_llm_reply(
         }
     }
 
-    if let Ok(mut map) = ctx.running.lock() {
-        map.remove(&running_key);
-    }
-
-    if cancelled {
+    if cancelled || is_cancelled() {
+        for tid in &discovered_task_ids {
+            let _ = runner::abort_task(&ctx.db, &ctx.running, tid);
+        }
         return Ok((
             "本次回复已被手动中止。".to_string(),
             Vec::new(),
@@ -1435,7 +2021,22 @@ async fn run_cli_agent_reply(
     ctx: &RelayContext,
     employee: &DigitalEmployee,
     reply_id: &str,
+    relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
+    // 提前占位，避免在 try_embed_query 等异步准备窗口内无法被 abort_chat_message 命中
+    let running_key = format!("{RUNNING_KEY_PREFIX}{reply_id}");
+    let proc_entry = RunningProc::new(0, "cli".to_string(), runner::RunKind::Cli);
+    let cancel = proc_entry.cancel.clone();
+    if let Ok(mut map) = ctx.running.lock() {
+        map.insert(running_key.clone(), proc_entry);
+    }
+    let _slot_guard = RunningSlotGuard {
+        running: ctx.running.clone(),
+        key: running_key.clone(),
+    };
+    let is_cancelled =
+        || runner::is_aborted(&ctx.running, &running_key) || relay_cancel.is_cancelled();
+
     let bundle = ctx
         .cfg
         .read()
@@ -1462,11 +2063,32 @@ async fn run_cli_agent_reply(
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| out_dir.clone());
 
+    if is_cancelled() {
+        return Ok((
+            "本次回复已被手动中止。".to_string(),
+            Vec::new(),
+            Vec::new(),
+            "cancelled".to_string(),
+        ));
+    }
+
     let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
-        crate::advisor::try_embed_query(&workspace_root, ctx.user_message.content.trim()).await
+        tokio::select! {
+            _ = runner::wait_cancel(&cancel) => None,
+            _ = relay_cancel.wait() => None,
+            res = crate::advisor::try_embed_query(&workspace_root, ctx.user_message.content.trim()) => res,
+        }
     } else {
         None
     };
+    if is_cancelled() {
+        return Ok((
+            "本次回复已被手动中止。".to_string(),
+            Vec::new(),
+            Vec::new(),
+            "cancelled".to_string(),
+        ));
+    }
 
     let (tool_key, tool, context_md) = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -1530,6 +2152,19 @@ async fn run_cli_agent_reply(
         &ctx.user_message.attachments,
     );
 
+    if is_cancelled() {
+        return Ok((
+            "本次回复已被手动中止。".to_string(),
+            Vec::new(),
+            vec![ChatToolCallLog {
+                tool: tool.name,
+                summary: "用户手动中止".to_string(),
+                status: "cancelled".to_string(),
+            }],
+            "cancelled".to_string(),
+        ));
+    }
+
     runner::append_log(
         &log_path,
         &format!(
@@ -1559,12 +2194,11 @@ async fn run_cli_agent_reply(
         .spawn()
         .map_err(|e| format!("启动数字员工 CLI 子进程失败: {e}"))?;
     let pid = child.id().unwrap_or(0);
-    let running_key = format!("{RUNNING_KEY_PREFIX}{reply_id}");
     if let Ok(mut map) = ctx.running.lock() {
-        map.insert(
-            running_key.clone(),
-            RunningProc::new(pid, tool_key.clone(), runner::RunKind::Cli),
-        );
+        if let Some(proc) = map.get_mut(&running_key) {
+            proc.pid = pid;
+            proc.tool_key = tool_key.clone();
+        }
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(bool, String)>();
@@ -1608,59 +2242,69 @@ async fn run_cli_agent_reply(
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut timed_out = false;
+    let mut aborted_in_loop = is_cancelled();
     let mut stdout_lines: Vec<String> = Vec::new();
 
-    loop {
-        tokio::select! {
-            item = rx.recv() => {
-                let Some((is_err, line)) = item else { break };
-                let log_line = if is_err {
-                    format!("[stderr] {line}")
-                } else {
-                    stdout_lines.push(line.clone());
-                    line
-                };
-                runner::append_log(&log_path, &log_line);
-                if let Some(parsed) = usage_parser.parse_line(&log_line) {
-                    if !parsed.cumulative.is_empty() {
-                        cumulative.merge(parsed.cumulative);
+    if !aborted_in_loop {
+        loop {
+            tokio::select! {
+                item = rx.recv() => {
+                    let Some((is_err, line)) = item else { break };
+                    let log_line = if is_err {
+                        format!("[stderr] {line}")
+                    } else {
+                        stdout_lines.push(line.clone());
+                        line
+                    };
+                    runner::append_log(&log_path, &log_line);
+                    if let Some(parsed) = usage_parser.parse_line(&log_line) {
+                        if !parsed.cumulative.is_empty() {
+                            cumulative.merge(parsed.cumulative);
+                        }
+                        if !parsed.incremental.is_empty() {
+                            incremental.add(parsed.incremental);
+                        }
+                        usage_source = parsed.source;
                     }
-                    if !parsed.incremental.is_empty() {
-                        incremental.add(parsed.incremental);
-                    }
-                    usage_source = parsed.source;
+                    let _ = ctx.app.emit(
+                        "chat-message-chunk",
+                        json!({
+                            "groupId": ctx.group.id,
+                            "messageId": reply_id,
+                            "line": log_line
+                        }),
+                    );
                 }
-                let _ = ctx.app.emit(
-                    "chat-message-chunk",
-                    json!({
-                        "groupId": ctx.group.id,
-                        "messageId": reply_id,
-                        "line": log_line
-                    }),
-                );
-            }
-            _ = ticker.tick() => {
-                if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
-                    timed_out = true;
-                    let _ = runner::kill_pid(pid);
-                    let _ = child.kill().await;
+                _ = runner::wait_cancel(&cancel) => {
+                    aborted_in_loop = true;
                     break;
+                }
+                _ = relay_cancel.wait() => {
+                    aborted_in_loop = true;
+                    break;
+                }
+                _ = ticker.tick() => {
+                    // 兜底检查中止标志，避免极少数竞态下错过即时唤醒
+                    if is_cancelled() {
+                        aborted_in_loop = true;
+                        break;
+                    }
+                    if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
+                        timed_out = true;
+                        break;
+                    }
                 }
             }
         }
     }
 
-    let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    let exit_code = if aborted_in_loop || timed_out || is_cancelled() {
+        runner::stop_child_process(&mut child, pid).await
+    } else {
+        child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1)
+    };
 
-    let aborted = ctx
-        .running
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&running_key).map(|r| r.aborted))
-        .unwrap_or(false);
-    if let Ok(mut map) = ctx.running.lock() {
-        map.remove(&running_key);
-    }
+    let aborted = aborted_in_loop || is_cancelled();
 
     let usage = if usage_aggregate == "sum" {
         if !incremental.is_empty() {
@@ -1740,18 +2384,42 @@ pub fn abort_chat_message(
     message_id: &str,
 ) -> Result<Option<ChatMessage>, String> {
     let running_key = format!("{RUNNING_KEY_PREFIX}{message_id}");
-    let pid = {
+    let (pid, cancel, mut child_task_ids) = {
         let mut map = running.lock().map_err(|_| "运行状态不可用".to_string())?;
         if let Some(proc) = map.get_mut(&running_key) {
             proc.aborted = true;
-            Some(proc.pid)
+            (
+                Some(proc.pid),
+                Some(proc.cancel.clone()),
+                proc.child_task_ids.clone(),
+            )
         } else {
-            None
+            (None, None, Vec::new())
         }
     };
-    if let Some(pid) = pid {
-        let _ = runner::kill_pid(pid);
+    if let Some(cancel) = cancel {
+        cancel.send_replace(true);
     }
+    if let Some(pid) = pid {
+        if pid > 0 {
+            let _ = runner::terminate_process_tree(pid);
+        }
+    }
+
+    // 同步查出由本条群聊回复派发且仍在运行的后台任务，联动中止，避免任务在后台继续跑并回写覆盖已取消卡片
+    if let Ok(conn) = db_handle.lock() {
+        if let Ok(db_tasks) = db::list_running_tasks_for_chat_message(&conn, message_id) {
+            for tid in db_tasks {
+                if !child_task_ids.iter().any(|existing| existing == &tid) {
+                    child_task_ids.push(tid);
+                }
+            }
+        }
+    }
+    for tid in child_task_ids {
+        let _ = runner::abort_task(db_handle, running, &tid);
+    }
+
     let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
     db::update_chat_message(
         &conn,
@@ -1985,5 +2653,228 @@ mod tests {
             RunningProc::new(123, "codex_cli".to_string(), runner::RunKind::Cli),
         );
         assert_eq!(runner::active_task_count(&map), 1);
+    }
+
+    #[tokio::test]
+    async fn abort_chat_message_cascades_to_linked_tasks_and_wakes_cancel() {
+        let (_dir, conn, emps) = seeded_employees();
+        let group = db::seed_default_chat_group(&conn).unwrap().unwrap();
+        let now = db::now_string();
+        let reply = ChatMessage {
+            id: "reply-abort-1".to_string(),
+            group_id: group.id.clone(),
+            sender_type: "employee".to_string(),
+            sender_id: emps[0].id.clone(),
+            content: String::new(),
+            mentions: vec![],
+            reply_to_id: Some("user-abort-1".to_string()),
+            linked_task_ids: vec![],
+            tool_calls_log: vec![],
+            attachments: vec![],
+            status: "running".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db::insert_chat_message(&conn, &reply).unwrap();
+
+        let mut linked_task =
+            db::Task::new("群聊派发子任务".into(), String::new(), None, false, vec![]);
+        linked_task.status = "running".to_string();
+        linked_task.source_group_id = Some(group.id.clone());
+        linked_task.source_message_id = Some(reply.id.clone());
+        db::insert_task(&conn, &linked_task).unwrap();
+
+        let db_handle = Arc::new(Mutex::new(conn));
+        let running = Arc::new(Mutex::new(HashMap::new()));
+        let chat_proc = RunningProc::new(0, "cloud_llm".to_string(), runner::RunKind::Mcp);
+        let chat_cancel = chat_proc.cancel.clone();
+        let task_proc = RunningProc::new(0, "codex_cli".to_string(), runner::RunKind::Cli);
+        let task_cancel = task_proc.cancel.clone();
+        {
+            let mut map = running.lock().unwrap();
+            map.insert(format!("{RUNNING_KEY_PREFIX}{}", reply.id), chat_proc);
+            map.insert(linked_task.id.clone(), task_proc);
+        }
+
+        let updated = abort_chat_message(&db_handle, &running, &reply.id)
+            .expect("中止群聊消息应成功")
+            .expect("应返回更新后的群聊消息");
+        assert_eq!(updated.status, "cancelled");
+        assert!(*chat_cancel.borrow(), "群聊取消通道应立即置 true");
+        assert!(*task_cancel.borrow(), "关联后台任务取消通道应联动置 true");
+        assert!(runner::is_aborted(&running, &linked_task.id));
+
+        let saved_task = db::get_task(&db_handle.lock().unwrap(), &linked_task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_task.status, "failed");
+
+        // 验证排队接力取消通道与按群取消都能立即唤醒
+        let relay = register_relay_cancel(&group.id, "user-queued-1");
+        cancel_user_message_relay("user-queued-1");
+        assert!(relay.is_cancelled());
+        tokio::time::timeout(Duration::from_millis(200), relay.wait())
+            .await
+            .expect("已取消的接力应立即唤醒");
+
+        let relay_group = register_relay_cancel(&group.id, "user-queued-2");
+        cancel_group_relays(&group.id);
+        assert!(relay_group.is_cancelled());
+    }
+
+    #[test]
+    fn relay_serial_lock_key_allows_parallel_except_same_workdir_full_local_cli() {
+        let (_dir, conn, emps) = seeded_employees();
+        let mut group = db::seed_default_chat_group(&conn).unwrap().unwrap();
+        group.default_work_dir = Some("/Users/dev/repo-a/".to_string());
+
+        let mut cloud_emp = emps[0].clone();
+        cloud_emp.runtime_mode = "cloud_llm".to_string();
+        cloud_emp.permission_level = "full_local".to_string();
+        assert!(
+            relay_serial_lock_key(&group, &cloud_emp).is_none(),
+            "cloud_llm 员工无需目录互斥锁，可直接并发"
+        );
+
+        let mut readonly_cli = emps[0].clone();
+        readonly_cli.runtime_mode = "cli_agent".to_string();
+        readonly_cli.permission_level = "readonly".to_string();
+        assert!(
+            relay_serial_lock_key(&group, &readonly_cli).is_none(),
+            "只读 CLI 员工无需目录互斥锁，可直接并发"
+        );
+
+        let mut full_cli = emps[0].clone();
+        full_cli.runtime_mode = "cli_agent".to_string();
+        full_cli.permission_level = "full_local".to_string();
+        let key1 = relay_serial_lock_key(&group, &full_cli);
+        assert!(key1.is_some());
+
+        let mut group_same = group.clone();
+        group_same.default_work_dir = Some("/Users/dev/repo-a".to_string());
+        assert_eq!(
+            key1,
+            relay_serial_lock_key(&group_same, &full_cli),
+            "尾部斜杠不同的同一目录应映射到同一把目录锁"
+        );
+
+        let mut group_other = group.clone();
+        group_other.default_work_dir = Some("/Users/dev/repo-b".to_string());
+        assert_ne!(
+            key1,
+            relay_serial_lock_key(&group_other, &full_cli),
+            "不同目录应映射到不同锁键以支持并行"
+        );
+
+        group.default_work_dir = None;
+        full_cli.default_work_dir = None;
+        assert!(
+            relay_serial_lock_key(&group, &full_cli).is_none(),
+            "未绑定目录时无需加目录锁"
+        );
+    }
+
+    #[test]
+    fn is_retryable_dispatch_conflict_matches_workdir_and_concurrency_errors() {
+        assert!(is_retryable_dispatch_conflict(
+            "工作目录 /tmp/proj 正被其他运行中任务（12345678）占用，请等待完成后再派发"
+        ));
+        assert!(is_retryable_dispatch_conflict(
+            "当前并发已达上限（2），请等待运行中任务完成后再派发"
+        ));
+        assert!(!is_retryable_dispatch_conflict("任务不存在: missing"));
+        assert!(!is_retryable_dispatch_conflict("前置任务已失败，无法派发"));
+    }
+
+    #[tokio::test]
+    async fn work_dir_serial_lock_isolates_different_dirs_and_serializes_same_dir() {
+        let lock_a1 = work_dir_serial_lock("workdir:/tmp/test-parallel-a");
+        let lock_a2 = work_dir_serial_lock("workdir:/tmp/test-parallel-a");
+        let lock_b = work_dir_serial_lock("workdir:/tmp/test-parallel-b");
+
+        let guard_a = lock_a1.try_lock().expect("首次获取目录 A 锁应成功");
+        assert!(lock_a2.try_lock().is_err(), "同一目录应互斥排队");
+        let guard_b = lock_b.try_lock().expect("不同目录应互不阻塞、支持并发");
+        drop(guard_b);
+        drop(guard_a);
+        assert!(lock_a2.try_lock().is_ok(), "释放后应可立即获取");
+    }
+
+    #[test]
+    fn can_dispatch_work_dir_now_checks_cross_group_dir_and_concurrency() {
+        let mut running = HashMap::new();
+        running.insert(
+            "chat:reply-1".to_string(),
+            RunningProc::new(0, "cloud_llm".to_string(), runner::RunKind::Mcp)
+                .with_work_dir(Some("/Users/dev/repo-a".to_string())),
+        );
+        // 群聊占位不占并发位，也不占目录写锁
+        assert!(can_dispatch_work_dir_now(
+            &running,
+            2,
+            Some("/Users/dev/repo-a")
+        ));
+
+        running.insert(
+            "task-group-a".to_string(),
+            RunningProc::new(101, "codex_cli".to_string(), runner::RunKind::Cli)
+                .with_work_dir(Some("/Users/dev/repo-a/".to_string())),
+        );
+        // 同目录被其他群任务占用时不可派发；不同目录仍可派发
+        assert!(!can_dispatch_work_dir_now(
+            &running,
+            2,
+            Some("/Users/dev/repo-a")
+        ));
+        assert!(can_dispatch_work_dir_now(
+            &running,
+            2,
+            Some("/Users/dev/repo-b")
+        ));
+        assert!(can_dispatch_work_dir_now(&running, 2, None));
+
+        // 达到并发上限时任何目录都需等待
+        running.insert(
+            "task-group-b".to_string(),
+            RunningProc::new(102, "codex_cli".to_string(), runner::RunKind::Cli)
+                .with_work_dir(Some("/Users/dev/repo-b".to_string())),
+        );
+        assert!(!can_dispatch_work_dir_now(
+            &running,
+            2,
+            Some("/Users/dev/repo-c")
+        ));
+        assert!(!can_dispatch_work_dir_now(&running, 2, None));
+
+        // 释放后立即可派发
+        running.remove("task-group-a");
+        assert!(can_dispatch_work_dir_now(
+            &running,
+            2,
+            Some("/Users/dev/repo-a")
+        ));
+    }
+
+    #[test]
+    fn extract_cli_reply_supports_antigravity_stream_json_and_response() {
+        let missing = Path::new("/nonexistent/REPLY.md");
+
+        // agy stream-json: 有最终 response 字段时优先取完整 response（不与 text_delta 重复）
+        let with_response = vec![
+            r#"{"event":"step_update","step_update":{"text_delta":"审查"}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"text_delta":"通过"}}"#.to_string(),
+            r#"{"event":"result","status":"SUCCESS","response":"审查通过，已推送。"}"#.to_string(),
+        ];
+        assert_eq!(
+            extract_cli_reply(missing, &with_response),
+            "审查通过，已推送。"
+        );
+
+        // agy stream-json: 仅输出 step_update.text_delta 时按顺序拼接
+        let deltas_only = vec![
+            r#"{"event":"step_update","step_update":{"text_delta":"第一段"}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"text_delta":"，第二段"}}"#.to_string(),
+        ];
+        assert_eq!(extract_cli_reply(missing, &deltas_only), "第一段，第二段");
     }
 }

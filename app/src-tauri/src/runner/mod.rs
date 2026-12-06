@@ -38,7 +38,7 @@ pub(crate) use context::{
     recall_query_for_task, substitute, TemplateVars,
 };
 use desktop::{launch_desktop, release_desktop_slot, DesktopLaunchCtx};
-pub(crate) use process::{build_cli_command, kill_pid};
+pub(crate) use process::{build_cli_command, stop_child_process, terminate_process_tree};
 use usage::{estimate_progress, parse_progress, publish_progress};
 
 /// 后端向前端/系统推送事件的抽象，便于桌面端与命令行自检共用同一套执行器
@@ -134,10 +134,15 @@ pub struct RunningProc {
     /// 本次运行的唯一标识。桌面任务的监听线程只允许释放「自己那一轮」的占位，
     /// 否则用户完成任务后又重新派发时，旧监听线程超时会把新占位误删。
     pub token: Arc<()>,
+    /// 中止即时唤醒句柄（watch 通道保证无遗漏唤醒），避免等待 2s ticker 轮询或漫长的 HTTP / 验收阻塞
+    pub cancel: Arc<tokio::sync::watch::Sender<bool>>,
+    /// 若本执行上下文派发了后台子任务（如群聊 cloud_llm 调 dispatch_task），记录以便联动中止
+    pub child_task_ids: Vec<String>,
 }
 
 impl RunningProc {
     pub fn new(pid: u32, tool_key: String, kind: RunKind) -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(false);
         Self {
             pid,
             tool_key,
@@ -145,6 +150,8 @@ impl RunningProc {
             kind,
             work_dir: None,
             token: Arc::new(()),
+            cancel: Arc::new(cancel_tx),
+            child_task_ids: Vec::new(),
         }
     }
 
@@ -153,6 +160,41 @@ impl RunningProc {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self
+    }
+
+    pub fn with_token(mut self, token: Arc<()>) -> Self {
+        self.token = token;
+        self
+    }
+}
+
+pub async fn wait_cancel(cancel: &tokio::sync::watch::Sender<bool>) {
+    let mut rx = cancel.subscribe();
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+pub fn is_aborted(running: &Arc<Mutex<HashMap<String, RunningProc>>>, key: &str) -> bool {
+    running
+        .lock()
+        .ok()
+        .and_then(|map| map.get(key).map(|r| r.aborted))
+        .unwrap_or(false)
+}
+
+pub fn register_child_task(
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    key: &str,
+    task_id: &str,
+) {
+    if task_id.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut map) = running.lock() {
+        if let Some(proc) = map.get_mut(key) {
+            if !proc.child_task_ids.iter().any(|id| id == task_id) {
+                proc.child_task_ids.push(task_id.to_string());
+            }
+        }
     }
 }
 
@@ -413,9 +455,19 @@ pub async fn dispatch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let proc_entry =
+        RunningProc::new(0, tool_key.clone(), RunKind::Cli).with_work_dir(task.work_dir.clone());
+    let cancel = proc_entry.cancel.clone();
+    if let Ok(mut map) = running.lock() {
+        map.insert(task_id.clone(), proc_entry);
+    }
+
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
+            if let Ok(mut map) = running.lock() {
+                map.remove(&task_id);
+            }
             let message = format!("启动子进程失败: {e}");
             fail_before_spawn(&db_handle, &task_id, run_id, &log_path, &sink, &message);
             return Err(message);
@@ -429,11 +481,9 @@ pub async fn dispatch(
         }
     }
     if let Ok(mut map) = running.lock() {
-        map.insert(
-            task_id.clone(),
-            RunningProc::new(pid, tool_key.clone(), RunKind::Cli)
-                .with_work_dir(task.work_dir.clone()),
-        );
+        if let Some(proc) = map.get_mut(&task_id) {
+            proc.pid = pid;
+        }
     }
 
     append_log(&log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
@@ -462,6 +512,7 @@ pub async fn dispatch(
         log_path: log_path.clone(),
         db_handle: db_handle.clone(),
         running: running.clone(),
+        cancel,
         sink: sink.clone(),
     };
 
@@ -493,17 +544,23 @@ struct CliMonitorCtx {
     log_path: PathBuf,
     db_handle: Arc<Mutex<Connection>>,
     running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    cancel: Arc<tokio::sync::watch::Sender<bool>>,
     sink: Arc<dyn EventSink>,
 }
 
-/// 执行任务配置的自动验收门禁命令（最多等待 600 秒）
+/// 执行任务配置的自动验收门禁命令（最多等待 600 秒，支持实时手动中止并整组回收子进程）
 async fn run_verify_command(
     run_dir: &Path,
     cmd_line: &str,
     log_path: &Path,
     task_id: &str,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    cancel: &tokio::sync::watch::Sender<bool>,
     sink: &Arc<dyn EventSink>,
 ) -> Result<(), String> {
+    if is_aborted(running, task_id) {
+        return Err("自动验收已被手动中止".to_string());
+    }
     let header = format!("[WorkSinan] 开始自动验收门禁：{cmd_line}");
     append_log(log_path, &header);
     sink.log(task_id, &header);
@@ -513,36 +570,83 @@ async fn run_verify_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
-        .await
-        .map_err(|_| "自动验收命令执行超过 10 分钟，已超时中止".to_string())?
-        .map_err(|e| format!("启动验收命令失败: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}\n{stderr}");
-    let tail: Vec<&str> = combined
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .rev()
-        .take(20)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    for line in &tail {
-        let tagged = format!("[verify] {line}");
-        append_log(log_path, &tagged);
-        sink.log(task_id, &tagged);
+    let mut child = cmd.spawn().map_err(|e| format!("启动验收命令失败: {e}"))?;
+    let verify_pid = child.id().unwrap_or(0);
+    if let Ok(mut map) = running.lock() {
+        if let Some(proc) = map.get_mut(task_id) {
+            proc.pid = verify_pid;
+        }
     }
-    if output.status.success() {
+    if is_aborted(running, task_id) {
+        let _ = stop_child_process(&mut child, verify_pid).await;
+        return Err("自动验收已被手动中止".to_string());
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamLine>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move { read_stream(stdout, false, tx).await });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move { read_stream(stderr, true, tx).await });
+    }
+    drop(tx);
+
+    let mut recent: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(24);
+    let timeout = tokio::time::sleep(Duration::from_secs(600));
+    tokio::pin!(timeout);
+    let mut timed_out = false;
+    let mut aborted_now = false;
+
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                let Some(item) = item else { break };
+                let trimmed = item.line.trim();
+                if !trimmed.is_empty() {
+                    if recent.len() >= 20 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(item.line.clone());
+                    let tagged = format!("[verify] {}", item.line);
+                    append_log(log_path, &tagged);
+                    sink.log(task_id, &tagged);
+                }
+            }
+            _ = wait_cancel(cancel) => {
+                aborted_now = true;
+                break;
+            }
+            _ = &mut timeout => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    if aborted_now || is_aborted(running, task_id) {
+        let _ = stop_child_process(&mut child, verify_pid).await;
+        return Err("自动验收已被手动中止".to_string());
+    }
+    if timed_out {
+        let _ = stop_child_process(&mut child, verify_pid).await;
+        return Err("自动验收命令执行超过 10 分钟，已超时中止".to_string());
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("等待验收命令退出失败: {e}"))?;
+    if status.success() {
         let ok_msg = "[WorkSinan] 自动验收门禁通过";
         append_log(log_path, ok_msg);
         sink.log(task_id, ok_msg);
         Ok(())
     } else {
-        let code = output.status.code().unwrap_or(-1);
-        let excerpt = tail.join("\n");
+        let code = status.code().unwrap_or(-1);
+        let excerpt = recent.into_iter().collect::<Vec<_>>().join("\n");
         Err(format!(
             "自动验收命令 `{cmd_line}` 失败（退出码 {code}）：\n{excerpt}"
         ))
@@ -571,6 +675,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         log_path,
         db_handle,
         running,
+        cancel,
         sink,
     } = ctx;
     let usage_parser = parser_for_mode(usage_mode.as_deref());
@@ -597,89 +702,104 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut timed_out = false;
+    let mut aborted_in_loop = is_aborted(&running, &task_id);
     let mut recent_lines: std::collections::VecDeque<String> =
         std::collections::VecDeque::with_capacity(16);
 
-    loop {
-        tokio::select! {
-            item = rx.recv() => {
-                let Some(item) = item else { break };
-                let line = if item.stderr {
-                    format!("[stderr] {}", item.line)
-                } else {
-                    item.line
-                };
-                append_log(&log_path, &line);
-                sink.log(&task_id, &line);
-                if recent_lines.len() >= 15 {
-                    recent_lines.pop_front();
-                }
-                recent_lines.push_back(line.clone());
+    if !aborted_in_loop {
+        loop {
+            tokio::select! {
+                item = rx.recv() => {
+                    let Some(item) = item else { break };
+                    let line = if item.stderr {
+                        format!("[stderr] {}", item.line)
+                    } else {
+                        item.line
+                    };
+                    append_log(&log_path, &line);
+                    sink.log(&task_id, &line);
+                    if recent_lines.len() >= 15 {
+                        recent_lines.pop_front();
+                    }
+                    recent_lines.push_back(line.clone());
 
-                if let Some(parsed) = usage_parser.parse_line(&line) {
-                    if !parsed.cumulative.is_empty() {
-                        cumulative.merge(parsed.cumulative);
+                    if let Some(parsed) = usage_parser.parse_line(&line) {
+                        if !parsed.cumulative.is_empty() {
+                            cumulative.merge(parsed.cumulative);
+                        }
+                        if !parsed.incremental.is_empty() {
+                            incremental.add(parsed.incremental);
+                        }
+                        usage_source = parsed.source;
                     }
-                    if !parsed.incremental.is_empty() {
-                        incremental.add(parsed.incremental);
+                    if let Some(progress) = parse_progress(&line) {
+                        if progress > last_progress && progress < 100 {
+                            last_progress = progress;
+                            publish_progress(&db_handle, &sink, &task_id, progress);
+                        }
                     }
-                    usage_source = parsed.source;
                 }
-                if let Some(progress) = parse_progress(&line) {
-                    if progress > last_progress && progress < 100 {
-                        last_progress = progress;
-                        publish_progress(&db_handle, &sink, &task_id, progress);
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
-                    timed_out = true;
-                    let msg = format!("[WorkSinan] 任务执行超过 {timeout_seconds} 秒，已触发超时熔断");
-                    append_log(&log_path, &msg);
-                    sink.log(&task_id, &msg);
-                    let _ = kill_pid(pid);
-                    let _ = child.kill().await;
+                _ = wait_cancel(&cancel) => {
+                    aborted_in_loop = true;
+                    let msg = "[WorkSinan] 收到中止指令，正在结束子进程…";
+                    append_log(&log_path, msg);
+                    sink.log(&task_id, msg);
                     break;
                 }
-                let estimated = estimate_progress(started.elapsed());
-                if estimated > last_progress {
-                    last_progress = estimated;
-                    publish_progress(&db_handle, &sink, &task_id, estimated);
+                _ = ticker.tick() => {
+                    // 兜底检查中止标志，防止极少数竞态下错过唤醒
+                    if is_aborted(&running, &task_id) {
+                        aborted_in_loop = true;
+                        let msg = "[WorkSinan] 收到中止指令，正在结束子进程…";
+                        append_log(&log_path, msg);
+                        sink.log(&task_id, msg);
+                        break;
+                    }
+                    if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
+                        timed_out = true;
+                        let msg = format!("[WorkSinan] 任务执行超过 {timeout_seconds} 秒，已触发超时熔断");
+                        append_log(&log_path, &msg);
+                        sink.log(&task_id, &msg);
+                        break;
+                    }
+                    let estimated = estimate_progress(started.elapsed());
+                    if estimated > last_progress {
+                        last_progress = estimated;
+                        publish_progress(&db_handle, &sink, &task_id, estimated);
+                    }
                 }
             }
         }
     }
 
-    let exit_status = child.wait().await;
-    let exit_code = exit_status
-        .as_ref()
-        .ok()
-        .and_then(|s| s.code())
-        .unwrap_or(-1);
+    let exit_code = if aborted_in_loop || timed_out || is_aborted(&running, &task_id) {
+        stop_child_process(child, pid).await
+    } else {
+        child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1)
+    };
 
-    let aborted = running
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&task_id).map(|r| r.aborted))
-        .unwrap_or(false);
-    if let Ok(mut map) = running.lock() {
-        map.remove(&task_id);
-    }
-
-    // CLI 正常退出时，如配置了自动验收命令则在工作目录执行门禁检查
+    // CLI 正常退出时，如配置了自动验收命令则在工作目录执行门禁检查；
+    // 期间保留 running 占位以支持用户随时中止验收子进程。
     let mut verify_error: Option<String> = None;
-    if !aborted && !timed_out && exit_code == 0 {
+    if !is_aborted(&running, &task_id) && !timed_out && exit_code == 0 {
         if let Some(cmd) = verify_cmd
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             publish_progress(&db_handle, &sink, &task_id, 95);
-            if let Err(err) = run_verify_command(&run_dir, cmd, &log_path, &task_id, &sink).await {
+            if let Err(err) =
+                run_verify_command(&run_dir, cmd, &log_path, &task_id, &running, &cancel, &sink)
+                    .await
+            {
                 verify_error = Some(err);
             }
         }
+    }
+
+    let aborted = is_aborted(&running, &task_id);
+    if let Ok(mut map) = running.lock() {
+        map.remove(&task_id);
     }
 
     // 有效产物校验：CLI 退出码为 0 时仍须在产物目录留下至少一个非空交付文件（如 RESULT.md），
@@ -887,27 +1007,29 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 );
                 let final_msg_status = if status == "failed" { "failed" } else { "done" };
                 if let Ok(conn) = db_handle.lock() {
-                    // 优先原地更新触发该任务的同一张消息卡片，避免在群聊中出现两条重复消息；
-                    // 仅当原消息已被清空或不存在时，才补发一条新消息。
-                    let updated_in_place = source_message_id.as_deref().and_then(|mid| {
-                        let existing = db::get_chat_message(&conn, mid).ok().flatten()?;
-                        let mut linked = existing.linked_task_ids;
-                        if !linked.iter().any(|x| x == &task_id) {
-                            linked.push(task_id.clone());
+                    if let Some(mid) = source_message_id.as_deref() {
+                        // 原群聊消息若已被用户手动中止或删除，不再回写或补发新消息
+                        if let Some(existing) = db::get_chat_message(&conn, mid).ok().flatten() {
+                            if existing.status != "cancelled" {
+                                let mut linked = existing.linked_task_ids;
+                                if !linked.iter().any(|x| x == &task_id) {
+                                    linked.push(task_id.clone());
+                                }
+                                if let Some(updated) = db::update_chat_message(
+                                    &conn,
+                                    mid,
+                                    &content,
+                                    final_msg_status,
+                                    &linked,
+                                    &existing.tool_calls_log,
+                                )
+                                .ok()
+                                .flatten()
+                                {
+                                    sink.chat_message_updated(&updated);
+                                }
+                            }
                         }
-                        db::update_chat_message(
-                            &conn,
-                            mid,
-                            &content,
-                            final_msg_status,
-                            &linked,
-                            &existing.tool_calls_log,
-                        )
-                        .ok()
-                        .flatten()
-                    });
-                    if let Some(updated) = updated_in_place {
-                        sink.chat_message_updated(&updated);
                     } else {
                         let now = db::now_string();
                         let (sender_type, sender_id) = match employee_id {
@@ -921,7 +1043,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                             sender_id,
                             content,
                             mentions: Vec::new(),
-                            reply_to_id: source_message_id,
+                            reply_to_id: None,
                             linked_task_ids: vec![task_id.clone()],
                             tool_calls_log: Vec::new(),
                             attachments: Vec::new(),
@@ -939,32 +1061,59 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     }
 }
 
-/// 中止任务。CLI 子进程走 kill；桌面 / MCP 是无本地进程的外部执行（pid = 0），
-/// 无法 kill，只能释放占位并把任务标记为失败，让用户重新派发。
+/// 中止任务。
+/// - CLI 任务：立刻标记 `aborted`、唤醒等待协程（含验收阶段）、温和终止整棵进程树，并同步将库状态置为 `failed`；
+/// - 桌面 / MCP 任务：释放占位并标记 `failed`；
+/// - 僵尸状态兜底：若内存中已无占位但库里仍卡在 `running`，直接收口为 `failed`，避免界面永久卡死。
 pub fn abort_task(
     db_handle: &Arc<Mutex<Connection>>,
     running: &Arc<Mutex<HashMap<String, RunningProc>>>,
     task_id: &str,
 ) -> Result<(), String> {
-    let (pid, kind) = {
+    let found = {
         let mut map = running.lock().map_err(|_| "运行状态不可用".to_string())?;
-        match map.get_mut(task_id) {
-            Some(proc) => {
-                proc.aborted = true;
-                (proc.pid, proc.kind)
-            }
-            None => return Err("该任务当前没有正在运行的子进程".to_string()),
-        }
+        map.get_mut(task_id).map(|proc| {
+            proc.aborted = true;
+            (proc.pid, proc.kind, proc.cancel.clone())
+        })
     };
 
-    if kind != RunKind::Cli || pid == 0 {
+    let Some((pid, kind, cancel)) = found else {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        if let Some(task) = db::get_task(&conn, task_id)? {
+            if task.status == "running" {
+                if let Ok(Some(run_id)) = db::latest_open_run(&conn, task_id) {
+                    let _ = db::finish_run(&conn, run_id, -1);
+                }
+                db::set_task_status(&conn, task_id, "failed", Some(task.progress))?;
+                return Ok(());
+            }
+        }
+        return Err("该任务当前没有正在运行的子进程".to_string());
+    };
+
+    cancel.send_replace(true);
+
+    if kind != RunKind::Cli {
         release_desktop_slot(db_handle, task_id, running, None);
         if let Ok(conn) = db_handle.lock() {
             let _ = db::set_task_status(&conn, task_id, "failed", Some(0));
         }
         return Ok(());
     }
-    kill_pid(pid)
+
+    if pid > 0 {
+        let _ = terminate_process_tree(pid);
+    }
+    if let Ok(conn) = db_handle.lock() {
+        let progress = db::get_task(&conn, task_id)
+            .ok()
+            .flatten()
+            .map(|t| t.progress)
+            .unwrap_or(0);
+        let _ = db::set_task_status(&conn, task_id, "failed", Some(progress));
+    }
+    Ok(())
 }
 
 pub fn read_task_log(workspace_root: &Path, task: &Task) -> String {
@@ -1182,5 +1331,24 @@ mod cli_args_tests {
             super::work_dir_busy_by(&map, "/Users/dev/repo-b", None).is_none(),
             "不同工作目录允许并发执行"
         );
+    }
+
+    #[test]
+    fn abort_task_recovers_stale_running_db_status_without_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("abort_stale.db")).unwrap();
+        let mut task = crate::db::Task::new("卡死任务".into(), String::new(), None, false, vec![]);
+        task.status = "running".to_string();
+        task.progress = 60;
+        crate::db::insert_task(&conn, &task).unwrap();
+
+        let db_handle = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let running = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        super::abort_task(&db_handle, &running, &task.id).expect("僵尸 running 状态应可兜底中止");
+        let saved = crate::db::get_task(&db_handle.lock().unwrap(), &task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, "failed");
     }
 }

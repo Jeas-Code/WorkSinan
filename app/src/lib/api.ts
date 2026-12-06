@@ -373,6 +373,12 @@ export const api = {
     invoke<string>("read_chat_attachment", { messageId, attachmentId }),
   abortChatMessage: (messageId: string) =>
     invoke<ChatMessage | null>("abort_chat_message", { messageId }),
+  cancelQueuedChatMessage: (groupId: string, messageId: string) =>
+    invoke<void>("cancel_queued_chat_message", { groupId, messageId }),
+  deleteChatMessage: (messageId: string) =>
+    invoke<void>("delete_chat_message", { messageId }),
+  editChatMessage: (groupId: string, messageId: string, content: string) =>
+    invoke<ChatMessage>("edit_chat_message", { groupId, messageId, content }),
   clearChatMessages: (groupId: string) =>
     invoke<number>("clear_chat_messages", { groupId }),
   getChatMessageLog: (groupId: string, messageId: string) =>

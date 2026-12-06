@@ -406,14 +406,9 @@ fn claim_task_impl(state: &Arc<McpShared>, root: &Path, task_id: &str) -> Result
     if let Ok(mut map) = state.running.lock() {
         map.insert(
             task.id.clone(),
-            RunningProc {
-                pid: 0,
-                tool_key: "mcp".to_string(),
-                aborted: false,
-                kind: runner::RunKind::Mcp,
-                work_dir: task.work_dir.clone(),
-                token: slot_token,
-            },
+            RunningProc::new(0, "mcp".to_string(), runner::RunKind::Mcp)
+                .with_work_dir(task.work_dir.clone())
+                .with_token(slot_token),
         );
     }
 

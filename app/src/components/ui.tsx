@@ -1,5 +1,7 @@
-import { X } from "lucide-react";
+import { useEffect } from "react";
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
 import { cn } from "../lib/utils";
 
 export function Modal({
@@ -19,8 +21,17 @@ export function Modal({
   footer?: ReactNode;
   width?: string;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-6">
       <div
         className="absolute inset-0 bg-slate-950/45 backdrop-blur-md"
@@ -54,7 +65,8 @@ export function Modal({
           </div>
         ) : null}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

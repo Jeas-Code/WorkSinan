@@ -3,7 +3,9 @@ import type {
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
   KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AtSign,
@@ -11,6 +13,7 @@ import {
   Bot,
   Brain,
   ChevronUp,
+  Copy,
   ExternalLink,
   FileText,
   FolderOpen,
@@ -29,6 +32,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import { api } from "../lib/api";
 import { useConfirm } from "../lib/confirm";
 import { useTauriEvent } from "../lib/useTauriEvent";
@@ -48,6 +52,9 @@ import {
 } from "./tasks/helpers";
 import type { PendingAttachment } from "./tasks/helpers";
 import { cn, errText } from "../lib/utils";
+import { formatUnreadBadge, getGroupUnreadCount } from "../lib/chatUnread";
+import type { ChatUnreadMap } from "../lib/chatUnread";
+import { orderChatMessages } from "./chatOrder";
 import { MarkdownView } from "../components/Markdown";
 import {
   EmptyState,
@@ -89,21 +96,55 @@ interface ChunkEvent {
 export default function ChatGroupsView({
   notify,
   onNavigateToTasks,
+  activeGroupId: controlledActiveGroupId,
+  onActiveGroupChange,
+  unreadMap,
+  onGroupsLoaded,
 }: {
   notify: (message: string, tone?: ToastTone) => void;
-  onNavigateToTasks?: () => void;
+  onNavigateToTasks?: (taskId?: string) => void;
+  activeGroupId?: string | null;
+  onActiveGroupChange?: (groupId: string | null) => void;
+  unreadMap?: ChatUnreadMap;
+  onGroupsLoaded?: (groupIds: string[]) => void;
 }) {
   const confirm = useConfirm();
   const [groups, setGroups] = useState<ChatGroup[]>([]);
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
-  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [internalActiveGroupId, setInternalActiveGroupId] = useState<string | null>(null);
+  const activeGroupId =
+    controlledActiveGroupId !== undefined ? controlledActiveGroupId : internalActiveGroupId;
+  const activeGroupIdRef = useRef<string | null>(activeGroupId);
+  activeGroupIdRef.current = activeGroupId;
+  const setActiveGroupId = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) => {
+      if (onActiveGroupChange) {
+        const resolved = typeof next === "function" ? next(activeGroupIdRef.current) : next;
+        activeGroupIdRef.current = resolved;
+        onActiveGroupChange(resolved);
+      } else {
+        setInternalActiveGroupId(next);
+      }
+    },
+    [onActiveGroupChange],
+  );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [msgLimit, setMsgLimit] = useState(50);
   const [loadingMoreMsgs, setLoadingMoreMsgs] = useState(false);
   const [liveLogs, setLiveLogs] = useState<Record<string, string[]>>({});
+  const [queuedMessageIds, setQueuedMessageIds] = useState<Set<string>>(() => new Set());
+  const [abortingIds, setAbortingIds] = useState<Set<string>>(() => new Set());
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
+  // 正在重新编辑的用户消息 ID（发送后替换原消息并重新触发相关员工）
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  // 用户消息右键菜单
+  const [messageMenu, setMessageMenu] = useState<{
+    message: ChatMessage;
+    x: number;
+    y: number;
+  } | null>(null);
 
   // @ 联想菜单状态
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -150,7 +191,15 @@ export default function ChatGroupsView({
   } | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const prevScrollMetaRef = useRef<{ groupId: string | null; lastMsgId: string | null }>({
+    groupId: null,
+    lastMsgId: null,
+  });
+  // 进入重新编辑前暂存输入框里原本未发送的草稿与附件，取消编辑时原样恢复
+  const savedDraftRef = useRef<{ draft: string; attachments: PendingAttachment[] } | null>(null);
 
   const employeeMap = useMemo(() => {
     const map = new Map<string, DigitalEmployee>();
@@ -209,6 +258,7 @@ export default function ChatGroupsView({
       ]);
       setGroups(groupList);
       setEmployees(empList);
+      onGroupsLoaded?.(groupList.map((g) => g.id));
       setActiveGroupId((prev) => {
         if (prev && groupList.some((g) => g.id === prev)) return prev;
         return groupList[0]?.id ?? null;
@@ -216,7 +266,7 @@ export default function ChatGroupsView({
     } catch (error) {
       notify(`加载群聊数据失败：${errText(error)}`, "error");
     }
-  }, [notify]);
+  }, [notify, onGroupsLoaded, setActiveGroupId]);
 
   const loadMessages = useCallback(
     async (groupId: string, limit: number) => {
@@ -238,6 +288,12 @@ export default function ChatGroupsView({
 
   useEffect(() => {
     setMsgLimit(50);
+    setEditingMessageId(null);
+    savedDraftRef.current = null;
+    setMessageMenu(null);
+    setQueuedMessageIds(new Set());
+    setAbortingIds(new Set());
+    isNearBottomRef.current = true;
   }, [activeGroupId]);
 
   useEffect(() => {
@@ -248,9 +304,24 @@ export default function ChatGroupsView({
     void loadMessages(activeGroupId, msgLimit);
   }, [activeGroupId, msgLimit, loadMessages]);
 
+  // 仅在切换群组、或底部追加新消息且用户当前在底部附近（或用户刚发消息）时才自动滚底，
+  // 避免点击「加载更早的历史消息」或向上翻看长回复时被强行拽回底部。
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, activeGroupId]);
+    const lastMsg = messages[messages.length - 1] ?? null;
+    const lastMsgId = lastMsg?.id ?? null;
+    const prev = prevScrollMetaRef.current;
+    const groupChanged = prev.groupId !== activeGroupId;
+    const appendedNew = lastMsgId !== null && lastMsgId !== prev.lastMsgId;
+    prevScrollMetaRef.current = { groupId: activeGroupId, lastMsgId };
+
+    if (groupChanged) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+      return;
+    }
+    if (appendedNew && (isNearBottomRef.current || lastMsg?.senderType === "user")) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [messages, activeGroupId]);
 
   useTauriEvent("chat-groups-changed", () => {
     void loadBase();
@@ -288,8 +359,61 @@ export default function ChatGroupsView({
     if (payload.groupId === activeGroupId) {
       setMessages([]);
       setLiveLogs({});
+      setQueuedMessageIds(new Set());
+      setAbortingIds(new Set());
     }
   });
+  useTauriEvent<{ groupId: string; messageId: string; queued: boolean }>(
+    "chat-message-queued",
+    (payload) => {
+      if (payload.groupId !== activeGroupId) return;
+      setQueuedMessageIds((prev) => {
+        const next = new Set(prev);
+        if (payload.queued) next.add(payload.messageId);
+        else next.delete(payload.messageId);
+        return next;
+      });
+    },
+  );
+  useTauriEvent<{ groupId: string; messageId: string }>(
+    "chat-message-deleted",
+    (payload) => {
+      if (payload.groupId !== activeGroupId) return;
+      setMessages((prev) => prev.filter((item) => item.id !== payload.messageId));
+      setEditingMessageId((prev) => (prev === payload.messageId ? null : prev));
+      setQueuedMessageIds((prev) => {
+        if (!prev.has(payload.messageId)) return prev;
+        const next = new Set(prev);
+        next.delete(payload.messageId);
+        return next;
+      });
+      setLiveLogs((prev) => {
+        if (!(payload.messageId in prev)) return prev;
+        const next = { ...prev };
+        delete next[payload.messageId];
+        return next;
+      });
+    },
+  );
+
+  // 右键菜单：点击空白处 / 滚动 / Esc 关闭
+  useEffect(() => {
+    if (!messageMenu) return;
+    const close = () => setMessageMenu(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [messageMenu]);
 
   const openCreateGroup = () => {
     setEditingGroup(null);
@@ -513,6 +637,10 @@ export default function ChatGroupsView({
 
   const addBrowserFiles = async (files: File[]) => {
     if (files.length === 0) return;
+    if (editingMessageId) {
+      notify("重新编辑消息时暂不支持新增附件，请先取消编辑", "info");
+      return;
+    }
     const accepted = files.filter((file) => {
       if (file.size > ATTACHMENT_MAX_BYTES) {
         notify(`「${file.name}」超过 50MB，未添加`, "error");
@@ -556,6 +684,10 @@ export default function ChatGroupsView({
   };
 
   const pickChatAttachments = async () => {
+    if (editingMessageId) {
+      notify("重新编辑消息时暂不支持新增附件，请先取消编辑", "info");
+      return;
+    }
     try {
       const picked = await openDialog({
         multiple: true,
@@ -614,9 +746,28 @@ export default function ChatGroupsView({
     if (!activeGroup || sending) return;
     const text = draft.trim();
     if (!text && pendingAttachments.length === 0) return;
+    if (editingMessageId && !text) return;
     setSending(true);
     setMentionQuery(null);
     try {
+      if (editingMessageId) {
+        // 重新编辑：替换原消息内容，后端会中止并移除旧回复、按新内容重新触发相关员工
+        const updated = await api.editChatMessage(activeGroup.id, editingMessageId, text);
+        setMessages((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item)),
+        );
+        setDraft("");
+        setPendingAttachments([]);
+        setEditingMessageId(null);
+        savedDraftRef.current = null;
+        notify(
+          updated.mentions.length > 0
+            ? "消息已更新，相关数字员工已重新开始执行"
+            : "消息已更新（未 @ 数字员工，未触发执行）",
+          updated.mentions.length > 0 ? "success" : "info",
+        );
+        return;
+      }
       const files: AttachmentInput[] = pendingAttachments.map((item) =>
         item.path
           ? { name: item.name, path: item.path }
@@ -669,9 +820,109 @@ export default function ChatGroupsView({
   };
 
   const handleAbort = async (messageId: string) => {
+    if (abortingIds.has(messageId)) return;
+    setAbortingIds((prev) => new Set(prev).add(messageId));
     try {
       await api.abortChatMessage(messageId);
       notify("已中止该数字员工回复", "info");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setAbortingIds((prev) => {
+        if (!prev.has(messageId)) return prev;
+        const next = new Set(prev);
+        next.delete(messageId);
+        return next;
+      });
+    }
+  };
+
+  const handleCancelQueued = async (messageId: string) => {
+    if (!activeGroup) return;
+    try {
+      await api.cancelQueuedChatMessage(activeGroup.id, messageId);
+      setQueuedMessageIds((prev) => {
+        const next = new Set(prev);
+        next.delete(messageId);
+        return next;
+      });
+      notify("已取消该消息的排队执行", "info");
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
+
+  const openMessageMenu = (event: ReactMouseEvent, msg: ChatMessage) => {
+    event.preventDefault();
+    const menuWidth = 160;
+    const menuHeight = 128;
+    const padding = 8;
+    setMessageMenu({
+      message: msg,
+      x: Math.max(padding, Math.min(event.clientX, window.innerWidth - menuWidth - padding)),
+      y: Math.max(padding, Math.min(event.clientY, window.innerHeight - menuHeight - padding)),
+    });
+  };
+
+  const handleCopyMessage = async (msg: ChatMessage) => {
+    setMessageMenu(null);
+    try {
+      await writeClipboardText(msg.content);
+      notify("消息内容已复制到剪贴板", "success");
+    } catch (error) {
+      notify(`复制失败：${errText(error)}`, "error");
+    }
+  };
+
+  const handleStartEditMessage = (msg: ChatMessage) => {
+    setMessageMenu(null);
+    if (!editingMessageId) {
+      savedDraftRef.current = { draft, attachments: pendingAttachments };
+    }
+    setEditingMessageId(msg.id);
+    setDraft(msg.content);
+    setMentionQuery(null);
+    setPendingAttachments([]);
+    requestAnimationFrame(() => {
+      const input = inputRef.current;
+      if (!input) return;
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+    });
+  };
+
+  const cancelEditingMessage = () => {
+    setEditingMessageId(null);
+    setMentionQuery(null);
+    if (savedDraftRef.current) {
+      setDraft(savedDraftRef.current.draft);
+      setPendingAttachments(savedDraftRef.current.attachments);
+      savedDraftRef.current = null;
+    } else {
+      setDraft("");
+    }
+  };
+
+  const handleDeleteMessage = async (msg: ChatMessage) => {
+    setMessageMenu(null);
+    const ok = await confirm({
+      title: "删除消息",
+      message:
+        "确定删除这条消息及其对应的员工回复吗？若数字员工仍在执行，将同时中止执行。此操作不可恢复。",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.deleteChatMessage(msg.id);
+      setMessages((prev) =>
+        prev.filter((item) => item.id !== msg.id && item.replyToId !== msg.id),
+      );
+      if (editingMessageId === msg.id) {
+        setEditingMessageId(null);
+        setDraft("");
+      }
+      notify("消息已删除", "info");
     } catch (error) {
       notify(errText(error), "error");
     }
@@ -690,6 +941,8 @@ export default function ChatGroupsView({
       notify(errText(error), "error");
     }
   };
+
+  const orderedMessages = useMemo(() => orderChatMessages(messages), [messages]);
 
   const recentLinkedTasks = useMemo(() => {
     const ids: string[] = [];
@@ -728,6 +981,7 @@ export default function ChatGroupsView({
           ) : (
             groups.map((group) => {
               const active = group.id === activeGroupId;
+              const unreadCount = unreadMap ? getGroupUnreadCount(unreadMap, group.id) : 0;
               return (
                 <div
                   key={group.id}
@@ -753,29 +1007,40 @@ export default function ChatGroupsView({
                         {group.name}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openEditGroup(group);
-                        }}
-                        className="rounded p-1 text-slate-400 hover:bg-white hover:text-indigo-600"
-                        title="编辑群组"
-                      >
-                        <Pencil size={11} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDeleteGroup(group);
-                        }}
-                        className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        title="删除群组"
-                      >
-                        <Trash2 size={11} />
-                      </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <div className="hidden items-center gap-0.5 group-hover:flex">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openEditGroup(group);
+                          }}
+                          className="rounded p-1 text-slate-400 hover:bg-white hover:text-indigo-600"
+                          title="编辑群组"
+                        >
+                          <Pencil size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteGroup(group);
+                          }}
+                          className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title="删除群组"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                      {unreadCount > 0 ? (
+                        <span
+                          className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[#FA5151] px-1.5 text-[10px] font-semibold leading-none text-white shadow-sm"
+                          title={`${unreadCount} 条数字员工新回复`}
+                          aria-label={`${unreadCount} 条未读消息`}
+                        >
+                          {formatUnreadBadge(unreadCount)}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                   <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
@@ -866,7 +1131,15 @@ export default function ChatGroupsView({
             </header>
 
             {/* 消息列表 */}
-            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+            <div
+              ref={messagesScrollRef}
+              onScroll={() => {
+                const el = messagesScrollRef.current;
+                if (!el) return;
+                isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+              }}
+              className="flex-1 space-y-4 overflow-y-auto px-6 py-5"
+            >
               {messages.length >= msgLimit && msgLimit < 500 ? (
                 <div className="text-center">
                   <button
@@ -895,11 +1168,11 @@ export default function ChatGroupsView({
                     <span className="font-mono text-emerald-600">@晓诗</span> 开始指派任务
                   </p>
                   <p className="mt-1.5 text-[11px] leading-5 text-slate-500">
-                    支持一次 @ 多位数字员工串行接力，例如让 @Jase 建单开发并导入指定目录纪要，再让 @晓诗 验证修改。
+                    支持连续 @ 同一员工并行处理多个任务并按发送顺序展示结果，也支持一次 @ 多位数字员工串行接力（如 @Jase 开发建单后由 @晓诗 审查验证）。
                   </p>
                 </div>
               ) : (
-                messages.map((msg) => {
+                orderedMessages.map((msg) => {
                   const isUser = msg.senderType === "user";
                   const isSystem = msg.senderType === "system";
                   const emp = !isUser && !isSystem ? employeeMap.get(msg.senderId) : undefined;
@@ -908,9 +1181,14 @@ export default function ChatGroupsView({
 
                   if (isUser) {
                     const msgAtts = msg.attachments ?? [];
+                    const isQueued = queuedMessageIds.has(msg.id);
                     return (
-                      <div key={msg.id} className="flex justify-end">
-                        <div className="max-w-[78%] rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-3 text-xs leading-6 text-white shadow-sm">
+                      <div key={msg.id} className="flex flex-col items-end gap-1.5">
+                        <div
+                          onContextMenu={(event) => openMessageMenu(event, msg)}
+                          className="max-w-[78%] cursor-context-menu rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-3 text-xs leading-6 text-white shadow-sm"
+                          title="右键可复制、重新编辑或删除"
+                        >
                           {msg.content ? (
                             <div className="whitespace-pre-wrap break-words">{msg.content}</div>
                           ) : null}
@@ -938,6 +1216,19 @@ export default function ChatGroupsView({
                             {msg.createdAt}
                           </div>
                         </div>
+                        {isQueued ? (
+                          <div className="inline-flex items-center gap-2 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] text-amber-700">
+                            <Loader2 size={10} className="animate-spin" />
+                            <span>同目录写操作排队中，等待前序任务释放目录…</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCancelQueued(msg.id)}
+                              className="font-medium text-rose-600 hover:underline"
+                            >
+                              取消排队
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
                     );
                   }
@@ -1002,10 +1293,16 @@ export default function ChatGroupsView({
                                 </span>
                                 <button
                                   type="button"
+                                  disabled={abortingIds.has(msg.id)}
                                   onClick={() => void handleAbort(msg.id)}
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-100"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
                                 >
-                                  <Square size={10} /> 中止
+                                  {abortingIds.has(msg.id) ? (
+                                    <Loader2 size={10} className="animate-spin" />
+                                  ) : (
+                                    <Square size={10} />
+                                  )}
+                                  {abortingIds.has(msg.id) ? "中止中…" : "中止"}
                                 </button>
                               </div>
                               {chunks.length > 1 ? (
@@ -1033,9 +1330,9 @@ export default function ChatGroupsView({
                                 <button
                                   key={tid}
                                   type="button"
-                                  onClick={() => onNavigateToTasks?.()}
+                                  onClick={() => onNavigateToTasks?.(tid)}
                                   className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 font-mono text-[11px] text-indigo-700 transition hover:bg-indigo-100"
-                                  title="前往任务工作台查看"
+                                  title="前往任务工作台查看详情"
                                 >
                                   {tid.slice(0, 8)}
                                   <ExternalLink size={10} />
@@ -1047,6 +1344,16 @@ export default function ChatGroupsView({
                           {/* 底部快捷操作栏（隐藏原始工具调用 JSON，详情统一在运行日志查看） */}
                           {!isRunning && msg.senderType === "employee" ? (
                             <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
+                              {msg.content.trim() ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyMessage(msg)}
+                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
+                                  title="复制本条回复全文"
+                                >
+                                  <Copy size={11} /> 复制
+                                </button>
+                              ) : null}
                               {msg.status === "done" && msg.content.trim() ? (
                                 <>
                                   <button
@@ -1145,6 +1452,24 @@ export default function ChatGroupsView({
                 </div>
               ) : null}
 
+              {/* 重新编辑消息提示条 */}
+              {editingMessageId ? (
+                <div className="mb-2 flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/80 px-3 py-2 text-[11px] text-indigo-700">
+                  <Pencil size={12} className="shrink-0" />
+                  <span className="min-w-0 flex-1 leading-5">
+                    正在重新编辑已发送的消息；发送后将替换原消息并重新触发被 @
+                    的员工，原消息对应的回复会被移除。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={cancelEditingMessage}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] text-indigo-600 transition hover:bg-indigo-100"
+                  >
+                    <X size={11} /> 取消编辑
+                  </button>
+                </div>
+              ) : null}
+
               {/* 快捷 @ 与附件/目录栏 */}
               <div className="mb-2 flex flex-wrap items-center gap-1.5">
                 {activeMembers
@@ -1164,8 +1489,16 @@ export default function ChatGroupsView({
                   <button
                     type="button"
                     onClick={() => void pickChatAttachments()}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600"
-                    title="选择图片、PDF、Word、Excel、CSV 或代码文件（也可直接粘贴截图或拖拽）"
+                    disabled={editingMessageId !== null}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600",
+                      editingMessageId !== null && "cursor-not-allowed opacity-40 hover:bg-transparent",
+                    )}
+                    title={
+                      editingMessageId !== null
+                        ? "重新编辑消息时暂不支持新增附件"
+                        : "选择图片、PDF、Word、Excel、CSV 或代码文件（也可直接粘贴截图或拖拽）"
+                    }
                   >
                     <Paperclip size={12} /> 添加附件
                   </button>
@@ -1223,12 +1556,21 @@ export default function ChatGroupsView({
                   onKeyDown={handleKeyDown}
                   onPaste={handleDraftPaste}
                   rows={2}
-                  placeholder="输入指令并 @员工名（支持粘贴截图 / 拖拽 PDF、Word、Excel、图片；Enter 发送，Shift+Enter 换行）…"
+                  placeholder={
+                    editingMessageId
+                      ? "编辑消息内容后按 Enter 重新发送（Shift+Enter 换行）…"
+                      : "输入指令并 @员工名（支持粘贴截图 / 拖拽 PDF、Word、Excel、图片；Enter 发送，Shift+Enter 换行）…"
+                  }
                   className="max-h-36 flex-1 resize-y rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-5 text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
                 />
                 <PrimaryButton
                   onClick={() => void handleSend()}
-                  disabled={sending || (!draft.trim() && pendingAttachments.length === 0)}
+                  disabled={
+                    sending ||
+                    (editingMessageId
+                      ? !draft.trim()
+                      : !draft.trim() && pendingAttachments.length === 0)
+                  }
                   className="h-10 px-4"
                 >
                   {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
@@ -1305,7 +1647,7 @@ export default function ChatGroupsView({
                     <button
                       key={tid}
                       type="button"
-                      onClick={() => onNavigateToTasks?.()}
+                      onClick={() => onNavigateToTasks?.(tid)}
                       className="flex w-full items-center justify-between rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-[11px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600"
                     >
                       <span className="truncate">{tid.slice(0, 13)}…</span>
@@ -1538,6 +1880,41 @@ export default function ChatGroupsView({
           </pre>
         )}
       </Modal>
+
+      {/* 用户消息右键菜单（Portal 到 document.body，避免受 .ws-main-stage 的 backdrop-filter 影响 fixed 定位基准） */}
+      {messageMenu
+        ? createPortal(
+            <div
+              className="fixed z-50 w-40 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 text-xs shadow-xl shadow-slate-900/10"
+              style={{ left: messageMenu.x, top: messageMenu.y }}
+              onClick={(event) => event.stopPropagation()}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <button
+                type="button"
+                onClick={() => void handleCopyMessage(messageMenu.message)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-700 transition hover:bg-slate-50"
+              >
+                <Copy size={13} className="text-slate-400" /> 复制内容
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStartEditMessage(messageMenu.message)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-700 transition hover:bg-slate-50"
+              >
+                <Pencil size={13} className="text-slate-400" /> 重新编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteMessage(messageMenu.message)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-rose-600 transition hover:bg-rose-50"
+              >
+                <Trash2 size={13} /> 删除消息
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

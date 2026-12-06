@@ -83,7 +83,7 @@ tools:
     # 如不在 PATH 中，请填写可执行文件的绝对路径
     executable: "agy"
     # 非交互无头模式使用 -p + --dangerously-skip-permissions 自动放行文件写入与终端命令
-    args_template: ["-p", "{prompt}", "--output-format", "stream-json", "--dangerously-skip-permissions"]
+    args_template: ["--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "-p", "{prompt}"]
     context_file: "GEMINI.md"
     usage_format: "json"
     quota:

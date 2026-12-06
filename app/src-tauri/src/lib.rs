@@ -66,6 +66,10 @@ impl EventSink for AppSink {
         let _ = self.app.emit("task-output", json!({ "taskId": task_id }));
     }
 
+    fn chat_message_created(&self, message: &db::ChatMessage) {
+        let _ = self.app.emit("chat-message-created", message);
+    }
+
     fn clipboard(&self, text: &str) {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         let _ = self.app.clipboard().write_text(text);

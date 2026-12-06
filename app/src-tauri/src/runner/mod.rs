@@ -45,6 +45,7 @@ pub trait EventSink: Send + Sync {
     fn status(&self, task_id: &str, status: &str, progress: i64);
     fn notify(&self, title: &str, body: &str);
     fn output_changed(&self, _task_id: &str) {}
+    fn chat_message_created(&self, _message: &db::ChatMessage) {}
     fn clipboard(&self, _text: &str) {}
     /// 一次性把 Prompt 文本与附件真实文件写入剪贴板。
     ///
@@ -52,6 +53,15 @@ pub trait EventSink: Send + Sync {
     fn clipboard_task(&self, _text: &str, _files: &[PathBuf]) -> Result<(), String> {
         Err("当前环境不支持复制文件".to_string())
     }
+}
+
+/// 统计当前运行中的真实任务数量（排除 `chat:` 前缀的群聊回复占位），
+/// 避免群聊数字员工占满任务并发配额导致自己调用 `dispatch_task` 时被堵死。
+pub fn active_task_count(running: &HashMap<String, RunningProc>) -> usize {
+    running
+        .keys()
+        .filter(|key| !key.starts_with("chat:"))
+        .count()
 }
 
 /// 一次执行由谁发起。三种来源共享同一张占位表，但收尾路径完全不同：
@@ -363,6 +373,9 @@ pub async fn dispatch(
         max_retries: task.max_retries,
         retry_count: task.retry_count,
         timeout_seconds,
+        employee_id: task.employee_id.clone(),
+        source_group_id: task.source_group_id.clone(),
+        source_message_id: task.source_message_id.clone(),
         log_path: log_path.clone(),
         db_handle: db_handle.clone(),
         running: running.clone(),
@@ -391,6 +404,9 @@ struct CliMonitorCtx {
     max_retries: i64,
     retry_count: i64,
     timeout_seconds: u64,
+    employee_id: Option<String>,
+    source_group_id: Option<String>,
+    source_message_id: Option<String>,
     log_path: PathBuf,
     db_handle: Arc<Mutex<Connection>>,
     running: Arc<Mutex<HashMap<String, RunningProc>>>,
@@ -466,6 +482,9 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         max_retries,
         retry_count,
         timeout_seconds,
+        employee_id,
+        source_group_id,
+        source_message_id,
         log_path,
         db_handle,
         running,
@@ -739,6 +758,80 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
             .and_then(|s| s.lines().next())
             .unwrap_or("请查看运行日志");
         sink.notify("任务执行失败", &format!("「{title}」{detail}"));
+    }
+
+    // 若该任务源自某个群聊，且触发它的群聊消息已经结束（长耗时后台任务），
+    // 自动向原群组补发一条简洁的执行结果汇报，避免任务跑完后群里无声无息。
+    if !aborted && will_retry_attempt.is_none() {
+        if let Some(group_id) = source_group_id {
+            let reply_still_running = source_message_id.as_deref().is_some_and(|mid| {
+                let key = format!("chat:{mid}");
+                running
+                    .lock()
+                    .map(|m| m.contains_key(&key))
+                    .unwrap_or(false)
+            });
+            if !reply_still_running {
+                let short_tid: String = task_id.chars().take(8).collect();
+                let status_label = match status {
+                    "done" => "已完成",
+                    "waiting_review" => "已完成（待审核）",
+                    _ => "执行失败",
+                };
+                let result_excerpt = if status == "done" || status == "waiting_review" {
+                    fs::read_to_string(out_dir.join("RESULT.md"))
+                        .ok()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .map(|t| {
+                            let clipped: String = t.chars().take(1200).collect();
+                            format!("\n\n{clipped}")
+                        })
+                        .unwrap_or_default()
+                } else {
+                    failure_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            let clipped: String = s.chars().take(500).collect();
+                            format!("\n\n失败原因：{clipped}")
+                        })
+                        .unwrap_or_default()
+                };
+                let content = format!(
+                    "后台任务「{title}」（`{short_tid}`）**{status_label}**。{result_excerpt}"
+                );
+                let now = db::now_string();
+                let (sender_type, sender_id) = match employee_id {
+                    Some(eid) if !eid.trim().is_empty() => ("employee".to_string(), eid),
+                    _ => ("system".to_string(), "system".to_string()),
+                };
+                let report = db::ChatMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    group_id,
+                    sender_type,
+                    sender_id,
+                    content,
+                    mentions: Vec::new(),
+                    reply_to_id: source_message_id,
+                    linked_task_ids: vec![task_id.clone()],
+                    tool_calls_log: Vec::new(),
+                    status: if status == "failed" {
+                        "failed".to_string()
+                    } else {
+                        "done".to_string()
+                    },
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                if let Ok(conn) = db_handle.lock() {
+                    if db::insert_chat_message(&conn, &report).is_ok() {
+                        sink.chat_message_created(&report);
+                    }
+                }
+            }
+        }
     }
 }
 

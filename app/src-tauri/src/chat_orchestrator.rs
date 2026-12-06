@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -271,12 +271,41 @@ pub fn build_chat_context_md(
         }
     }
 
-    out.push_str("\n## MCP 工具清单\n\n");
-    out.push_str(
-        "- 文档：`list_workspace_docs`, `search_workspace_docs`, `read_workspace_doc`, `write_workspace_doc`, `import_workspace_docs`\n\
-         - 任务：`list_tasks`, `list_pending_tasks`, `create_subtask`, `dispatch_task`, `get_task_result`, `post_task_review_note`\n\
-         - 记忆：`update_project_memory`\n",
-    );
+    let permitted_tools: Vec<String> =
+        mcp::openai_tool_definitions(&employee.permission_level, &employee.allowed_mcp_tools)
+            .into_iter()
+            .filter_map(|v| {
+                v.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .collect();
+    let perm_rule = match employee.permission_level.as_str() {
+        "readonly" => "仅允许只读检索与分析，禁止修改本地代码仓库、写入文档或创建/派发任务。",
+        "workspace" => {
+            "仅允许在 WorkSinan 工作区（知识库/会议/任务）内读写，禁止越权修改本地项目源码。"
+        }
+        _ => "允许在绑定的本地项目目录内执行开发、测试、Git 操作及调用全部已授权 MCP 工具。",
+    };
+    out.push_str("\n## 权限边界与已授权 MCP 工具\n\n");
+    out.push_str(&format!(
+        "- 权限级别：`{}`（{perm_rule}）\n",
+        employee.permission_level
+    ));
+    out.push_str(&format!(
+        "- 当前归属标识：`employee_id = {}`，`source_group_id = {}`（调用 `create_subtask` 时可透传）\n",
+        employee.id, group.id
+    ));
+    if permitted_tools.is_empty() {
+        out.push_str("- 已授权 MCP 工具：无\n");
+    } else {
+        let listed = permitted_tools
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("- 已授权 MCP 工具：{listed}\n"));
+    }
     out
 }
 
@@ -383,10 +412,97 @@ pub struct RelayContext {
     pub targets: Vec<DigitalEmployee>,
 }
 
-/// 异步启动多数字员工串行接力执行
+static GROUP_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+
+/// 获取指定群组的串行执行锁，确保同群连续发出的 @ 指令按顺序排队执行，
+/// 避免多个数字员工同时操作同一本地 Git 仓库导致锁冲突或文件踩踏。
+fn group_serial_lock(group_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = GROUP_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = locks.lock() else {
+        return Arc::new(tokio::sync::Mutex::new(()));
+    };
+    map.entry(group_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn emit_system_notice(ctx: &RelayContext, content: String, linked_task_ids: Vec<String>) {
+    let now = db::now_string();
+    let msg = ChatMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        group_id: ctx.group.id.clone(),
+        sender_type: "system".to_string(),
+        sender_id: "system".to_string(),
+        content,
+        mentions: Vec::new(),
+        reply_to_id: Some(ctx.user_message.id.clone()),
+        linked_task_ids,
+        tool_calls_log: Vec::new(),
+        status: "done".to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    if let Ok(conn) = ctx.db.lock() {
+        if db::insert_chat_message(&conn, &msg).is_ok() {
+            let _ = ctx.app.emit("chat-message-created", &msg);
+        }
+    }
+}
+
+const RELAY_UPSTREAM_WAIT_MAX_SECS: u64 = 300;
+
+/// 在多员工接力场景中，若上游员工仍有正在后台执行的关联任务，
+/// 等待其全部进入终态后再唤醒下游员工，防止下游抢跑。
+/// 返回 `Ok(())` 表示可继续接力；`Err(reason)` 表示上游任务失败或等待超时，应中止接力。
+async fn wait_upstream_tasks_for_relay(
+    ctx: &RelayContext,
+    task_ids: &[String],
+) -> Result<(), String> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
+    let mut waited = 0u64;
+    loop {
+        let mut active_ids = Vec::new();
+        let mut failed_titles = Vec::new();
+        if let Ok(conn) = ctx.db.lock() {
+            for tid in task_ids {
+                if let Ok(Some(task)) = db::get_task(&conn, tid) {
+                    match task.status.as_str() {
+                        "running" | "todo" => active_ids.push(tid.clone()),
+                        "failed" => failed_titles.push(task.title),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !failed_titles.is_empty() {
+            return Err(format!(
+                "上游关联任务执行失败（{}）",
+                failed_titles.join("、")
+            ));
+        }
+        if active_ids.is_empty() {
+            return Ok(());
+        }
+        if waited >= RELAY_UPSTREAM_WAIT_MAX_SECS {
+            return Err(format!(
+                "上游后台任务执行超过 {} 秒尚未结束",
+                RELAY_UPSTREAM_WAIT_MAX_SECS
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        waited += 2;
+    }
+}
+
+/// 异步启动多数字员工串行接力执行（同群自动排队、上游失败熔断、长任务防抢跑）
 pub fn spawn_group_relay(ctx: RelayContext) {
     tauri::async_runtime::spawn(async move {
-        for employee in &ctx.targets {
+        let lock = group_serial_lock(&ctx.group.id);
+        let _guard = lock.lock().await;
+
+        for (idx, employee) in ctx.targets.iter().enumerate() {
             let reply_id = uuid::Uuid::new_v4().to_string();
             let now = db::now_string();
             let placeholder = ChatMessage {
@@ -414,22 +530,21 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 run_cli_agent_reply(&ctx, employee, &reply_id).await
             };
 
-            let was_cancelled = match outcome {
-                Ok((content, linked_task_ids, tool_logs, final_status)) => {
-                    let cancelled = final_status == "cancelled";
+            let (final_status, linked_ids) = match outcome {
+                Ok((content, linked_task_ids, tool_logs, status)) => {
                     if let Ok(conn) = ctx.db.lock() {
                         if let Ok(Some(updated)) = db::update_chat_message(
                             &conn,
                             &reply_id,
                             &content,
-                            &final_status,
+                            &status,
                             &linked_task_ids,
                             &tool_logs,
                         ) {
                             let _ = ctx.app.emit("chat-message-updated", &updated);
                         }
                     }
-                    cancelled
+                    (status, linked_task_ids)
                 }
                 Err(err) => {
                     let err_content = format!("执行失败：{err}");
@@ -445,11 +560,46 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                             let _ = ctx.app.emit("chat-message-updated", &updated);
                         }
                     }
-                    false
+                    ("failed".to_string(), Vec::new())
                 }
             };
 
-            if was_cancelled {
+            if final_status == "cancelled" {
+                break;
+            }
+
+            let remaining = &ctx.targets[idx + 1..];
+            if remaining.is_empty() {
+                continue;
+            }
+
+            let skipped_names: Vec<String> = remaining
+                .iter()
+                .map(|e| format!("{}（@{}）", e.name, e.handle))
+                .collect();
+
+            if final_status == "failed" {
+                emit_system_notice(
+                    &ctx,
+                    format!(
+                        "由于 {} 执行失败，已自动暂停后续接力（未触发：{}）。",
+                        employee.name,
+                        skipped_names.join("、")
+                    ),
+                    linked_ids,
+                );
+                break;
+            }
+
+            if let Err(reason) = wait_upstream_tasks_for_relay(&ctx, &linked_ids).await {
+                emit_system_notice(
+                    &ctx,
+                    format!(
+                        "{reason}，已暂停后续接力（未触发：{}）。",
+                        skipped_names.join("、")
+                    ),
+                    linked_ids,
+                );
                 break;
             }
         }
@@ -458,6 +608,330 @@ pub fn spawn_group_relay(ctx: RelayContext) {
 
 const CLOUD_TOOL_MAX_ROUNDS: usize = 8;
 const CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
+const CLOUD_TASK_WAIT_MAX_SECS: u64 = 30;
+const CLOUD_OLD_TOOL_COMPACT_CHARS: usize = 1000;
+
+/// 压缩历史轮次中体积过大的 `role: "tool"` 返回结果，
+/// 仅保留最近 `keep_tail` 条消息的完整内容，显著降低多轮对话的 Token 膨胀。
+pub(crate) fn compact_old_tool_messages(messages: &mut [Value], keep_tail: usize) {
+    if messages.len() <= keep_tail + 2 {
+        return;
+    }
+    let cutoff = messages.len().saturating_sub(keep_tail);
+    for msg in messages.iter_mut().take(cutoff).skip(2) {
+        let is_tool = msg.get("role").and_then(Value::as_str) == Some("tool");
+        if !is_tool {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if content.chars().count() <= CLOUD_OLD_TOOL_COMPACT_CHARS {
+            continue;
+        }
+        let head: String = content.chars().take(480).collect();
+        let compact = format!(
+            "{head}\n…（历史工具输出已压缩，原长 {} 字符）",
+            content.chars().count()
+        );
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("content".to_string(), json!(compact));
+        }
+    }
+}
+
+fn task_status_label(status: &str) -> &'static str {
+    match status {
+        "todo" => "待执行",
+        "running" => "执行中",
+        "waiting_review" => "待审核",
+        "done" => "已完成",
+        "failed" => "执行失败",
+        "closed" => "已关闭",
+        _ => "未知状态",
+    }
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn clip_single_line(text: &str, max_chars: usize) -> String {
+    let single = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = single.chars().count();
+    if count <= max_chars {
+        single
+    } else {
+        let head: String = single.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
+/// 将原始 MCP 工具输出提炼为人类可读的简短中文摘要，避免原始 JSON 直接展示在群聊气泡中
+pub(crate) fn summarize_tool_call_output(
+    tool_name: &str,
+    raw_output: &str,
+    is_err: bool,
+) -> String {
+    if is_err {
+        let msg = clip_single_line(raw_output, 72);
+        return if msg.is_empty() {
+            "执行失败".to_string()
+        } else {
+            format!("失败：{msg}")
+        };
+    }
+
+    if let Ok(v) = serde_json::from_str::<Value>(raw_output) {
+        match tool_name {
+            "search_workspace_docs" => {
+                let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                let query = v.get("query").and_then(Value::as_str).unwrap_or("");
+                if total == 0 {
+                    return if query.is_empty() {
+                        "未命中相关文档".to_string()
+                    } else {
+                        format!("检索「{}」未命中文档", clip_single_line(query, 24))
+                    };
+                }
+                return format!("检索命中 {total} 篇文档");
+            }
+            "list_workspace_docs" => {
+                let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                return format!("共列出 {total} 篇文档");
+            }
+            "list_pending_tasks" => {
+                let count = v.as_array().map(|a| a.len()).unwrap_or(0);
+                return format!("待处理任务 {count} 条");
+            }
+            "list_tasks" => {
+                let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                return format!("匹配任务 {total} 条");
+            }
+            "create_subtask" => {
+                let tid = v.get("taskId").and_then(Value::as_str).unwrap_or("");
+                let title = v.get("title").and_then(Value::as_str).unwrap_or("");
+                if !title.is_empty() && !tid.is_empty() {
+                    return format!(
+                        "已建单「{}」({})",
+                        clip_single_line(title, 26),
+                        short_id(tid)
+                    );
+                }
+                if !tid.is_empty() {
+                    return format!("已创建任务 ({})", short_id(tid));
+                }
+            }
+            "dispatch_task" => {
+                let status = v.get("status").and_then(Value::as_str).unwrap_or("running");
+                let tool_key = v
+                    .get("toolKey")
+                    .or_else(|| v.get("assignedTool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let label = task_status_label(status);
+                if !tool_key.is_empty() {
+                    return format!("已派发 {tool_key} · {label}");
+                }
+                return format!("已派发 · {label}");
+            }
+            "get_task_result" => {
+                let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+                let tool_key = v.get("assignedTool").and_then(Value::as_str).unwrap_or("");
+                let artifact_cnt = v
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let label = task_status_label(status);
+                let mut parts = vec![format!("状态：{label}")];
+                if !tool_key.is_empty() {
+                    parts.push(tool_key.to_string());
+                }
+                if artifact_cnt > 0 {
+                    parts.push(format!("产物 {artifact_cnt} 份"));
+                }
+                return parts.join(" · ");
+            }
+            "write_workspace_doc" => {
+                let title = v.get("title").and_then(Value::as_str).unwrap_or("");
+                if !title.is_empty() {
+                    return format!("已写入文档「{}」", clip_single_line(title, 28));
+                }
+            }
+            "import_workspace_docs" => {
+                let imported = v.get("importedCount").and_then(Value::as_u64).unwrap_or(0);
+                let skipped = v.get("skippedCount").and_then(Value::as_u64).unwrap_or(0);
+                return format!("导入 {imported} 篇，跳过 {skipped} 项");
+            }
+            "post_task_review_note" => {
+                let decision = v.get("decision").and_then(Value::as_str).unwrap_or("");
+                let desc = match decision {
+                    "approve" => "审查通过",
+                    "reject" => "审查打回",
+                    _ => "已写审查备注",
+                };
+                return desc.to_string();
+            }
+            "update_project_memory" => {
+                return "已更新项目长期记忆".to_string();
+            }
+            _ => {}
+        }
+    }
+
+    let fallback = clip_single_line(raw_output, 60);
+    if fallback.is_empty() {
+        "执行成功".to_string()
+    } else {
+        fallback
+    }
+}
+
+/// 当云端模型未能生成最终文本时，基于关联任务的真实状态、RESULT.md 与日志构建结构化兜底回复
+pub(crate) fn build_cloud_fallback_reply(
+    conn: &Connection,
+    workspace_root: &Path,
+    discovered_task_ids: &[String],
+    tool_logs: &[ChatToolCallLog],
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if !discovered_task_ids.is_empty() {
+        let mut task_blocks = Vec::new();
+        for tid in discovered_task_ids {
+            let Ok(Some(task)) = db::get_task(conn, tid) else {
+                continue;
+            };
+            let status_zh = task_status_label(&task.status);
+            let tool_part = task
+                .assigned_tool
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|t| format!(" · 工具 `{t}`"))
+                .unwrap_or_default();
+            let mut block = format!(
+                "### 任务「{}」（`{}`）\n- 当前状态：**{}**（进度 {}%）{}",
+                task.title,
+                short_id(&task.id),
+                status_zh,
+                task.progress,
+                tool_part
+            );
+
+            if let Ok(result_md) = runner::read_artifact(workspace_root, &task, "RESULT.md") {
+                let trimmed = result_md.trim();
+                if !trimmed.is_empty() {
+                    let excerpt: String = trimmed.chars().take(1200).collect();
+                    block.push_str(&format!("\n\n**执行结果摘要：**\n\n{excerpt}"));
+                }
+            } else {
+                let log = runner::read_task_log(workspace_root, &task);
+                let tail: Vec<&str> = log
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if !tail.is_empty() {
+                    block.push_str(&format!(
+                        "\n\n**最近运行日志：**\n```text\n{}\n```",
+                        tail.join("\n")
+                    ));
+                }
+            }
+
+            if task.status == "running" {
+                block.push_str("\n\n> 该任务仍在后台执行中，可点击下方关联任务前往「任务工作台」查看实时日志与最终产物。");
+            }
+            task_blocks.push(block);
+        }
+        if !task_blocks.is_empty() {
+            sections.push(task_blocks.join("\n\n"));
+        }
+    }
+
+    if sections.is_empty() {
+        let steps: Vec<String> = tool_logs
+            .iter()
+            .map(|log| format!("- `{}`：{}", log.tool, log.summary))
+            .collect();
+        if steps.is_empty() {
+            return "本次执行已完成，但未产生正文输出，请查看运行日志。".to_string();
+        }
+        sections.push(format!("已执行以下操作：\n{}", steps.join("\n")));
+    }
+
+    sections.join("\n\n")
+}
+
+/// 温和等待异步派发的本地任务完成（最多 `CLOUD_TASK_WAIT_MAX_SECS` 秒，支持随时手动中止）。
+/// 返回 `Ok(true)` 表示任务已进入终态（非 running/todo）；`Ok(false)` 表示超时仍在运行；`Err(())` 表示用户手动中止。
+async fn wait_for_task_completion(
+    ctx: &RelayContext,
+    reply_id: &str,
+    running_key: &str,
+    log_path: &Path,
+    task_id: &str,
+) -> Result<bool, ()> {
+    let started = Instant::now();
+    let short = short_id(task_id);
+    for elapsed in 1..=CLOUD_TASK_WAIT_MAX_SECS {
+        let is_aborted = ctx
+            .running
+            .lock()
+            .ok()
+            .and_then(|map| map.get(running_key).map(|r| r.aborted))
+            .unwrap_or(false);
+        if is_aborted {
+            return Err(());
+        }
+
+        let is_still_active = ctx
+            .db
+            .lock()
+            .ok()
+            .and_then(|conn| db::get_task(&conn, task_id).ok().flatten())
+            .map(|t| matches!(t.status.as_str(), "running" | "todo"))
+            .unwrap_or(false);
+        if !is_still_active {
+            return Ok(true);
+        }
+
+        if elapsed == 1 || elapsed % 5 == 0 {
+            let line = format!(
+                "[等待任务] {} 正在后台执行中（已等待 {}s）…",
+                short,
+                started.elapsed().as_secs()
+            );
+            runner::append_log(log_path, &line);
+            let _ = ctx.app.emit(
+                "chat-message-chunk",
+                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": line }),
+            );
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let is_still_active = ctx
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_task(&conn, task_id).ok().flatten())
+        .map(|t| matches!(t.status.as_str(), "running" | "todo"))
+        .unwrap_or(false);
+    Ok(!is_still_active)
+}
 
 async fn run_cloud_llm_reply(
     ctx: &RelayContext,
@@ -509,7 +983,13 @@ async fn run_cloud_llm_reply(
             employee.persona_prompt.clone()
         };
         let sys = format!(
-            "{base_persona}\n\n你已具备 WorkSinan 工具调用能力。当需要检索/精读/导入知识库或会议纪要、查询/新建/派发待办、查看任务产物或回写审查报告时，请直接调用对应 function tool 获取真实结果后再用清晰中文回复。"
+            "{base_persona}\n\n你已具备 WorkSinan 工具调用能力。请遵守以下执行与回复规范：\n\
+             1. 需要操作本地代码/仓库/终端或执行工程任务时，先调用 `create_subtask`（填写准确 `work_dir` 与清晰任务描述），再调用 `dispatch_task` 派发执行；系统会自动短暂等待短任务跑完并返回结果。\n\
+             2. 严禁对同一个正在运行中的任务重复调用 `dispatch_task`，也不要反复空转轮询 `get_task_result`。\n\
+             3. 最终回复必须直接呈现真实执行结果，结构清晰简洁：\n\
+                - 若任务已完成（`done` / `waiting_review`）：明确给出执行结论、关键输出（如 `resultMarkdown`、拉取的提交/分支状态、修改文件、测试结果等）及任务 ID。\n\
+                - 若任务失败（`failed`）：直接说明失败原因（基于 `recentLog` 或错误信息）和排查建议。\n\
+                - 若任务仍在后台运行（`running`）：明确告知任务已成功派发、当前进度、执行工具与任务 ID，并提示可到任务工作台查看实时进展。"
         );
         (md, sys)
     };
@@ -552,6 +1032,7 @@ async fn run_cloud_llm_reply(
     let mut total_tokens: i64 = 0;
     let mut tool_logs: Vec<ChatToolCallLog> = Vec::new();
     let mut discovered_task_ids: Vec<String> = Vec::new();
+    let mut waited_task_ids: HashSet<String> = HashSet::new();
     let mut final_reply = String::new();
     let mut cancelled = false;
 
@@ -578,6 +1059,10 @@ async fn run_cloud_llm_reply(
             json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": status_line }),
         );
 
+        if round > 1 {
+            compact_old_tool_messages(&mut messages, 4);
+        }
+
         let step = match cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools).await {
             Ok(step) => step,
             Err(err) => {
@@ -597,7 +1082,17 @@ async fn run_cloud_llm_reply(
         messages.push(step.assistant_message);
 
         for tc in step.tool_calls {
-            let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            if tc.name == "create_subtask" {
+                if let Some(obj) = args.as_object_mut() {
+                    obj.entry("employee_id".to_string())
+                        .or_insert_with(|| json!(employee.id));
+                    obj.entry("source_group_id".to_string())
+                        .or_insert_with(|| json!(ctx.group.id));
+                    obj.entry("source_message_id".to_string())
+                        .or_insert_with(|| json!(reply_id));
+                }
+            }
             let call_line = format!("[工具调用] {}({})", tc.name, tc.arguments);
             runner::append_log(&log_path, &call_line);
             let _ = ctx.app.emit(
@@ -605,25 +1100,81 @@ async fn run_cloud_llm_reply(
                 json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": call_line }),
             );
 
-            let (raw_output, is_err) =
+            let (mut raw_output, is_err) =
                 mcp::execute_tool_in_process(&mcp_shared, &tc.name, &args).await;
+
+            // 若刚派发了异步任务或查到任务仍在运行，自动温和等待短任务跑完并附带真实结果，
+            // 避免云端模型 0 间隔反复轮询烧光轮次或重复派发。
+            if !is_err && matches!(tc.name.as_str(), "dispatch_task" | "get_task_result") {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw_output) {
+                    let status = parsed.get("status").and_then(Value::as_str).unwrap_or("");
+                    let tid = parsed
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if status == "running" && !tid.is_empty() {
+                        let newly_waited = waited_task_ids.insert(tid.clone());
+                        let finished = if newly_waited {
+                            match wait_for_task_completion(
+                                ctx,
+                                reply_id,
+                                &running_key,
+                                &log_path,
+                                &tid,
+                            )
+                            .await
+                            {
+                                Ok(done) => done,
+                                Err(()) => {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            false
+                        };
+
+                        if finished {
+                            let (res_out, res_err) = mcp::execute_tool_in_process(
+                                &mcp_shared,
+                                "get_task_result",
+                                &json!({ "task_id": tid, "include_log_lines": 60 }),
+                            )
+                            .await;
+                            if !res_err {
+                                raw_output = res_out;
+                            }
+                        } else if let Ok(mut enriched) = serde_json::from_str::<Value>(&raw_output)
+                        {
+                            if let Some(obj) = enriched.as_object_mut() {
+                                obj.insert(
+                                    "_note".to_string(),
+                                    json!("任务仍在后台持续执行中，请勿重复调用 dispatch_task 或继续轮询 get_task_result，请直接向用户汇报任务已派发、当前状态与任务 ID。"),
+                                );
+                                raw_output = enriched.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cancelled {
+                break;
+            }
+
             let clipped_output: String = raw_output
                 .chars()
                 .take(CLOUD_TOOL_RESULT_MAX_CHARS)
                 .collect();
-            let summary_preview: String = raw_output
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect();
+            let human_summary = summarize_tool_call_output(&tc.name, &raw_output, is_err);
             let result_line = format!(
-                "[工具返回] {} -> {}",
+                "[工具返回] {} -> {}（{}）",
                 tc.name,
-                if is_err { "失败" } else { "成功" }
+                if is_err { "失败" } else { "成功" },
+                human_summary
             );
-            runner::append_log(&log_path, &format!("{result_line}: {summary_preview}"));
+            runner::append_log(&log_path, &result_line);
             let _ = ctx.app.emit(
                 "chat-message-chunk",
                 json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": result_line }),
@@ -639,13 +1190,7 @@ async fn run_cloud_llm_reply(
 
             tool_logs.push(ChatToolCallLog {
                 tool: tc.name.clone(),
-                summary: if is_err {
-                    format!("失败：{summary_preview}")
-                } else if summary_preview.is_empty() {
-                    "执行成功".to_string()
-                } else {
-                    summary_preview
-                },
+                summary: human_summary,
                 status: if is_err { "error" } else { "ok" }.to_string(),
             });
 
@@ -654,6 +1199,30 @@ async fn run_cloud_llm_reply(
                 "tool_call_id": tc.id,
                 "content": clipped_output
             }));
+        }
+
+        if cancelled {
+            break;
+        }
+    }
+
+    // 若多轮工具调用结束后模型仍未输出正文，追加一轮不带 tools 的强制总结请求
+    if !cancelled && final_reply.trim().is_empty() {
+        let synth_line = "[Cloud LLM · 汇总] 正在整理最终执行结果…".to_string();
+        runner::append_log(&log_path, &synth_line);
+        let _ = ctx.app.emit(
+            "chat-message-chunk",
+            json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": synth_line }),
+        );
+        messages.push(json!({
+            "role": "user",
+            "content": "工具调用已结束，请不要再调用任何工具。请直接根据以上已获取的全部工具结果，用清晰简洁的中文向用户汇报最终执行结果、关键输出/产物、关联任务状态与后续建议。"
+        }));
+        if let Ok(step) = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &[]).await {
+            total_tokens += step.total_tokens;
+            if !step.content.trim().is_empty() {
+                final_reply = step.content;
+            }
         }
     }
 
@@ -671,7 +1240,18 @@ async fn run_cloud_llm_reply(
     }
 
     if final_reply.trim().is_empty() {
-        final_reply = "已完成多轮工具调用，请查看下方工具执行摘要或运行日志。".to_string();
+        final_reply = ctx
+            .db
+            .lock()
+            .map(|conn| {
+                build_cloud_fallback_reply(
+                    &conn,
+                    &bundle.workspace_root,
+                    &discovered_task_ids,
+                    &tool_logs,
+                )
+            })
+            .unwrap_or_else(|_| "本次执行已完成，但未产生正文输出，请查看运行日志。".to_string());
     }
 
     if let Ok(conn) = ctx.db.lock() {
@@ -1144,5 +1724,98 @@ mod tests {
             ],
         );
         assert_eq!(custom.len(), 2);
+    }
+
+    #[test]
+    fn summarize_tool_call_output_produces_readable_chinese_summaries() {
+        let search_empty = summarize_tool_call_output(
+            "search_workspace_docs",
+            r#"{"hits":[],"query":"git develop","total":0}"#,
+            false,
+        );
+        assert!(search_empty.contains("未命中文档"));
+
+        let created = summarize_tool_call_output(
+            "create_subtask",
+            r#"{"taskId":"8f70322e-ecb6-48cf-90ea-32ff7f751234","title":"拉取 develop 分支"}"#,
+            false,
+        );
+        assert!(created.contains("拉取 develop 分支"));
+        assert!(created.contains("8f70322e"));
+
+        let dispatched = summarize_tool_call_output(
+            "dispatch_task",
+            r#"{"dispatched":true,"status":"running","toolKey":"codex_cli"}"#,
+            false,
+        );
+        assert!(dispatched.contains("codex_cli"));
+        assert!(dispatched.contains("执行中"));
+
+        let result_done = summarize_tool_call_output(
+            "get_task_result",
+            r#"{"status":"done","assignedTool":"codex_cli","artifacts":[{"relPath":"RESULT.md"}]}"#,
+            false,
+        );
+        assert!(result_done.contains("已完成"));
+        assert!(result_done.contains("产物 1 份"));
+
+        let failed = summarize_tool_call_output("dispatch_task", "该任务正在执行中", true);
+        assert!(failed.starts_with("失败："));
+    }
+
+    #[test]
+    fn build_cloud_fallback_reply_includes_task_result_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("fallback.db")).unwrap();
+        let mut task = db::Task::new(
+            "拉取 develop 最新代码".into(),
+            String::new(),
+            Some("codex_cli".into()),
+            false,
+            vec![],
+        );
+        task.status = "done".to_string();
+        task.progress = 100;
+        let out_dir = runner::output_dir_for(dir.path(), &task.id);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("RESULT.md"), "Already up to date.").unwrap();
+        task.output_dir = Some(out_dir.to_string_lossy().to_string());
+        db::insert_task(&conn, &task).unwrap();
+
+        let reply = build_cloud_fallback_reply(&conn, dir.path(), &[task.id.clone()], &[]);
+        assert!(reply.contains("拉取 develop 最新代码"));
+        assert!(reply.contains("已完成"));
+        assert!(reply.contains("Already up to date."));
+    }
+
+    #[test]
+    fn compact_old_tool_messages_only_trims_old_large_tool_outputs() {
+        let big = "x".repeat(1500);
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "ctx" }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": big.clone() }),
+            json!({ "role": "assistant", "content": "mid" }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": big.clone() }),
+        ];
+        compact_old_tool_messages(&mut msgs, 2);
+        let old_c = msgs[2]["content"].as_str().unwrap();
+        let recent_c = msgs[4]["content"].as_str().unwrap();
+        assert!(old_c.contains("历史工具输出已压缩"));
+        assert_eq!(recent_c.chars().count(), 1500);
+    }
+
+    #[test]
+    fn active_task_count_ignores_chat_placeholders() {
+        let mut map = HashMap::new();
+        map.insert(
+            "chat:reply-1".to_string(),
+            RunningProc::new(0, "cloud_llm".to_string(), runner::RunKind::Mcp),
+        );
+        map.insert(
+            "task-1".to_string(),
+            RunningProc::new(123, "codex_cli".to_string(), runner::RunKind::Cli),
+        );
+        assert_eq!(runner::active_task_count(&map), 1);
     }
 }

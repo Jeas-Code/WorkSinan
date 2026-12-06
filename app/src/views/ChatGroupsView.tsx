@@ -771,7 +771,8 @@ export default function ChatGroupsView({
               ) : (
                 messages.map((msg) => {
                   const isUser = msg.senderType === "user";
-                  const emp = !isUser ? employeeMap.get(msg.senderId) : undefined;
+                  const isSystem = msg.senderType === "system";
+                  const emp = !isUser && !isSystem ? employeeMap.get(msg.senderId) : undefined;
                   const isRunning = msg.status === "running" || msg.status === "streaming";
                   const chunks = liveLogs[msg.id] ?? [];
 
@@ -783,6 +784,16 @@ export default function ChatGroupsView({
                           <div className="mt-1.5 text-right text-[10px] text-indigo-200">
                             {msg.createdAt}
                           </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  if (isSystem) {
+                    return (
+                      <div key={msg.id} className="flex justify-center">
+                        <div className="max-w-[80%] rounded-full border border-slate-200 bg-white/90 px-3.5 py-1.5 text-center text-[11px] text-slate-500 shadow-sm">
+                          {msg.content}
                         </div>
                       </div>
                     );
@@ -827,12 +838,12 @@ export default function ChatGroupsView({
                           ) : null}
                         </div>
 
-                        <div className="rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-4 py-3 shadow-card">
+                        <div className="overflow-hidden rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-4 py-3 shadow-card">
                           {isRunning ? (
                             <div className="space-y-2">
                               <div className="flex items-center justify-between">
                                 <span className="text-xs text-slate-600">
-                                  正在读取上下文并执行本地任务…
+                                  正在处理你的请求…
                                 </span>
                                 <button
                                   type="button"
@@ -874,47 +885,38 @@ export default function ChatGroupsView({
                             </div>
                           ) : null}
 
-                          {/* 工具调用摘要与日志按钮 */}
-                          {!isRunning && (msg.toolCallsLog.length > 0 || msg.senderType === "employee") ? (
-                            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
-                              <div className="flex flex-wrap items-center gap-2">
-                                {msg.toolCallsLog.map((log, idx) => (
-                                  <span key={idx} className="truncate">
-                                    {log.tool} · {log.summary}
-                                  </span>
-                                ))}
-                              </div>
-                              <div className="flex items-center gap-1">
-                                {msg.status === "done" && msg.content.trim() ? (
-                                  <>
+                          {/* 底部快捷操作栏（隐藏原始工具调用 JSON，详情统一在运行日志查看） */}
+                          {!isRunning && msg.senderType === "employee" ? (
+                            <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
+                              {msg.status === "done" && msg.content.trim() ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openSaveKnowledgeModal(msg)}
+                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
+                                    title="将本条回复沉淀为知识库文档"
+                                  >
+                                    <BookPlus size={11} /> 沉淀知识库
+                                  </button>
+                                  {activeGroup.defaultWorkDir ? (
                                     <button
                                       type="button"
-                                      onClick={() => openSaveKnowledgeModal(msg)}
-                                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
-                                      title="将本条回复沉淀为知识库文档"
+                                      onClick={() => void handleSaveToProjectMemory(msg)}
+                                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-emerald-600"
+                                      title="将本条结论追加到项目 MEMORY.md"
                                     >
-                                      <BookPlus size={11} /> 沉淀知识库
+                                      <Brain size={11} /> 记入记忆卡
                                     </button>
-                                    {activeGroup.defaultWorkDir ? (
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleSaveToProjectMemory(msg)}
-                                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-emerald-600"
-                                        title="将本条结论追加到项目 MEMORY.md"
-                                      >
-                                        <Brain size={11} /> 记入记忆卡
-                                      </button>
-                                    ) : null}
-                                  </>
-                                ) : null}
-                                <button
-                                  type="button"
-                                  onClick={() => void openMessageLog(msg)}
-                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
-                                >
-                                  <Terminal size={11} /> 运行日志
-                                </button>
-                              </div>
+                                  ) : null}
+                                </>
+                              ) : null}
+                              <button
+                                type="button"
+                                onClick={() => void openMessageLog(msg)}
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
+                              >
+                                <Terminal size={11} /> 运行日志
+                              </button>
                             </div>
                           ) : null}
                         </div>

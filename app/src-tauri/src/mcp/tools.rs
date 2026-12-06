@@ -675,6 +675,24 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
         })
         .unwrap_or_default();
     let tags = db::normalize_tags(&raw_tags)?;
+    let employee_id = arguments
+        .get("employee_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let source_group_id = arguments
+        .get("source_group_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let source_message_id = arguments
+        .get("source_message_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     let mut task = db::Task::new(
         title.clone(),
@@ -690,6 +708,9 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
     task.auto_approve = auto_approve;
     task.max_retries = max_retries;
     task.tags = tags;
+    task.employee_id = employee_id;
+    task.source_group_id = source_group_id;
+    task.source_message_id = source_message_id;
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     db::insert_task(&conn, &task)?;
@@ -892,7 +913,7 @@ async fn dispatch_task_impl(state: &Arc<McpShared>, arguments: &Value) -> Result
         if map.contains_key(&task_id) {
             return Err("该任务已在执行中".to_string());
         }
-        if map.len() >= max_concurrency {
+        if runner::active_task_count(&map) >= max_concurrency {
             return Err(format!(
                 "当前并发已达上限（{}），请等待运行中任务完成后再派发",
                 max_concurrency

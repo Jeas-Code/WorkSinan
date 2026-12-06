@@ -207,7 +207,10 @@ pub fn start_scheduler(
                     }
                 }
 
-                let active = running.lock().map(|m| m.len()).unwrap_or(max_concurrency);
+                let active = running
+                    .lock()
+                    .map(|m| runner::active_task_count(&m))
+                    .unwrap_or(max_concurrency);
                 let mut slots = max_concurrency.saturating_sub(active);
                 let mut dispatched = 0usize;
                 for (task, resolved_tool_key) in candidates {

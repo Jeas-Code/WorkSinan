@@ -1,12 +1,12 @@
 #!/bin/bash
 # ============================================================
-# WorkSinan macOS 一键启动 / 打包脚本（与 Windows start.bat 行为一致）
+# WorkSinan macOS 一键启动 / 打包脚本
 #
 # 用法：
 #   1. 双击本文件，或终端执行 ./start.command
-#      -> 智能快速启动：已有合法产物则直接启动；未构建或缺少前端资源时自动打包
+#      -> 每次都结束旧进程、重新 tauri build 打包、覆盖安装并启动最新应用
 #   2. 终端执行 ./start.command --rebuild（或 -r / /rebuild）
-#      -> 强制结束旧进程、重新 tauri build 打包、覆盖安装到 /Applications 并启动
+#      -> 与无参数行为相同，保留参数以兼容旧用法
 #
 # 说明：WorkSinan 是 Tauri v2 应用，必须用 "tauri build" 打包，
 #       它会先构建前端（dist/）再把资源嵌进二进制。
@@ -19,7 +19,6 @@ APP_DIR="$ROOT/app"
 APP_PATH="$APP_DIR/src-tauri/target/release/bundle/macos/WorkSinan.app"
 BIN_BUILD="$APP_PATH/Contents/MacOS/worksinan"
 INSTALL_PATH="/Applications/WorkSinan.app"
-BIN_INSTALL="$INSTALL_PATH/Contents/MacOS/worksinan"
 LOG="$ROOT/logs/build.log"
 
 # 双击启动时 PATH 很短，补上 rustup 与 Homebrew 的常见路径
@@ -42,43 +41,19 @@ has_embedded_frontend() {
   [ -f "$target_bin" ] && grep -Eaq 'assets/index-[A-Za-z0-9_-]+\.js' "$target_bin"
 }
 
-FORCE_REBUILD=0
 case "${1:-}" in
   --rebuild|-r|/rebuild|/REBUILD)
-    FORCE_REBUILD=1
     ;;
   "")
     ;;
   *)
-    fail "未知参数：$1（支持：无参数智能启动，或 --rebuild / -r 强制重建）"
+    fail "未知参数：$1（支持：无参数启动，或 --rebuild / -r / /rebuild）"
     ;;
 esac
 
-# ---------- 默认模式：已有合法产物时快速启动 ----------
-if [ "$FORCE_REBUILD" -eq 0 ]; then
-  LAUNCH_PATH=""
-  if has_embedded_frontend "$BIN_INSTALL"; then
-    LAUNCH_PATH="$INSTALL_PATH"
-  elif has_embedded_frontend "$BIN_BUILD"; then
-    LAUNCH_PATH="$APP_PATH"
-  fi
-
-  if [ -n "$LAUNCH_PATH" ]; then
-    echo "== WorkSinan macOS 快速启动 =="
-    echo "[1/2] 已校验前端资源已嵌入：$LAUNCH_PATH"
-    echo "[2/2] 启动 WorkSinan..."
-    open "$LAUNCH_PATH" || fail "启动失败，可手动打开：$LAUNCH_PATH"
-    echo "完成。如需重新编译最新代码，请执行：./start.command --rebuild"
-    exit 0
-  fi
-
-  echo "== WorkSinan macOS 首次构建并启动 =="
-  echo "未检测到包含前端资源的已构建应用，自动进入打包流程..."
-  echo ""
-else
-  echo "== WorkSinan macOS 重新打包并启动 =="
-  echo ""
-fi
+echo "== WorkSinan macOS 重新打包并启动最新应用 =="
+echo "每次启动都会重新构建前端与 Rust，确保不会打开旧版本。"
+echo ""
 
 # ---------- 1/5 依赖检查 ----------
 echo "[1/5] 检查构建依赖..."

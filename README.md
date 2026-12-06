@@ -111,14 +111,14 @@ npm run tauri build
 
 ### 一键打包并启动
 
-仓库根目录为两个平台各提供了一个一键脚本，两端行为保持一致：**无参数默认智能快速启动**（若已有包含前端资源的合法产物则秒开；若尚未构建或缺失前端资源则自动进入打包流程），需要编译最新代码时传 `--rebuild`（或 `-r`，Windows 同时兼容 `/rebuild`）。**不要用 `cargo build --release` 代替打包**——那样只编译 Rust，程序里没有前端资源，窗口会显示 `ERR_CONNECTION_REFUSED` 或白屏。
+仓库根目录为两个平台各提供了一个一键脚本。Windows 的 `start.bat` 与 macOS 的 `start.command` 无参数启动都会每次重新编译打包并打开最新应用，避免复用旧产物。`--rebuild`（或 `-r`，Windows 同时兼容 `/rebuild`）作为兼容参数保留。**不要用 `cargo build --release` 代替打包**——那样只编译 Rust，程序里没有前端资源，窗口会显示 `ERR_CONNECTION_REFUSED` 或白屏。
 
 | 平台 | 入口 | 行为 |
 | --- | --- | --- |
-| Windows | 双击 `start.bat`，或执行 `start.bat --rebuild`（兼容 `/rebuild`） | 默认校验 `release/worksinan.exe` 已嵌入 `assets/index-*.js` 后直接启动；缺失或指定重建时依次检查 `node`/`cargo` 与 `node_modules`、结束旧实例、执行 `npx tauri build --no-bundle` 并写入 `logs/build.log`、校验嵌入结果后启动 |
-| macOS | 双击 `start.command`，或执行 `./start.command --rebuild` | 默认优先校验 `/Applications/WorkSinan.app`（其次构建目录）已嵌入 `assets/index-*.js` 后直接 `open` 启动；缺失或指定重建时依次检查依赖与 `node_modules`、结束旧实例、执行 `npx tauri build --bundles app` 并写入 `logs/build.log`、校验后原子覆盖安装到 `/Applications`（失败时保留旧版并退回构建目录启动）再拉起 |
+| Windows | 双击 `start.bat`，或执行 `start.bat --rebuild`（兼容 `/rebuild`） | 每次依次检查 `node`/`cargo` 与 `node_modules`、结束旧实例、执行 `npx tauri build --no-bundle` 并写入 `logs/build.log`、校验嵌入结果后启动最新的 `release/worksinan.exe` |
+| macOS | 双击 `start.command`，或执行 `./start.command --rebuild` | 每次依次检查依赖与 `node_modules`、结束旧实例、执行 `npx tauri build --bundles app` 并写入 `logs/build.log`、校验后原子覆盖安装到 `/Applications`（失败时保留旧版并退回构建目录启动）再拉起最新应用 |
 
-Windows 重建使用 `--no-bundle`，只更新 release 目录下的 exe，不生成安装包；macOS 重建生成 `.app` 并原子覆盖 `/Applications/WorkSinan.app`，构建失败时保留旧版本方便继续使用。macOS 首次双击若提示无法打开，右键选择「打开」或先执行 `chmod +x start.command`。需要生成 Windows `.msi`/`.exe` 或 macOS `.dmg` 安装包时执行 `npm run tauri build`。
+Windows 使用 `--no-bundle`，只更新 release 目录下的 exe，不生成安装包。macOS 生成 `.app` 并原子覆盖 `/Applications/WorkSinan.app`，构建失败时保留旧版本方便继续使用。两个脚本每次启动都会重新构建最新代码。macOS 首次双击若提示无法打开，右键选择「打开」或先执行 `chmod +x start.command`。需要生成 Windows `.msi`/`.exe` 或 macOS `.dmg` 安装包时执行 `npm run tauri build`。
 
 Windows 安装器默认使用简体中文（WiX `zh-CN`、NSIS `SimpChinese`），配置见 `app/src-tauri/tauri.conf.json` 的 `bundle.windows`。正式分发前建议配置 Windows 代码签名证书（`tauri.conf.json` 的 `bundle.windows.certificateThumbprint` + `digestAlgorithm`，或 CI 中注入对应证书环境变量），否则 SmartScreen 会提示未知发布者；仓库中不保存任何证书。
 

@@ -3,13 +3,13 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================
-REM WorkSinan Windows 一键启动 / 打包脚本（与 macOS start.command 行为一致）
+REM WorkSinan Windows 一键启动 / 打包脚本
 REM
 REM 用法：
 REM   1. 双击本文件，或终端执行 start.bat
-REM      -> 智能快速启动：已有合法产物则直接启动；未构建或缺少前端资源时自动打包
+REM      -> 每次都结束旧进程、重新 tauri build 打包、校验前端嵌入并启动最新应用
 REM   2. 终端执行 start.bat --rebuild（或 -r / /rebuild）
-REM      -> 强制结束旧进程、重新 tauri build 打包、校验前端嵌入并启动
+REM      -> 与无参数行为相同，保留参数以兼容旧用法
 REM
 REM 说明：WorkSinan 是 Tauri v2 应用，必须用 "tauri build" 打包，
 REM       它会先构建前端（dist/）再把资源嵌进 exe。
@@ -23,41 +23,16 @@ set "EXE=%APP_DIR%\src-tauri\target\release\worksinan.exe"
 set "LOG_DIR=%ROOT%logs"
 set "LOG=%LOG_DIR%\build.log"
 
-set "FORCE_REBUILD=0"
-if /i "%~1"=="--rebuild" set "FORCE_REBUILD=1"
-if /i "%~1"=="-r" set "FORCE_REBUILD=1"
-if /i "%~1"=="/rebuild" set "FORCE_REBUILD=1"
-
-if "%FORCE_REBUILD%"=="0" if not "%~1"=="" (
+if not "%~1"=="" if /i not "%~1"=="--rebuild" if /i not "%~1"=="-r" if /i not "%~1"=="/rebuild" (
     echo.
-    echo [错误] 未知参数：%~1（支持：无参数智能启动，或 --rebuild / -r / /rebuild 强制重建）
+    echo [错误] 未知参数：%~1（支持：无参数启动，或 --rebuild / -r / /rebuild）
     echo.
     pause
     exit /b 1
 )
 
-if "%FORCE_REBUILD%"=="1" (
-    echo == WorkSinan Windows 重新打包并启动 ==
-    echo.
-    goto do_build
-)
-
-REM ---------- 默认模式：已有合法产物时快速启动 ----------
-if exist "%EXE%" (
-    powershell -NoProfile -Command "$s=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('%EXE%')); if($s -match 'assets/index-[A-Za-z0-9_-]+\.js'){ exit 0 } else { exit 1 }"
-    REM 括号块内的 %errorlevel% 会在解析阶段展开，必须用 errorlevel 语法在运行时判断
-    if not errorlevel 1 (
-        echo == WorkSinan Windows 快速启动 ==
-        echo [1/2] 已校验前端资源已嵌入：%EXE%
-        echo [2/2] 启动 WorkSinan...
-        start "" "%EXE%"
-        echo 完成。如需重新编译最新代码，请执行：start.bat --rebuild
-        exit /b 0
-    )
-)
-
-echo == WorkSinan Windows 首次构建并启动 ==
-echo 未检测到包含前端资源的已构建程序，自动进入打包流程...
+echo == WorkSinan Windows 重新打包并启动最新应用 ==
+echo 每次启动都会重新构建前端与 Rust，确保不会打开旧版本。
 echo.
 
 REM ---------- 重新构建并启动 ----------

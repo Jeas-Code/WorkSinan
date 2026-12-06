@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { Clock, Loader2, Play, Plus, Trash2 } from "lucide-react";
+import { Bot, Clock, GitBranch, Loader2, Play, Plus, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useTauriEvent } from "../../lib/useTauriEvent";
 import { useConfirm } from "../../lib/confirm";
 import type {
   Bootstrap,
+  DigitalEmployee,
   DocumentItem,
+  PlaybookItem,
   ToastTone,
   TriggerInput,
   TriggerItem,
@@ -32,13 +34,17 @@ export function TriggersSection({
   const confirm = useConfirm();
   const [triggers, setTriggers] = useState<TriggerItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([]);
+  const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [busyId, setBusyId] = useState("");
 
   const [name, setName] = useState("");
-  const [scheduleKind, setScheduleKind] = useState<"daily" | "interval">("daily");
+  const [scheduleKind, setScheduleKind] = useState<"daily" | "weekly" | "interval">("daily");
   const [scheduleValue, setScheduleValue] = useState("09:00");
+  const [playbookId, setPlaybookId] = useState("");
+  const [employeeId, setEmployeeId] = useState("");
   const [taskTitle, setTaskTitle] = useState("");
   const [taskDescription, setTaskDescription] = useState("");
   const [assignedTool, setAssignedTool] = useState("");
@@ -65,6 +71,14 @@ export function TriggersSection({
       .listDocuments()
       .then(setDocuments)
       .catch(() => setDocuments([]));
+    api
+      .listPlaybooks()
+      .then(setPlaybooks)
+      .catch(() => setPlaybooks([]));
+    api
+      .listEmployees(true)
+      .then(setEmployees)
+      .catch(() => setEmployees([]));
   }, [loadTriggers]);
 
   useTauriEvent("triggers-changed", () => void loadTriggers());
@@ -73,6 +87,8 @@ export function TriggersSection({
     setName("");
     setScheduleKind("daily");
     setScheduleValue("09:00");
+    setPlaybookId("");
+    setEmployeeId("");
     setTaskTitle("");
     setTaskDescription("");
     setAssignedTool("");
@@ -106,6 +122,8 @@ export function TriggersSection({
         priority: 0,
         tags: ["定时任务"],
         contextDocIds: selectedDocs,
+        playbookId: playbookId || null,
+        employeeId: !playbookId && employeeId ? employeeId : null,
       };
       await api.createTrigger(input);
       notify("定时触发器已创建", "success");
@@ -122,10 +140,16 @@ export function TriggersSection({
   const toggleEnabled = async (item: TriggerItem, next: boolean) => {
     setBusyId(item.id);
     try {
+      const kind: "daily" | "weekly" | "interval" =
+        item.scheduleKind === "interval"
+          ? "interval"
+          : item.scheduleKind === "weekly"
+            ? "weekly"
+            : "daily";
       await api.updateTrigger(item.id, {
         name: item.name,
         enabled: next,
-        scheduleKind: item.scheduleKind === "interval" ? "interval" : "daily",
+        scheduleKind: kind,
         scheduleValue: item.scheduleValue,
         taskTitle: item.taskTitle,
         taskDescription: item.taskDescription,
@@ -138,6 +162,8 @@ export function TriggersSection({
         priority: item.priority,
         tags: item.tags,
         contextDocIds: item.contextDocIds ?? [],
+        playbookId: item.playbookId ?? null,
+        employeeId: item.employeeId ?? null,
       });
       await loadTriggers();
     } catch (error) {
@@ -186,7 +212,7 @@ export function TriggersSection({
     <>
       <SectionCard
         title="定时触发器（周期自动建单）"
-        description="按每日固定时刻或间隔分钟数自动生成待办并交由主动巡检执行，标题与描述支持 {date} 占位符"
+        description="按每日、每周/工作日或间隔分钟数自动生成待办（可指派数字员工或拉起 Playbook 流水线），标题与描述支持 {date} 占位符"
         actions={
           <PrimaryButton
             onClick={() => {
@@ -222,8 +248,21 @@ export function TriggersSection({
                     <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
                       {item.scheduleKind === "daily"
                         ? `每日 ${item.scheduleValue}`
-                        : `每 ${item.scheduleValue} 分钟`}
+                        : item.scheduleKind === "weekly"
+                          ? `每周 ${item.scheduleValue}`
+                          : `每 ${item.scheduleValue} 分钟`}
                     </span>
+                    {item.playbookId ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-violet-50 px-1.5 py-0.5 text-[10px] text-violet-700">
+                        <GitBranch size={10} />
+                        流水线：{playbooks.find((p) => p.id === item.playbookId)?.name ?? item.playbookId}
+                      </span>
+                    ) : item.employeeId ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-700">
+                        <Bot size={10} />
+                        @{employees.find((e) => e.id === item.employeeId)?.handle ?? item.employeeId}
+                      </span>
+                    ) : null}
                     {item.autoRun ? (
                       <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] text-teal-700">
                         自动执行
@@ -300,42 +339,97 @@ export function TriggersSection({
               <select
                 value={scheduleKind}
                 onChange={(e) => {
-                  const next = e.target.value === "interval" ? "interval" : "daily";
+                  const val = e.target.value;
+                  const next: "daily" | "weekly" | "interval" =
+                    val === "interval" ? "interval" : val === "weekly" ? "weekly" : "daily";
                   setScheduleKind(next);
-                  setScheduleValue(next === "daily" ? "09:00" : "60");
+                  setScheduleValue(
+                    next === "daily" ? "09:00" : next === "weekly" ? "workdays 09:00" : "60",
+                  );
                 }}
                 className={inputClass}
               >
                 <option value="daily">每日固定时间（HH:MM）</option>
+                <option value="weekly">每周指定星期（如 workdays 09:00 或 1,3,5 18:00）</option>
                 <option value="interval">固定间隔（分钟）</option>
               </select>
             </Field>
-            <Field label={scheduleKind === "daily" ? "触发时刻（HH:MM）" : "间隔分钟数（最小 5）"}>
+            <Field
+              label={
+                scheduleKind === "daily"
+                  ? "触发时刻（HH:MM）"
+                  : scheduleKind === "weekly"
+                    ? "星期与时刻（1-7 / workdays / weekends）"
+                    : "间隔分钟数（最小 5）"
+              }
+            >
               <input
                 value={scheduleValue}
                 onChange={(e) => setScheduleValue(e.target.value)}
-                placeholder={scheduleKind === "daily" ? "18:30" : "120"}
+                placeholder={
+                  scheduleKind === "daily"
+                    ? "18:30"
+                    : scheduleKind === "weekly"
+                      ? "workdays 09:00 或 1,3,5 18:00"
+                      : "120"
+                }
                 className={inputClass}
               />
             </Field>
           </div>
-          <Field label="生成的任务标题">
+          <Field label="触发执行模式（可选绑定 Playbook 流水线）">
+            <select
+              value={playbookId}
+              onChange={(e) => setPlaybookId(e.target.value)}
+              className={inputClass}
+            >
+              <option value="">生成单个待办任务（默认）</option>
+              {playbooks.map((pb) => (
+                <option key={pb.id} value={pb.id}>
+                  拉起流水线：{pb.name}（{pb.steps.length} 步）
+                </option>
+              ))}
+            </select>
+          </Field>
+          {!playbookId && employees.length > 0 ? (
+            <Field label="指派数字员工（可选，将继承其人设、工具与默认目录）">
+              <select
+                value={employeeId}
+                onChange={(e) => setEmployeeId(e.target.value)}
+                className={inputClass}
+              >
+                <option value="">不指派数字员工</option>
+                {employees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.name}（@{emp.handle} · {emp.role || "数字员工"}）
+                  </option>
+                ))}
+              </select>
+            </Field>
+          ) : null}
+          <Field label={playbookId ? "流水线主题 / 目标（支持 {date}）" : "生成的任务标题"}>
             <input
               value={taskTitle}
               onChange={(e) => setTaskTitle(e.target.value)}
-              placeholder="例如：汇总 {date} Git 提交与会议待办并输出日报"
+              placeholder={
+                playbookId
+                  ? "例如：{date} 项目进展与代码巡检"
+                  : "例如：汇总 {date} Git 提交与会议待办并输出日报"
+              }
               className={inputClass}
             />
           </Field>
-          <Field label="任务描述（可选）">
-            <textarea
-              value={taskDescription}
-              onChange={(e) => setTaskDescription(e.target.value)}
-              rows={3}
-              placeholder="描述 AI 需要执行的检查项与交付产物格式…"
-              className={textareaClass}
-            />
-          </Field>
+          {!playbookId ? (
+            <Field label="任务描述（可选）">
+              <textarea
+                value={taskDescription}
+                onChange={(e) => setTaskDescription(e.target.value)}
+                rows={3}
+                placeholder="描述 AI 需要执行的检查项与交付产物格式…"
+                className={textareaClass}
+              />
+            </Field>
+          ) : null}
           <div className="grid grid-cols-2 gap-3">
             <Field label="指定 CLI 工具（留空则自动路由）">
               <select

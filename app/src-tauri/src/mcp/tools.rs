@@ -94,7 +94,7 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
-        "search_workspace_docs" => match search_workspace_docs_impl(state, arguments) {
+        "search_workspace_docs" => match search_workspace_docs_impl(state, arguments).await {
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
         },
@@ -281,7 +281,10 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
     }
 }
 
-fn search_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+async fn search_workspace_docs_impl(
+    state: &Arc<McpShared>,
+    arguments: &Value,
+) -> Result<Value, String> {
     let query = arguments
         .get("query")
         .and_then(|v| v.as_str())
@@ -321,18 +324,23 @@ fn search_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Resu
         .unwrap_or(10)
         .clamp(1, 30) as usize;
 
+    let root = workspace_root(state)?;
+    let query_embedding = crate::advisor::try_embed_query(&root, query).await;
+    let used_hybrid = query_embedding.is_some();
+
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    let hits = db::search_documents_with_options(
-        &conn,
-        query,
-        &db::DocumentSearchOptions {
-            doc_type,
-            tag,
-            updated_after,
-            updated_before,
-            limit: Some(limit),
-        },
-    )?;
+    let opts = db::DocumentSearchOptions {
+        doc_type,
+        tag,
+        updated_after,
+        updated_before,
+        limit: Some(limit),
+    };
+    let hits = if let Some((ref model, ref vec)) = query_embedding {
+        db::hybrid_search_documents_with_options(&conn, query, Some(vec.as_slice()), model, &opts)?
+    } else {
+        db::search_documents_with_options(&conn, query, &opts)?
+    };
     let items: Vec<Value> = hits
         .into_iter()
         .map(|hit| {
@@ -349,6 +357,7 @@ fn search_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Resu
         .collect();
     Ok(json!({
         "query": query,
+        "searchMode": if used_hybrid { "hybrid" } else { "fts5" },
         "total": items.len(),
         "hits": items
     }))
@@ -402,6 +411,7 @@ fn claim_task_impl(state: &Arc<McpShared>, root: &Path, task_id: &str) -> Result
                 tool_key: "mcp".to_string(),
                 aborted: false,
                 kind: runner::RunKind::Mcp,
+                work_dir: task.work_dir.clone(),
                 token: slot_token,
             },
         );
@@ -769,6 +779,7 @@ fn write_workspace_doc_impl(
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     let _ = workspace::sync_documents(&conn, root)?;
     drop(conn);
+    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root.to_path_buf());
 
     state
         .sink
@@ -973,18 +984,28 @@ async fn dispatch_task_impl(state: &Arc<McpShared>, arguments: &Value) -> Result
                 }
                 key
             }
-            None => crate::config::ordered_tool_keys(&bundle.tools.tools)
-                .into_iter()
-                .find(|key| {
-                    bundle
-                        .tools
-                        .tools
-                        .get(key)
-                        .filter(|tool| tool.mode == "cli")
-                        .and_then(|tool| db::evaluate_quota(&conn, key, tool).ok())
-                        .is_some_and(|q| q.level != "exceeded")
-                })
-                .ok_or_else(|| "未指定工具，且当前没有额度可用的 CLI 工具".to_string())?,
+            None => {
+                let ordered_cli_tools: Vec<(String, crate::config::ToolDef)> =
+                    crate::config::ordered_tool_keys(&bundle.tools.tools)
+                        .into_iter()
+                        .filter_map(|key| {
+                            bundle
+                                .tools
+                                .tools
+                                .get(&key)
+                                .filter(|tool| tool.mode == "cli")
+                                .map(|tool| (key, tool.clone()))
+                        })
+                        .collect();
+                crate::advisor::recommend_tool_for_task(
+                    &conn,
+                    &ordered_cli_tools,
+                    task.work_dir.as_deref(),
+                    &task.tags,
+                )
+                .map(|rec| rec.tool_key)
+                .ok_or_else(|| "未指定工具，且当前没有额度可用的 CLI 工具".to_string())?
+            }
         };
         (task.title, chosen)
     };
@@ -1181,6 +1202,7 @@ fn import_workspace_docs_impl(
     };
 
     if !result.imported.is_empty() {
+        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root.to_path_buf());
         let label = if doc_type == "meeting" {
             "会议中心"
         } else {
@@ -1673,8 +1695,8 @@ mod tests {
         assert_eq!(value["status"], "failed");
     }
 
-    #[test]
-    fn search_workspace_docs_supports_filters_and_limit() {
+    #[tokio::test]
+    async fn search_workspace_docs_supports_filters_and_limit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         config::ensure_layout(root).expect("创建工作区");
@@ -1716,7 +1738,11 @@ mod tests {
             .unwrap();
         }
 
-        assert!(search_workspace_docs_impl(&state, &json!({ "query": "  " })).is_err());
+        assert!(
+            search_workspace_docs_impl(&state, &json!({ "query": "  " }))
+                .await
+                .is_err()
+        );
 
         let filtered = search_workspace_docs_impl(
             &state,
@@ -1729,11 +1755,13 @@ mod tests {
                 "limit": 5
             }),
         )
+        .await
         .expect("带过滤条件的 MCP 检索应成功");
         assert_eq!(filtered["total"], 1);
         assert_eq!(filtered["hits"][0]["relPath"], "meetings/2026-12-04.md");
 
         let limited = search_workspace_docs_impl(&state, &json!({ "query": "对账", "limit": 2 }))
+            .await
             .expect("limit 裁剪应生效");
         assert_eq!(limited["total"], 2);
     }

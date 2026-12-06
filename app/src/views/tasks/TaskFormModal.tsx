@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
 } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { Loader2, Paperclip, Play, Sparkles } from "lucide-react";
+import { Check, Loader2, Paperclip, Play, Search, Sparkles, X } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   Attachment,
@@ -81,7 +81,9 @@ export function TaskFormModal({
   const [verifyCmd, setVerifyCmd] = useState("");
   const [autoApprove, setAutoApprove] = useState(false);
   const [maxRetries, setMaxRetries] = useState(0);
-  const [dependsOnText, setDependsOnText] = useState("");
+  const [dependsOnIds, setDependsOnIds] = useState<string[]>([]);
+  const [depQuery, setDepQuery] = useState("");
+  const [candidateTasks, setCandidateTasks] = useState<TaskItem[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState<"create" | "dispatch" | "">("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -102,6 +104,17 @@ export function TaskFormModal({
       .catch(() => {
         if (!cancelled) setEmployees([]);
       });
+    api
+      .listTasks({ limit: 80 })
+      .then((page) => {
+        if (!cancelled) {
+          setCandidateTasks(page.items.filter((item) => item.id !== task?.id));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCandidateTasks([]);
+      });
+    setDepQuery("");
     if (task) {
       setTitle(task.title);
       setDescription(task.description);
@@ -115,7 +128,7 @@ export function TaskFormModal({
       setVerifyCmd(task.verifyCmd ?? "");
       setAutoApprove(task.autoApprove ?? false);
       setMaxRetries(task.maxRetries ?? 0);
-      setDependsOnText((task.dependsOn ?? []).join(", "));
+      setDependsOnIds(task.dependsOn ?? []);
       setShowAdvanced(
         Boolean(
           (task.priority ?? 0) > 0 ||
@@ -139,7 +152,7 @@ export function TaskFormModal({
       setVerifyCmd("");
       setAutoApprove(false);
       setMaxRetries(0);
-      setDependsOnText("");
+      setDependsOnIds([]);
       setShowAdvanced(false);
       setAttachments([]);
     }
@@ -296,6 +309,15 @@ export function TaskFormModal({
     setPendingAttachments([]);
   };
 
+  const filteredCandidates = useMemo(() => {
+    const q = depQuery.trim().toLowerCase();
+    if (!q) return candidateTasks;
+    return candidateTasks.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) || item.id.toLowerCase().includes(q),
+    );
+  }, [candidateTasks, depQuery]);
+
   const submit = async (dispatchNow: boolean) => {
     if (!title.trim()) {
       notify("请填写任务标题", "error");
@@ -308,10 +330,6 @@ export function TaskFormModal({
     if (workDir.trim()) rememberWorkDir(workDir);
     setSubmitting(dispatchNow ? "dispatch" : "create");
     try {
-      const dependsOn = dependsOnText
-        .split(/[\s,，]+/)
-        .map((item) => item.trim())
-        .filter(Boolean);
       const input: NewTaskInput = {
         title: title.trim(),
         description: description.trim(),
@@ -321,7 +339,7 @@ export function TaskFormModal({
         tags: selectedTags,
         workDir: workDir.trim() || null,
         priority,
-        dependsOn,
+        dependsOn: dependsOnIds,
         verifyCmd: verifyCmd.trim() || null,
         autoApprove,
         maxRetries,
@@ -642,13 +660,94 @@ export function TaskFormModal({
                   className={inputClass}
                 />
               </Field>
-              <Field label="前置依赖任务 ID（可选，多个用逗号分隔；前置全部完成后自动派发并注入结论）">
-                <input
-                  value={dependsOnText}
-                  onChange={(event) => setDependsOnText(event.target.value)}
-                  placeholder="粘贴前置任务的完整 ID"
-                  className={inputClass}
-                />
+              <Field label="前置依赖任务（可选；所选任务全部完成后自动派发并注入其结论）">
+                <div className="space-y-2">
+                  {dependsOnIds.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {dependsOnIds.map((depId) => {
+                        const matched = candidateTasks.find((t) => t.id === depId);
+                        return (
+                          <span
+                            key={depId}
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200"
+                          >
+                            <span className="max-w-[240px] truncate">
+                              {matched ? matched.title : depId}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDependsOnIds((prev) => prev.filter((id) => id !== depId))
+                              }
+                              className="rounded hover:bg-indigo-100"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  <div className="relative">
+                    <Search
+                      size={12}
+                      className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"
+                    />
+                    <input
+                      value={depQuery}
+                      onChange={(event) => setDepQuery(event.target.value)}
+                      placeholder="搜索已有任务标题或输入任务 ID…"
+                      className={cn(inputClass, "pl-7 text-xs")}
+                    />
+                  </div>
+                  <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1.5">
+                    {filteredCandidates.length === 0 ? (
+                      <p className="px-2 py-1.5 text-[11px] text-slate-400">
+                        没有匹配的可选前置任务
+                      </p>
+                    ) : (
+                      filteredCandidates.map((item) => {
+                        const checked = dependsOnIds.includes(item.id);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() =>
+                              setDependsOnIds((prev) =>
+                                prev.includes(item.id)
+                                  ? prev.filter((id) => id !== item.id)
+                                  : [...prev, item.id],
+                              )
+                            }
+                            className={cn(
+                              "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11.5px] transition",
+                              checked
+                                ? "bg-indigo-50 text-indigo-800"
+                                : "text-slate-700 hover:bg-slate-50",
+                            )}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border",
+                                  checked
+                                    ? "border-indigo-600 bg-indigo-600 text-white"
+                                    : "border-slate-300 bg-white",
+                                )}
+                              >
+                                {checked ? <Check size={10} /> : null}
+                              </span>
+                              <span className="truncate">{item.title}</span>
+                            </span>
+                            <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                              {item.status}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
               </Field>
               <Toggle
                 checked={autoApprove}

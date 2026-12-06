@@ -378,12 +378,31 @@ pub(crate) fn build_context_content(
     out
 }
 
-/// 基于任务标题、标签与描述关键词，自动通过 FTS5 召回高相关知识库/会议文档（排除已手动关联的文档）
-pub(crate) fn load_auto_recalled_docs(
+/// 构造任务自动召回所用的语义查询文本（组合标题、标签与描述首段）
+pub(crate) fn recall_query_for_task(task: &Task) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let title = task.title.trim();
+    if !title.is_empty() {
+        parts.push(title.to_string());
+    }
+    if !task.tags.is_empty() {
+        parts.push(task.tags.join(" "));
+    }
+    let desc = task.description.trim();
+    if !desc.is_empty() {
+        let excerpt: String = desc.chars().take(240).collect();
+        parts.push(excerpt);
+    }
+    parts.join(" ")
+}
+
+/// 基于任务标题、标签与描述关键词，自动通过「FTS5 + 可选语义向量混合检索」召回高相关知识库/会议文档（排除已手动关联的文档）
+pub(crate) fn load_auto_recalled_docs_with_embedding(
     conn: &Connection,
     root: &Path,
     task: &Task,
     limit: usize,
+    query_embedding: Option<(&str, &[f32])>,
 ) -> Vec<(String, String, String)> {
     if limit == 0 {
         return Vec::new();
@@ -420,12 +439,33 @@ pub(crate) fn load_auto_recalled_docs(
         limit: Some(limit + existing.len() + 2),
         ..Default::default()
     };
-    for query in queries {
+    for (idx, query) in queries.into_iter().enumerate() {
         if recalled.len() >= limit {
             break;
         }
-        let Ok(hits) = db::search_documents_with_options(conn, &query, &opts) else {
-            continue;
+        let hits = if idx == 0 {
+            if let Some((model, qvec)) = query_embedding {
+                match db::hybrid_search_documents_with_options(
+                    conn,
+                    &query,
+                    Some(qvec),
+                    model,
+                    &opts,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                }
+            } else {
+                match db::search_documents_with_options(conn, &query, &opts) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                }
+            }
+        } else {
+            match db::search_documents_with_options(conn, &query, &opts) {
+                Ok(h) => h,
+                Err(_) => continue,
+            }
         };
         for hit in hits {
             if recalled.len() >= limit {
@@ -449,6 +489,111 @@ pub(crate) fn load_auto_recalled_docs(
         }
     }
     recalled
+}
+
+/// 召回与当前任务同目录、同标签或标题高度相关的历史已完成任务（`done`）成功交付摘要，
+/// 作为 Case-Based Few-Shot 经验注入上下文，让 AI 越做越熟。
+pub(crate) fn load_similar_completed_tasks(
+    conn: &Connection,
+    root: &Path,
+    task: &Task,
+    limit: usize,
+) -> Vec<(String, String)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(page) = db::search_tasks(conn, None, Some("closed"), None, 60, 0) else {
+        return Vec::new();
+    };
+    let dep_set: std::collections::HashSet<&str> =
+        task.depends_on.iter().map(String::as_str).collect();
+    let target_wd = task
+        .work_dir
+        .as_deref()
+        .map(super::normalize_work_dir_key)
+        .filter(|s| !s.is_empty());
+    let target_tags: std::collections::HashSet<String> = task
+        .tags
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let title_tokens: Vec<String> = task
+        .title
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '，' | '。'
+                        | '：'
+                        | ':'
+                        | '/'
+                        | '-'
+                        | '（'
+                        | '）'
+                        | '('
+                        | ')'
+                        | '、'
+                        | '['
+                        | ']'
+                )
+        })
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.chars().count() >= 2)
+        .collect();
+
+    let mut scored: Vec<(i64, String, String, String)> = Vec::new();
+    for cand in page.items {
+        if cand.id == task.id || dep_set.contains(cand.id.as_str()) {
+            continue;
+        }
+        let mut score = 0i64;
+        if let (Some(ref twd), Some(ref cwd)) = (&target_wd, &cand.work_dir) {
+            if super::normalize_work_dir_key(cwd) == *twd {
+                score += 20;
+            }
+        }
+        if !target_tags.is_empty() {
+            for tag in &cand.tags {
+                if target_tags.contains(&tag.trim().to_lowercase()) {
+                    score += 10;
+                }
+            }
+        }
+        let cand_title_lower = cand.title.to_lowercase();
+        for tok in &title_tokens {
+            if cand_title_lower.contains(tok) {
+                score += 8;
+            }
+        }
+        if score < 15 {
+            continue;
+        }
+        let cand_dir = cand
+            .output_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| output_dir_for(root, &cand.id));
+        let Ok(raw) = fs::read_to_string(cand_dir.join("RESULT.md")) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut excerpt: String = trimmed.chars().take(1500).collect();
+        if trimmed.chars().count() > 1500 {
+            excerpt.push_str("\n\n（……历史案例摘要已截断）");
+        }
+        let header = format!("{}（完成于 {}）", cand.title, cand.updated_at);
+        scored.push((score, cand.updated_at, header, excerpt));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, header, excerpt)| (header, excerpt))
+        .collect()
 }
 
 /// 加载前置依赖任务的标题与 RESULT.md 摘要，自动注入下游任务上下文
@@ -677,15 +822,35 @@ pub fn prepare_context_with_limit(
     context_file: &str,
     auto_context_limit: usize,
 ) -> Result<(PathBuf, PathBuf), String> {
+    prepare_context_with_options(
+        workspace_root,
+        conn,
+        task,
+        context_file,
+        auto_context_limit,
+        None,
+    )
+}
+
+/// 创建产物目录并向其中写入上下文文件，支持注入查询向量以启用「FTS5 + 语义向量」混合自动召回
+pub fn prepare_context_with_options(
+    workspace_root: &Path,
+    conn: &Connection,
+    task: &Task,
+    context_file: &str,
+    auto_context_limit: usize,
+    query_embedding: Option<(&str, &[f32])>,
+) -> Result<(PathBuf, PathBuf), String> {
     let out_dir = output_dir_for(workspace_root, &task.id);
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
     let mut docs = load_dependency_summaries(conn, workspace_root, task);
     docs.extend(load_context_docs(conn, workspace_root, task)?);
-    docs.extend(load_auto_recalled_docs(
+    docs.extend(load_auto_recalled_docs_with_embedding(
         conn,
         workspace_root,
         task,
         auto_context_limit,
+        query_embedding,
     ));
     let mut context = build_context_content(task, &docs, Some(workspace_root));
     // 若任务指派了数字员工，自动注入其人设、技能 SOP 与权限边界
@@ -709,6 +874,14 @@ pub fn prepare_context_with_limit(
         context.push_str("\n## 历史沉淀经验与避坑约束（司南自动召回）\n\n");
         for mem in recalled_memories {
             context.push_str(&format!("- [{}] {}\n", mem.category, mem.content));
+        }
+    }
+    // 注入同目录 / 同标签 / 相似标题的历史已完成任务成功案例（最多 2 条）
+    let similar_cases = load_similar_completed_tasks(conn, workspace_root, task, 2);
+    if !similar_cases.is_empty() {
+        context.push_str("\n## 历史同类成功案例（司南自动召回）\n\n");
+        for (case_title, case_summary) in similar_cases {
+            context.push_str(&format!("### {case_title}\n\n{case_summary}\n\n"));
         }
     }
     let context_path = out_dir.join(context_file);
@@ -1179,5 +1352,82 @@ mod tests {
         assert!(content.contains("## 指派数字员工人设与技能"));
         assert!(content.contains("Jase（@Jase）"));
         assert!(content.contains("软件开发与重构"));
+    }
+
+    #[test]
+    fn prepare_context_with_options_recalls_semantic_doc_without_keyword_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/knowledge")).unwrap();
+        fs::write(
+            root.join("data/knowledge/settlement.md"),
+            "---\ntitle: 应收应付尾差处理规则\ntags: [财务]\n---\n\n统一采用 Decimal 保留两位小数。",
+        )
+        .unwrap();
+
+        let conn = crate::db::init(&root.join("data/test.db")).unwrap();
+        let docs = crate::workspace::sync_documents(&conn, root).unwrap();
+        crate::db::upsert_doc_embedding(&conn, &docs[0].id, "embed-v1", "hash-1", &[0.0, 1.0, 0.0])
+            .unwrap();
+
+        let mut task = sample_task(root.join("outputs/task-semantic"));
+        task.id = "task-semantic".to_string();
+        task.title = "优化开票金额舍入异常".to_string();
+
+        let qvec = [0.0_f32, 1.0, 0.0];
+        let (_out, ctx_path) = super::prepare_context_with_options(
+            root,
+            &conn,
+            &task,
+            "AGENTS.md",
+            2,
+            Some(("embed-v1", &qvec)),
+        )
+        .unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(
+            content.contains("[自动召回] 应收应付尾差处理规则"),
+            "即使标题无字面重合，语义向量也应自动召回高相关知识文档"
+        );
+    }
+
+    #[test]
+    fn prepare_context_recalls_similar_completed_task_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::init(&root.join("data/cases.db")).unwrap();
+
+        let mut past = crate::db::Task::new(
+            "修复 ERP 核销接口精度问题".to_string(),
+            String::new(),
+            Some("codex_cli".to_string()),
+            false,
+            Vec::new(),
+        );
+        past.status = "done".to_string();
+        past.work_dir = Some("/tmp/erp-repo".to_string());
+        past.tags = vec!["ERP".to_string(), "财务".to_string()];
+        let past_dir = root.join("outputs").join(&past.id);
+        fs::create_dir_all(&past_dir).unwrap();
+        fs::write(
+            past_dir.join("RESULT.md"),
+            "# 交付摘要\n\n已将所有金额字段改为 Decimal 并补充对账单测。",
+        )
+        .unwrap();
+        past.output_dir = Some(past_dir.to_string_lossy().to_string());
+        crate::db::insert_task(&conn, &past).unwrap();
+
+        let mut current = sample_task(root.join("outputs/task-new"));
+        current.id = "task-new".to_string();
+        current.title = "新增 ERP 财务核销导出校验".to_string();
+        current.work_dir = Some("/tmp/erp-repo".to_string());
+        current.tags = vec!["ERP".to_string()];
+
+        let (_out, ctx_path) =
+            super::prepare_context_with_limit(root, &conn, &current, "AGENTS.md", 0).unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(content.contains("## 历史同类成功案例（司南自动召回）"));
+        assert!(content.contains("修复 ERP 核销接口精度问题"));
+        assert!(content.contains("Decimal"));
     }
 }

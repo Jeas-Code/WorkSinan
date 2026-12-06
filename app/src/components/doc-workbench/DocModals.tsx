@@ -1,9 +1,19 @@
 import { useEffect, useState } from "react";
-import { CheckSquare, Loader2, Plus, RotateCcw } from "lucide-react";
+import {
+  AlertTriangle,
+  Brain,
+  CheckSquare,
+  FilePlus2,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Sparkles,
+} from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   Bootstrap,
   DocumentVersion,
+  MeetingDistillResult,
   ToastTone,
   TodoItem,
 } from "../../lib/types";
@@ -427,6 +437,307 @@ export function VersionsModal({
           ))}
         </div>
       )}
+    </Modal>
+  );
+}
+
+export function DistillMeetingModal({
+  open,
+  docTitle,
+  docId,
+  bootstrap,
+  result,
+  onClose,
+  onInsertSummary,
+  notify,
+}: {
+  open: boolean;
+  docTitle: string;
+  docId: string;
+  bootstrap: Bootstrap;
+  result: MeetingDistillResult | null;
+  onClose: () => void;
+  onInsertSummary: (markdownBlock: string) => void;
+  notify: (message: string, tone?: ToastTone) => void;
+}) {
+  const [selectedDecisions, setSelectedDecisions] = useState<number[]>([]);
+  const [selectedActions, setSelectedActions] = useState<number[]>([]);
+  const [tool, setTool] = useState(
+    bootstrap.tools.find((item) => item.mode === "cli")?.key ?? "",
+  );
+  const [autoRun, setAutoRun] = useState(false);
+  const [savingMemories, setSavingMemories] = useState(false);
+  const [creatingTasks, setCreatingTasks] = useState(false);
+
+  useEffect(() => {
+    if (!result) return;
+    setSelectedDecisions(result.decisions.map((_, idx) => idx));
+    setSelectedActions(result.actionItems.map((_, idx) => idx));
+  }, [result]);
+
+  if (!result) return null;
+
+  const handleSaveMemories = async () => {
+    const picked = result.decisions.filter((_, idx) => selectedDecisions.includes(idx));
+    if (picked.length === 0) return;
+    setSavingMemories(true);
+    try {
+      for (const decision of picked) {
+        await api.saveMemoryItem({
+          scope: "workflow",
+          category: "会议决策",
+          content: `会议《${docTitle}》决策：${decision}`,
+          status: "active",
+        });
+      }
+      notify(`已将 ${picked.length} 条会议决策沉淀为长期记忆`, "success");
+    } catch (error) {
+      notify(`沉淀记忆失败：${errText(error)}`, "error");
+    } finally {
+      setSavingMemories(false);
+    }
+  };
+
+  const handleCreateTasks = async () => {
+    const picked = result.actionItems.filter((_, idx) => selectedActions.includes(idx));
+    if (picked.length === 0) return;
+    setCreatingTasks(true);
+    try {
+      const created = await api.createTasksFromTodos(
+        picked.map((item) => ({
+          title: item.title,
+          description: item.description || `源自会议《${docTitle}》智能提炼`,
+          contextDocIds: [docId],
+          assignedTool: tool || null,
+          autoRun,
+          priority: item.priority,
+          tags: item.tags.length > 0 ? item.tags : ["会议待办"],
+        })),
+      );
+      notify(`已批量创建 ${created.length} 个任务并挂载当前会议上下文`, "success");
+      onClose();
+    } catch (error) {
+      notify(`创建任务失败：${errText(error)}`, "error");
+    } finally {
+      setCreatingTasks(false);
+    }
+  };
+
+  const handleInsertBlock = () => {
+    const lines: string[] = ["## 智能纪要提炼", ""];
+    if (result.summary) {
+      lines.push(`> **核心结论**：${result.summary}`, "");
+    }
+    if (result.decisions.length > 0) {
+      lines.push("### 关键决策");
+      for (const d of result.decisions) lines.push(`- ${d}`);
+      lines.push("");
+    }
+    if (result.risks.length > 0) {
+      lines.push("### 风险与卡点");
+      for (const r of result.risks) lines.push(`- ${r}`);
+      lines.push("");
+    }
+    onInsertSummary(lines.join("\n"));
+    notify("已插入纪要摘要块（请记得保存文档）", "success");
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="会议纪要智能提炼"
+      description={
+        result.mode === "cloud_llm"
+          ? "由云端模型结构化提炼，可一键沉淀长期记忆或批量生成可执行待办"
+          : "由零 Token 离线规则引擎提炼（配置云端模型后可获得更深语义归纳）"
+      }
+      width="max-w-2xl"
+      footer={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <SecondaryButton onClick={handleInsertBlock}>
+            <FilePlus2 size={13} /> 插入纪要摘要
+          </SecondaryButton>
+          <div className="flex items-center gap-2">
+            {result.decisions.length > 0 ? (
+              <SecondaryButton
+                onClick={() => void handleSaveMemories()}
+                disabled={savingMemories || selectedDecisions.length === 0}
+              >
+                {savingMemories ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Brain size={13} className="text-violet-500" />
+                )}
+                沉淀 {selectedDecisions.length} 条记忆
+              </SecondaryButton>
+            ) : null}
+            <PrimaryButton
+              onClick={() => void handleCreateTasks()}
+              disabled={creatingTasks || selectedActions.length === 0}
+            >
+              {creatingTasks ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <CheckSquare size={13} />
+              )}
+              创建 {selectedActions.length} 个任务
+            </PrimaryButton>
+          </div>
+        </div>
+      }
+    >
+      <div className="max-h-[62vh] space-y-4 overflow-y-auto pr-1">
+        <div className="flex items-center gap-2">
+          <span
+            className={cn(
+              "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+              result.mode === "cloud_llm"
+                ? "bg-indigo-50 text-indigo-700"
+                : "bg-slate-100 text-slate-600",
+            )}
+          >
+            <Sparkles size={11} />
+            {result.mode === "cloud_llm" ? "云端 AI 提炼" : "离线规则提炼"}
+          </span>
+        </div>
+
+        {result.summary ? (
+          <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 text-xs leading-5 text-slate-700">
+            <p className="mb-1 text-[11px] font-semibold text-indigo-700">核心结论</p>
+            <p>{result.summary}</p>
+          </div>
+        ) : null}
+
+        {result.decisions.length > 0 ? (
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-slate-700">
+              关键决策（勾选可一键沉淀至司南长期记忆）
+            </p>
+            <div className="space-y-1.5 rounded-xl border border-slate-200 p-2">
+              {result.decisions.map((decision, idx) => {
+                const checked = selectedDecisions.includes(idx);
+                return (
+                  <label
+                    key={idx}
+                    className={cn(
+                      "flex cursor-pointer items-start gap-2 rounded-lg px-2.5 py-1.5 text-xs",
+                      checked ? "bg-violet-50/70 text-slate-800" : "text-slate-600 hover:bg-slate-50",
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedDecisions((prev) =>
+                          prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx],
+                        )
+                      }
+                      className="mt-0.5 accent-violet-600"
+                    />
+                    <span className="leading-5">{decision}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        {result.risks.length > 0 ? (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3">
+            <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-amber-800">
+              <AlertTriangle size={13} /> 识别到的风险与卡点
+            </p>
+            <ul className="list-disc space-y-1 pl-4 text-xs leading-5 text-amber-900/85">
+              {result.risks.map((risk, idx) => (
+                <li key={idx}>{risk}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-slate-700">
+            可执行行动项（{result.actionItems.length} 条）
+          </p>
+          {result.actionItems.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-400">
+              本次未识别到明确行动项
+            </p>
+          ) : (
+            <div className="space-y-1.5 rounded-xl border border-slate-200 p-2">
+              {result.actionItems.map((item, idx) => {
+                const checked = selectedActions.includes(idx);
+                return (
+                  <label
+                    key={idx}
+                    className={cn(
+                      "flex cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 transition",
+                      checked ? "bg-indigo-50/70" : "hover:bg-slate-50",
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedActions((prev) =>
+                          prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx],
+                        )
+                      }
+                      className="mt-0.5 accent-indigo-600"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-slate-800">{item.title}</p>
+                      {item.description ? (
+                        <p className="mt-0.5 text-[11px] text-slate-500">{item.description}</p>
+                      ) : null}
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {result.actionItems.length > 0 ? (
+          <div className="grid grid-cols-2 gap-4">
+            <Field label="默认执行工具">
+              <select
+                value={tool}
+                onChange={(event) => setTool(event.target.value)}
+                className={inputClass}
+              >
+                <option value="">自动路由（按历史表现推荐）</option>
+                <optgroup label="CLI（后台自动执行）">
+                  {bootstrap.tools
+                    .filter((item) => item.mode === "cli")
+                    .map((item) => (
+                      <option key={item.key} value={item.key}>
+                        {item.name}
+                      </option>
+                    ))}
+                </optgroup>
+                <optgroup label="桌面客户端">
+                  {bootstrap.tools
+                    .filter((item) => item.mode === "desktop")
+                    .map((item) => (
+                      <option key={item.key} value={item.key}>
+                        {item.name}
+                      </option>
+                    ))}
+                </optgroup>
+              </select>
+            </Field>
+            <div className="flex items-end pb-2">
+              <Toggle
+                checked={autoRun}
+                onChange={setAutoRun}
+                label="允许主动巡检自动执行"
+              />
+            </div>
+          </div>
+        ) : null}
+      </div>
     </Modal>
   );
 }

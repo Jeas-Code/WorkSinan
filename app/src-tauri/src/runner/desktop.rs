@@ -142,6 +142,7 @@ pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
                 tool_key: tool_key.to_string(),
                 aborted: false,
                 kind: RunKind::Desktop,
+                work_dir: task.work_dir.clone(),
                 token: slot_token.clone(),
             },
         );
@@ -383,6 +384,11 @@ pub fn adopt_external_runs(
         let token = Arc::new(());
         // 同一任务可能残留多条未结束的外部执行记录：已占位就跳过，
         // 避免覆盖正在跟踪的 token、重复挂监听。
+        let work_dir = db_handle
+            .lock()
+            .ok()
+            .and_then(|conn| db::get_task(&conn, &run.task_id).ok().flatten())
+            .and_then(|task| task.work_dir);
         let inserted = match running.lock() {
             Ok(mut map) => {
                 if map.contains_key(&run.task_id) {
@@ -395,6 +401,7 @@ pub fn adopt_external_runs(
                             tool_key: run.tool_key.clone(),
                             aborted: false,
                             kind,
+                            work_dir,
                             token: token.clone(),
                         },
                     );

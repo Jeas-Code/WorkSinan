@@ -62,6 +62,46 @@ pub fn normalize_depends_on(raw: &[String], self_id: Option<&str>) -> Vec<String
     out
 }
 
+/// 检测为 `task_id` 设置 `depends_on` 后是否会引入循环依赖（如 A → B → A）。
+/// 若存在环路返回涉及环路的节点 ID 列表，否则返回 `None`。
+pub fn detect_dependency_cycle(
+    conn: &Connection,
+    task_id: &str,
+    depends_on: &[String],
+) -> Result<Option<Vec<String>>, String> {
+    if depends_on.is_empty() {
+        return Ok(None);
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack: Vec<(String, Vec<String>)> = depends_on
+        .iter()
+        .map(|dep| (dep.clone(), vec![task_id.to_string(), dep.clone()]))
+        .collect();
+    while let Some((curr, path)) = stack.pop() {
+        if curr == task_id {
+            return Ok(Some(path));
+        }
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(upstream) = get_task(conn, &curr)? {
+            for next_dep in upstream.depends_on {
+                if next_dep == task_id {
+                    let mut cycle = path;
+                    cycle.push(next_dep);
+                    return Ok(Some(cycle));
+                }
+                if !visited.contains(&next_dep) {
+                    let mut next_path = path.clone();
+                    next_path.push(next_dep.clone());
+                    stack.push((next_dep, next_path));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
     let depends_json =
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))

@@ -23,6 +23,7 @@ import { cn, TASK_STATUS_META } from "../../lib/utils";
 import { ProgressBar } from "../../components/ui";
 import { progressStage, workDirLabel } from "./helpers";
 import type { DetailTabKey } from "./helpers";
+import type { DependencySummary } from "./autonomyHelpers";
 import { IconAction, TagChip } from "./TaskWidgets";
 
 interface Props {
@@ -30,6 +31,7 @@ interface Props {
   toolName: string;
   toolMode?: string;
   employee?: DigitalEmployee;
+  depSummary?: DependencySummary;
   busy: boolean;
   onDispatch: (task: TaskItem) => void;
   onAbort: (task: TaskItem) => void;
@@ -48,6 +50,7 @@ export const TaskCard = memo(function TaskCard({
   toolName,
   toolMode,
   employee,
+  depSummary,
   busy,
   onDispatch,
   onAbort,
@@ -121,7 +124,31 @@ export const TaskCard = memo(function TaskCard({
                 验收门禁
               </span>
             ) : null}
-            {(task.dependsOn?.length ?? 0) > 0 ? (
+            {depSummary && depSummary.state !== "none" ? (
+              <span
+                title={
+                  depSummary.state === "blocked_failed"
+                    ? `前置任务失败阻塞：${depSummary.failedTitles.join("、")}`
+                    : depSummary.state === "waiting"
+                      ? `等待前置完成：${depSummary.waitingTitles.join("、")}`
+                      : `全部 ${depSummary.total} 项前置依赖已完成`
+                }
+                className={cn(
+                  "rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset",
+                  depSummary.state === "blocked_failed"
+                    ? "bg-rose-50 text-rose-700 ring-rose-200"
+                    : depSummary.state === "waiting"
+                      ? "bg-amber-50 text-amber-700 ring-amber-200"
+                      : "bg-emerald-50 text-emerald-700 ring-emerald-200",
+                )}
+              >
+                {depSummary.state === "blocked_failed"
+                  ? "前置失败阻塞"
+                  : depSummary.state === "waiting"
+                    ? `等待前置 ${depSummary.doneCount}/${depSummary.total}`
+                    : "前置已就绪"}
+              </span>
+            ) : (task.dependsOn?.length ?? 0) > 0 ? (
               <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200">
                 依赖 {task.dependsOn?.length}
               </span>

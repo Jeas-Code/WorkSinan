@@ -16,6 +16,7 @@ import type {
   DocumentHit,
   DocumentItem,
   DocumentVersion,
+  MeetingDistillResult,
   ToastTone,
   TodoItem,
 } from "../lib/types";
@@ -24,6 +25,7 @@ import { EmptyState, PrimaryButton, SecondaryButton } from "./ui";
 import { useConfirm } from "../lib/confirm";
 import {
   CreateDocModal,
+  DistillMeetingModal,
   ExtractTodosModal,
   RenameModal,
   TagsModal,
@@ -83,6 +85,9 @@ export default function DocWorkbench({
   const [showTodos, setShowTodos] = useState(false);
   const [todoSubmitting, setTodoSubmitting] = useState(false);
   const [extracting, setExtracting] = useState(false);
+  const [distilling, setDistilling] = useState(false);
+  const [distillResult, setDistillResult] = useState<MeetingDistillResult | null>(null);
+  const [showDistill, setShowDistill] = useState(false);
   const [importing, setImporting] = useState<"" | "files" | "dir">("");
 
   const [showRename, setShowRename] = useState(false);
@@ -468,6 +473,38 @@ export default function DocWorkbench({
     }
   };
 
+  const handleDistillMeeting = async () => {
+    if (!selected) return;
+    setDistilling(true);
+    try {
+      if (dirty) {
+        await save();
+      }
+      const res = await api.distillMeetingDocument(selected.relPath);
+      setDistillResult(res);
+      setShowDistill(true);
+    } catch (error) {
+      notify(`智能提炼失败：${errText(error)}`, "error");
+    } finally {
+      setDistilling(false);
+    }
+  };
+
+  const handleInsertDistillSummary = (markdownBlock: string) => {
+    const trimmed = content.trimStart();
+    if (trimmed.startsWith("---\n")) {
+      const endIdx = trimmed.indexOf("\n---", 4);
+      if (endIdx !== -1) {
+        const fmEnd = endIdx + 4;
+        const head = trimmed.slice(0, fmEnd);
+        const rest = trimmed.slice(fmEnd).replace(/^\n+/, "");
+        setContent(`${head}\n\n${markdownBlock}\n${rest}`);
+        return;
+      }
+    }
+    setContent(`${markdownBlock}\n${content}`);
+  };
+
   const createTasksFromTodos = async () => {
     if (!selected) return;
     const chosen = todos.filter((_, index) => todoChecked.includes(index));
@@ -567,6 +604,8 @@ export default function DocWorkbench({
             enableTodoExtract={enableTodoExtract}
             extracting={extracting}
             onExtractTodos={() => void extractTodos()}
+            distilling={distilling}
+            onDistillMeeting={enableTodoExtract ? () => void handleDistillMeeting() : undefined}
             onSave={() => void save()}
             notify={notify}
             onRename={() => setShowRename(true)}
@@ -627,6 +666,19 @@ export default function DocWorkbench({
         onClose={() => setShowTodos(false)}
         onSubmit={() => void createTasksFromTodos()}
       />
+
+      {selected ? (
+        <DistillMeetingModal
+          open={showDistill}
+          docTitle={selected.title}
+          docId={selected.id}
+          bootstrap={bootstrap}
+          result={distillResult}
+          onClose={() => setShowDistill(false)}
+          onInsertSummary={handleInsertDistillSummary}
+          notify={notify}
+        />
+      ) : null}
 
       {showRename ? (
         <RenameModal

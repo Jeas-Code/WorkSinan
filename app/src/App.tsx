@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -40,13 +40,15 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ThemeQuickModal } from "./components/ThemeQuickModal";
 import { SidebarSkinAccent, ThemeBackdropDecor } from "./components/ThemeBackdropDecor";
 import TasksView from "./views/TasksView";
-import BoardView from "./views/BoardView";
-import ChatGroupsView from "./views/ChatGroupsView";
-import EmployeesView from "./views/EmployeesView";
-import KnowledgeView from "./views/KnowledgeView";
-import MeetingsView from "./views/MeetingsView";
-import MonitorView from "./views/MonitorView";
-import SettingsView from "./views/SettingsView";
+
+// 非首屏主视图按需懒加载，减小首屏 JS 体积
+const BoardView = lazy(() => import("./views/BoardView"));
+const ChatGroupsView = lazy(() => import("./views/ChatGroupsView"));
+const EmployeesView = lazy(() => import("./views/EmployeesView"));
+const KnowledgeView = lazy(() => import("./views/KnowledgeView"));
+const MeetingsView = lazy(() => import("./views/MeetingsView"));
+const MonitorView = lazy(() => import("./views/MonitorView"));
+const SettingsView = lazy(() => import("./views/SettingsView"));
 
 type ViewKey =
   | "tasks"
@@ -361,47 +363,55 @@ export default function App() {
             key={view}
             scope={NAV_ITEMS.find((item) => item.key === view)?.label}
           >
-            {view === "tasks" && (
-              <TasksView
-                bootstrap={bootstrap}
-                refreshBootstrap={refreshBootstrap}
-                notify={notify}
-              />
-            )}
-            {view === "board" && (
-              <BoardView bootstrap={bootstrap} notify={notify} />
-            )}
-            {view === "chat" && (
-              <ChatGroupsView
-                notify={notify}
-                onNavigateToTasks={() => setView("tasks")}
-              />
-            )}
-            {view === "employees" && (
-              <EmployeesView bootstrap={bootstrap} notify={notify} />
-            )}
-            {view === "knowledge" && (
-              <KnowledgeView bootstrap={bootstrap} notify={notify} />
-            )}
-            {view === "meetings" && (
-              <MeetingsView bootstrap={bootstrap} notify={notify} />
-            )}
-            {view === "monitor" && (
-              <MonitorView bootstrap={bootstrap} notify={notify} />
-            )}
-            {view === "settings" && (
-              <SettingsView
-                bootstrap={bootstrap}
-                refreshBootstrap={refreshBootstrap}
-                notify={notify}
-                appearance={appearance}
-                wallpaperUrl={wallpaperUrl}
-                onChangeAppearance={updateAppearance}
-                onSelectSkin={selectSkin}
-                onUploadWallpaper={uploadWallpaper}
-                onClearWallpaper={clearWallpaper}
-              />
-            )}
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center text-slate-400">
+                  <Loader2 className="animate-spin" size={22} />
+                </div>
+              }
+            >
+              {view === "tasks" && (
+                <TasksView
+                  bootstrap={bootstrap}
+                  refreshBootstrap={refreshBootstrap}
+                  notify={notify}
+                />
+              )}
+              {view === "board" && (
+                <BoardView bootstrap={bootstrap} notify={notify} />
+              )}
+              {view === "chat" && (
+                <ChatGroupsView
+                  notify={notify}
+                  onNavigateToTasks={() => setView("tasks")}
+                />
+              )}
+              {view === "employees" && (
+                <EmployeesView bootstrap={bootstrap} notify={notify} />
+              )}
+              {view === "knowledge" && (
+                <KnowledgeView bootstrap={bootstrap} notify={notify} />
+              )}
+              {view === "meetings" && (
+                <MeetingsView bootstrap={bootstrap} notify={notify} />
+              )}
+              {view === "monitor" && (
+                <MonitorView bootstrap={bootstrap} notify={notify} />
+              )}
+              {view === "settings" && (
+                <SettingsView
+                  bootstrap={bootstrap}
+                  refreshBootstrap={refreshBootstrap}
+                  notify={notify}
+                  appearance={appearance}
+                  wallpaperUrl={wallpaperUrl}
+                  onChangeAppearance={updateAppearance}
+                  onSelectSkin={selectSkin}
+                  onUploadWallpaper={uploadWallpaper}
+                  onClearWallpaper={clearWallpaper}
+                />
+              )}
+            </Suspense>
           </ErrorBoundary>
         </main>
 

@@ -175,7 +175,7 @@ fn sender_display_name(
     }
 }
 
-/// 构造群聊执行的 `CHAT_CONTEXT.md`
+/// 构造群聊执行的 `CHAT_CONTEXT.md`（纯 FTS5 召回快捷入口）
 #[allow(clippy::too_many_arguments)]
 pub fn build_chat_context_md(
     conn: &Connection,
@@ -188,6 +188,36 @@ pub fn build_chat_context_md(
     employees_by_id: &HashMap<String, DigitalEmployee>,
     effective_work_dir: Option<&str>,
     auto_context_limit: usize,
+) -> String {
+    build_chat_context_md_with_embedding(
+        conn,
+        workspace_root,
+        mcp_endpoint,
+        group,
+        employee,
+        user_message,
+        history,
+        employees_by_id,
+        effective_work_dir,
+        auto_context_limit,
+        None,
+    )
+}
+
+/// 构造群聊执行的 `CHAT_CONTEXT.md`，支持注入查询向量以启用「FTS5 + 语义向量」混合召回
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_context_md_with_embedding(
+    conn: &Connection,
+    workspace_root: &Path,
+    mcp_endpoint: &str,
+    group: &ChatGroup,
+    employee: &DigitalEmployee,
+    user_message: &ChatMessage,
+    history: &[ChatMessage],
+    employees_by_id: &HashMap<String, DigitalEmployee>,
+    effective_work_dir: Option<&str>,
+    auto_context_limit: usize,
+    query_embedding: Option<(&str, &[f32])>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# WorkSinan 群聊任务上下文\n\n");
@@ -287,9 +317,18 @@ pub fn build_chat_context_md(
             limit: Some(limit),
             ..Default::default()
         };
-        if let Ok(hits) =
+        let search_res = if let Some((model, qvec)) = query_embedding {
+            db::hybrid_search_documents_with_options(
+                conn,
+                user_message.content.trim(),
+                Some(qvec),
+                model,
+                &opts,
+            )
+        } else {
             db::search_documents_with_options(conn, user_message.content.trim(), &opts)
-        {
+        };
+        if let Ok(hits) = search_res {
             if !hits.is_empty() {
                 out.push_str("\n## 相关知识库 / 会议文档\n\n");
                 for hit in hits {
@@ -1003,6 +1042,13 @@ async fn run_cloud_llm_reply(
     let _ = fs::create_dir_all(&out_dir);
     let log_path = out_dir.join("run.log");
 
+    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
+        crate::advisor::try_embed_query(&bundle.workspace_root, ctx.user_message.content.trim())
+            .await
+    } else {
+        None
+    };
+
     let (context_md, system_prompt) = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let history_limit = ctx.group.context_message_limit.clamp(1, 100);
@@ -1017,7 +1063,7 @@ async fn run_cloud_llm_reply(
             .default_work_dir
             .as_deref()
             .or(employee.default_work_dir.as_deref());
-        let md = build_chat_context_md(
+        let md = build_chat_context_md_with_embedding(
             &conn,
             &bundle.workspace_root,
             &mcp_url,
@@ -1028,6 +1074,9 @@ async fn run_cloud_llm_reply(
             &map,
             eff_dir,
             bundle.tools.scheduler.auto_context_limit,
+            query_embedding
+                .as_ref()
+                .map(|(m, v)| (m.as_str(), v.as_slice())),
         );
         let base_persona = if employee.persona_prompt.trim().is_empty() {
             format!("{} ({})", employee.name, employee.role)
@@ -1413,6 +1462,12 @@ async fn run_cli_agent_reply(
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| out_dir.clone());
 
+    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
+        crate::advisor::try_embed_query(&workspace_root, ctx.user_message.content.trim()).await
+    } else {
+        None
+    };
+
     let (tool_key, tool, context_md) = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let (tk, td) = resolve_cli_tool(&conn, &bundle, employee)?;
@@ -1423,7 +1478,7 @@ async fn run_cli_agent_reply(
         let all_emps = db::list_employees(&conn, false)?;
         let map: HashMap<String, DigitalEmployee> =
             all_emps.into_iter().map(|e| (e.id.clone(), e)).collect();
-        let md = build_chat_context_md(
+        let md = build_chat_context_md_with_embedding(
             &conn,
             &workspace_root,
             &mcp_url,
@@ -1434,6 +1489,9 @@ async fn run_cli_agent_reply(
             &map,
             effective_work_dir.as_deref(),
             bundle.tools.scheduler.auto_context_limit,
+            query_embedding
+                .as_ref()
+                .map(|(m, v)| (m.as_str(), v.as_slice())),
         );
         (tk, td, md)
     };

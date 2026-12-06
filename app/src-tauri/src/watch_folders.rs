@@ -652,6 +652,7 @@ pub fn reload_external_watchers(
                     "watch-folders-changed",
                     json!({ "imported": total_imported, "updated": total_updated }),
                 );
+                crate::advisor::spawn_background_embedding_sync(db.clone(), root.clone());
                 use tauri_plugin_notification::NotificationExt;
                 let summary = match (total_imported, total_updated) {
                     (i, 0) => format!("已自动导入 {i} 份外部文档至工作区"),

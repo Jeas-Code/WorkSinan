@@ -39,9 +39,10 @@ pub use evolution::{
     bump_memory_hits, confirm_memory_item, consolidate_memories, cosine_similarity,
     delete_custom_playbook, delete_memory_item, embedding_index_status, get_custom_playbook,
     get_doc_embedding_hash, get_insight, get_memory_item, hybrid_search_documents,
-    insert_custom_playbook, insert_memory_item, latest_reflection_cursor, list_custom_playbooks,
-    list_insights, list_memory_items, list_recent_dismissed_feedback, list_reflection_runs,
-    recall_relevant_memories, record_reflection_run, resolve_insight, update_memory_item,
+    hybrid_search_documents_with_options, insert_custom_playbook, insert_memory_item,
+    latest_reflection_cursor, list_custom_playbooks, list_insights, list_memory_items,
+    list_recent_dismissed_feedback, list_reflection_runs, recall_relevant_memories,
+    record_reflection_run, resolve_insight, update_custom_playbook, update_memory_item,
     upsert_doc_embedding, upsert_insight_with_cooldown, upsert_memory_item, CustomPlaybook,
     CustomPlaybookStep, EmbeddingIndexStatus, InsightEvidence, MemoryConsolidateResult, MemoryItem,
     ProactiveInsight, ReflectionRun,
@@ -57,12 +58,12 @@ pub use runs::{
 };
 pub use tasks::{
     answer_task_clarification, apply_review, claim_task_for_mcp, create_tag, delete_tag,
-    delete_task, get_task, increment_task_retry, insert_task, list_tags, list_tasks_for_export,
-    normalize_depends_on, normalize_tag, normalize_tags, pending_tasks, search_tasks,
-    set_task_attachments, set_task_clarification_question, set_task_dispatch, set_task_output_dir,
-    set_task_progress, set_task_review_note, set_task_status, task_status_counts,
-    task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage, WorkDirCount, TAG_MAX_LEN,
-    TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
+    delete_task, detect_dependency_cycle, get_task, increment_task_retry, insert_task, list_tags,
+    list_tasks_for_export, normalize_depends_on, normalize_tag, normalize_tags, pending_tasks,
+    search_tasks, set_task_attachments, set_task_clarification_question, set_task_dispatch,
+    set_task_output_dir, set_task_progress, set_task_review_note, set_task_status,
+    task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage,
+    WorkDirCount, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
 };
 pub use triggers::{
     compute_next_run, delete_trigger, get_trigger, insert_trigger, list_due_triggers,

@@ -19,7 +19,9 @@ use crate::config::{ConfigBundle, ToolDef};
 use crate::db::{self, Task};
 
 pub use artifacts::{artifact_dir, list_artifacts, read_artifact, ArtifactInfo, ArtifactListing};
-pub use context::{output_dir_for, prepare_context, prepare_context_with_limit};
+pub use context::{
+    output_dir_for, prepare_context, prepare_context_with_limit, prepare_context_with_options,
+};
 pub use desktop::{adopt_external_runs, complete_desktop_task};
 #[cfg(not(target_os = "windows"))]
 pub use process::locate_executable;
@@ -32,8 +34,8 @@ pub use usage::{
 };
 
 pub(crate) use context::{
-    append_log, build_prompt, context_file_name, format_employee_context_section, substitute,
-    TemplateVars,
+    append_log, build_prompt, context_file_name, format_employee_context_section,
+    recall_query_for_task, substitute, TemplateVars,
 };
 use desktop::{launch_desktop, release_desktop_slot, DesktopLaunchCtx};
 pub(crate) use process::{build_cli_command, kill_pid};
@@ -65,6 +67,53 @@ pub fn active_task_count(running: &HashMap<String, RunningProc>) -> usize {
         .count()
 }
 
+/// 规范化工作目录键，用于并发互斥比对（统一分隔符并去除尾部斜杠）
+pub fn normalize_work_dir_key(dir: &str) -> String {
+    let trimmed = dir.trim().replace('\\', "/");
+    let stripped = trimmed.trim_end_matches('/');
+    let base = if stripped.is_empty() {
+        trimmed
+    } else {
+        stripped.to_string()
+    };
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        base.to_lowercase()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        base
+    }
+}
+
+/// 检查指定工作目录是否正被其他运行中的真实任务占用（排除 `chat:` 群聊占位与自身），
+/// 返回占用该目录的任务 ID，用于防止多 CLI 任务并发改写同一本地仓库造成文件冲突。
+pub fn work_dir_busy_by(
+    running: &HashMap<String, RunningProc>,
+    work_dir: &str,
+    exclude_task_id: Option<&str>,
+) -> Option<String> {
+    let trimmed = work_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let target = normalize_work_dir_key(trimmed);
+    running.iter().find_map(|(key, proc)| {
+        if key.starts_with("chat:") {
+            return None;
+        }
+        if exclude_task_id == Some(key.as_str()) {
+            return None;
+        }
+        let occupied = proc.work_dir.as_deref()?;
+        if normalize_work_dir_key(occupied) == target {
+            Some(key.clone())
+        } else {
+            None
+        }
+    })
+}
+
 /// 一次执行由谁发起。三种来源共享同一张占位表，但收尾路径完全不同：
 /// CLI 靠子进程退出码、桌面靠用户手动确认、MCP 靠客户端的 complete/fail 回调。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +129,8 @@ pub struct RunningProc {
     pub tool_key: String,
     pub aborted: bool,
     pub kind: RunKind,
+    /// 任务绑定的本地工作目录（用于同目录并发互斥，防止多任务同时写同一代码库）
+    pub work_dir: Option<String>,
     /// 本次运行的唯一标识。桌面任务的监听线程只允许释放「自己那一轮」的占位，
     /// 否则用户完成任务后又重新派发时，旧监听线程超时会把新占位误删。
     pub token: Arc<()>,
@@ -92,8 +143,16 @@ impl RunningProc {
             tool_key,
             aborted: false,
             kind,
+            work_dir: None,
             token: Arc::new(()),
         }
+    }
+
+    pub fn with_work_dir(mut self, work_dir: Option<String>) -> Self {
+        self.work_dir = work_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 }
 
@@ -212,15 +271,37 @@ pub async fn dispatch(
         (task, selected_key, selected_tool, fallback_notice)
     };
 
+    if tool.mode == "cli" {
+        if let Some(ref wd) = task.work_dir {
+            if let Ok(map) = running.lock() {
+                if let Some(busy_id) = work_dir_busy_by(&map, wd, Some(&task_id)) {
+                    let short_busy: String = busy_id.chars().take(8).collect();
+                    return Err(format!(
+                        "工作目录 {wd} 正被其他运行中任务（{short_busy}）占用，请等待完成后再派发"
+                    ));
+                }
+            }
+        }
+    }
+
+    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
+        let recall_query = recall_query_for_task(&task);
+        crate::advisor::try_embed_query(&workspace_root, &recall_query).await
+    } else {
+        None
+    };
     let context_file = context_file_name(&tool);
     let (out_dir, context_path) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        prepare_context_with_limit(
+        prepare_context_with_options(
             &workspace_root,
             &conn,
             &task,
             &context_file,
             bundle.tools.scheduler.auto_context_limit,
+            query_embedding
+                .as_ref()
+                .map(|(m, v)| (m.as_str(), v.as_slice())),
         )?
     };
     let log_path = out_dir.join("run.log");
@@ -350,7 +431,8 @@ pub async fn dispatch(
     if let Ok(mut map) = running.lock() {
         map.insert(
             task_id.clone(),
-            RunningProc::new(pid, tool_key.clone(), RunKind::Cli),
+            RunningProc::new(pid, tool_key.clone(), RunKind::Cli)
+                .with_work_dir(task.work_dir.clone()),
         );
     }
 
@@ -1071,5 +1153,34 @@ mod cli_args_tests {
             .windows(2)
             .any(|p| p[0] == "--add-dir" && p[1] == root.join("data").to_string_lossy()));
         assert!(!claude_args.iter().any(|a| a == "-i"));
+    }
+
+    #[test]
+    fn work_dir_busy_by_detects_same_repo_and_ignores_chat_and_self() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "chat:msg-1".to_string(),
+            super::RunningProc::new(0, "codex_cli".into(), super::RunKind::Cli)
+                .with_work_dir(Some("/Users/dev/repo-a".into())),
+        );
+        map.insert(
+            "task-a".to_string(),
+            super::RunningProc::new(100, "codex_cli".into(), super::RunKind::Cli)
+                .with_work_dir(Some("/Users/dev/repo-a/".into())),
+        );
+
+        assert_eq!(
+            super::work_dir_busy_by(&map, "/Users/dev/repo-a", None).as_deref(),
+            Some("task-a"),
+            "尾部斜杠不同的同一目录应判定为被 task-a 占用"
+        );
+        assert!(
+            super::work_dir_busy_by(&map, "/Users/dev/repo-a", Some("task-a")).is_none(),
+            "排除自身 task_id 时不应误报占用"
+        );
+        assert!(
+            super::work_dir_busy_by(&map, "/Users/dev/repo-b", None).is_none(),
+            "不同工作目录允许并发执行"
+        );
     }
 }

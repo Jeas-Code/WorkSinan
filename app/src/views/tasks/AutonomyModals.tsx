@@ -1,30 +1,46 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Brain,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   GitBranch,
   Lightbulb,
   Loader2,
   MessageSquareMore,
+  Pencil,
+  Plus,
   Radar,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { useConfirm } from "../../lib/confirm";
 import type {
   Bootstrap,
   DailyDigest,
+  DigitalEmployee,
   PlaybookItem,
+  PlaybookStep,
   ProactiveInsight,
   TaskItem,
   ToastTone,
 } from "../../lib/types";
 import { cn, errText } from "../../lib/utils";
+import {
+  normalizePlaybookDraftSteps,
+  reorderPlaybookSteps,
+} from "./autonomyHelpers";
+import type { DraftPlaybookStep } from "./autonomyHelpers";
 import {
   Field,
   inputClass,
@@ -406,6 +422,31 @@ export function DailyDigestBanner({
   );
 }
 
+function emptyDraftStep(index: number): DraftPlaybookStep {
+  return {
+    title: `步骤 ${index + 1}`,
+    role: "",
+    promptTemplate: "",
+    autoApprove: index === 0,
+    verifyCmd: "",
+    assignedTool: "",
+    employeeId: "",
+  };
+}
+
+function toDraftSteps(steps: PlaybookStep[]): DraftPlaybookStep[] {
+  if (steps.length === 0) return [emptyDraftStep(0), emptyDraftStep(1)];
+  return steps.map((s) => ({
+    title: s.title,
+    role: s.role ?? "",
+    promptTemplate: s.promptTemplate ?? "",
+    autoApprove: Boolean(s.autoApprove),
+    verifyCmd: s.verifyCmd ?? "",
+    assignedTool: s.assignedTool ?? "",
+    employeeId: s.employeeId ?? "",
+  }));
+}
+
 export function PlaybookModal({
   open,
   onClose,
@@ -419,7 +460,9 @@ export function PlaybookModal({
   notify: (message: string, tone?: ToastTone) => void;
   onCreated: () => void;
 }) {
+  const confirm = useConfirm();
   const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([]);
+  const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [selectedId, setSelectedId] = useState("code_fix_pipeline");
   const [topic, setTopic] = useState("");
   const [workDir, setWorkDir] = useState("");
@@ -428,16 +471,125 @@ export function PlaybookModal({
   const [autoRun, setAutoRun] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
+  // 编排模式：新建 / 编辑 / 复制自定义流水线
+  const [mode, setMode] = useState<"run" | "edit">("run");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [draftDesc, setDraftDesc] = useState("");
+  const [draftTagsText, setDraftTagsText] = useState("");
+  const [draftSteps, setDraftSteps] = useState<DraftPlaybookStep[]>([]);
+  const [savingDraft, setSavingDraft] = useState(false);
+
+  const cliTools = bootstrap.tools.filter((t) => t.mode === "cli");
+
+  const loadPlaybooks = useCallback(async (preferId?: string) => {
+    try {
+      const list = await api.listPlaybooks();
+      setPlaybooks(list);
+      if (preferId && list.some((p) => p.id === preferId)) {
+        setSelectedId(preferId);
+      } else if (list.length > 0) {
+        setSelectedId((prev) => (list.some((p) => p.id === prev) ? prev : list[0].id));
+      }
+    } catch {
+      // 忽略加载失败
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
+    setMode("run");
+    void loadPlaybooks();
     api
-      .listPlaybooks()
-      .then((list) => {
-        setPlaybooks(list);
-        if (list.length > 0) setSelectedId(list[0].id);
-      })
-      .catch(() => undefined);
-  }, [open]);
+      .listEmployees(true)
+      .then(setEmployees)
+      .catch(() => setEmployees([]));
+  }, [open, loadPlaybooks]);
+
+  const openCreateEditor = () => {
+    setEditingId(null);
+    setDraftName("");
+    setDraftDesc("");
+    setDraftTagsText("");
+    setDraftSteps([emptyDraftStep(0), emptyDraftStep(1)]);
+    setMode("edit");
+  };
+
+  const openEditEditor = (pb: PlaybookItem, cloneAsNew = false) => {
+    setEditingId(cloneAsNew ? null : pb.id);
+    setDraftName(cloneAsNew ? `${pb.name}（自定义）` : pb.name);
+    setDraftDesc(pb.description);
+    setDraftTagsText((pb.tags ?? []).join(", "));
+    setDraftSteps(toDraftSteps(pb.steps));
+    setMode("edit");
+  };
+
+  const updateStep = (idx: number, patch: Partial<DraftPlaybookStep>) => {
+    setDraftSteps((prev) =>
+      prev.map((step, i) => (i === idx ? { ...step, ...patch } : step)),
+    );
+  };
+
+  const moveStep = (idx: number, delta: -1 | 1) => {
+    setDraftSteps((prev) => reorderPlaybookSteps(prev, idx, delta));
+  };
+
+  const removeStep = (idx: number) => {
+    setDraftSteps((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+  };
+
+  const addStep = () => {
+    setDraftSteps((prev) => [...prev, emptyDraftStep(prev.length)]);
+  };
+
+  const handleSaveDraft = async () => {
+    if (!draftName.trim()) {
+      notify("请填写流水线名称", "error");
+      return;
+    }
+    const validSteps = normalizePlaybookDraftSteps(draftSteps);
+    if (validSteps.length === 0) {
+      notify("请至少保留 1 个填写了标题的子任务步骤", "error");
+      return;
+    }
+    const tags = draftTagsText
+      .split(/[,，\s]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    setSavingDraft(true);
+    try {
+      const saved = await api.saveCustomPlaybook({
+        id: editingId,
+        name: draftName.trim(),
+        description: draftDesc.trim(),
+        steps: validSteps,
+        tags,
+      });
+      notify(editingId ? `已更新流水线「${saved.name}」` : `已创建流水线「${saved.name}」`, "success");
+      await loadPlaybooks(saved.id);
+      setMode("run");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleDeleteCustom = async (pb: PlaybookItem) => {
+    const ok = await confirm({
+      title: "删除自定义流水线",
+      message: `确定删除流水线模板「${pb.name}」吗？已生成的历史任务不受影响。`,
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.deleteCustomPlaybook(pb.id);
+      notify(`已删除流水线「${pb.name}」`, "success");
+      await loadPlaybooks();
+    } catch (error) {
+      notify(errText(error), "error");
+    }
+  };
 
   const handleRun = async () => {
     if (!topic.trim()) {
@@ -465,6 +617,210 @@ export function PlaybookModal({
     }
   };
 
+  if (mode === "edit") {
+    return (
+      <Modal
+        open={open}
+        onClose={onClose}
+        title={editingId ? "编辑自定义流水线" : "新建自定义流水线"}
+        description="自由增删子任务步骤并调整执行顺序，保存后可随时一键拉起并自动按依赖链传递上下文"
+        width="max-w-3xl"
+        footer={
+          <>
+            <SecondaryButton onClick={() => setMode("run")}>
+              <ArrowLeft size={13} /> 返回模板列表
+            </SecondaryButton>
+            <PrimaryButton onClick={() => void handleSaveDraft()} disabled={savingDraft}>
+              {savingDraft ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+              保存流水线
+            </PrimaryButton>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="流水线名称">
+              <input
+                autoFocus
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                placeholder="例如：需求分析 → 编码实现 → 联调验收"
+                className={inputClass}
+              />
+            </Field>
+            <Field label="默认标签（可选，逗号分隔）">
+              <input
+                value={draftTagsText}
+                onChange={(e) => setDraftTagsText(e.target.value)}
+                placeholder="例如：研发, 前端"
+                className={inputClass}
+              />
+            </Field>
+          </div>
+
+          <Field label="流水线说明（可选）">
+            <input
+              value={draftDesc}
+              onChange={(e) => setDraftDesc(e.target.value)}
+              placeholder="简述各阶段接力目标，方便后续快速识别"
+              className={inputClass}
+            />
+          </Field>
+
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">
+                  子任务编排（共 {draftSteps.length} 步，按顺序自动串联 depends_on）
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  标题和提示词中可用 <code className="rounded bg-slate-100 px-1">{"{"}topic{"}"}</code> 占位符自动替换启动时的目标主题
+                </p>
+              </div>
+              <SecondaryButton onClick={addStep} className="px-2.5 py-1 text-xs">
+                <Plus size={13} /> 添加子任务
+              </SecondaryButton>
+            </div>
+
+            <div className="space-y-2.5">
+              {draftSteps.map((step, idx) => (
+                <div
+                  key={idx}
+                  className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700">
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-[10px] font-bold text-white">
+                        {idx + 1}
+                      </span>
+                      阶段 {idx + 1}
+                      {idx > 0 ? (
+                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-normal text-indigo-600">
+                          依赖阶段 {idx} 结论
+                        </span>
+                      ) : null}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveStep(idx, -1)}
+                        title="上移"
+                        className="rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:opacity-30"
+                      >
+                        <ArrowUp size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === draftSteps.length - 1}
+                        onClick={() => moveStep(idx, 1)}
+                        title="下移"
+                        className="rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:opacity-30"
+                      >
+                        <ArrowDown size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={draftSteps.length <= 1}
+                        onClick={() => removeStep(idx)}
+                        title="删除此步骤"
+                        className="rounded p-1 text-rose-500 hover:bg-rose-50 disabled:opacity-30"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <Field label="子任务标题">
+                      <input
+                        value={step.title}
+                        onChange={(e) => updateStep(idx, { title: e.target.value })}
+                        placeholder="例如：梳理方案与影响范围"
+                        className={inputClass}
+                      />
+                    </Field>
+                    <Field label="阶段职责（可选）">
+                      <input
+                        value={step.role}
+                        onChange={(e) => updateStep(idx, { role: e.target.value })}
+                        placeholder="例如：分析设计 / 编码实现 / 审查"
+                        className={inputClass}
+                      />
+                    </Field>
+                  </div>
+
+                  <Field label="提示词模板（可选，留空自动按主题和阶段生成）">
+                    <textarea
+                      rows={2}
+                      value={step.promptTemplate}
+                      onChange={(e) => updateStep(idx, { promptTemplate: e.target.value })}
+                      placeholder="例如：围绕「{topic}」阅读相关代码并输出改动方案到 RESULT.md"
+                      className={textareaClass}
+                    />
+                  </Field>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <Field label="指派数字员工（可选）">
+                      <select
+                        value={step.employeeId}
+                        onChange={(e) => updateStep(idx, { employeeId: e.target.value })}
+                        className={inputClass}
+                      >
+                        <option value="">不指定数字员工</option>
+                        {employees.map((emp) => (
+                          <option key={emp.id} value={emp.id}>
+                            {emp.name}（@{emp.handle}）
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="指定 CLI 工具（留空跟随设置）">
+                      <select
+                        value={step.assignedTool}
+                        onChange={(e) => updateStep(idx, { assignedTool: e.target.value })}
+                        className={inputClass}
+                      >
+                        <option value="">跟随启动/员工设置</option>
+                        {cliTools.map((t) => (
+                          <option key={t.key} value={t.key}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="本步自动验收命令（可选）">
+                      <input
+                        value={step.verifyCmd}
+                        onChange={(e) => updateStep(idx, { verifyCmd: e.target.value })}
+                        placeholder="如 cargo test"
+                        className={inputClass}
+                      />
+                    </Field>
+                  </div>
+
+                  <Toggle
+                    checked={step.autoApprove}
+                    onChange={(checked) => updateStep(idx, { autoApprove: checked })}
+                    label="本步完成后自动流转「已完成」（无需人工审核即可接力下一步）"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={addStep}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 py-2 text-xs font-medium text-slate-500 transition hover:border-indigo-400 hover:bg-indigo-50/40 hover:text-indigo-600"
+            >
+              <Plus size={14} /> 新增一个子任务步骤
+            </button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
+
   return (
     <Modal
       open={open}
@@ -487,33 +843,109 @@ export function PlaybookModal({
       }
     >
       <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-medium text-slate-600">
+            选择流水线模板（{playbooks.length}）
+          </span>
+          <SecondaryButton onClick={openCreateEditor} className="px-2.5 py-1 text-xs">
+            <Plus size={13} /> 新建自定义流水线
+          </SecondaryButton>
+        </div>
+
         <div className="grid gap-2">
-          {playbooks.map((pb) => (
-            <button
-              key={pb.id}
-              type="button"
-              onClick={() => setSelectedId(pb.id)}
-              className={cn(
-                "rounded-xl border p-3 text-left transition",
-                selectedId === pb.id
-                  ? "border-indigo-500 bg-indigo-50/70"
-                  : "border-slate-200 hover:bg-slate-50",
-              )}
-            >
-              <div className="text-xs font-semibold text-slate-800">{pb.name}</div>
-              <p className="mt-0.5 text-[11px] text-slate-500">{pb.description}</p>
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {pb.steps.map((step, idx) => (
-                  <span
-                    key={idx}
-                    className="rounded bg-white px-2 py-0.5 text-[10px] text-slate-600 ring-1 ring-inset ring-slate-200"
+          {playbooks.map((pb) => {
+            const selected = selectedId === pb.id;
+            return (
+              <div
+                key={pb.id}
+                onClick={() => setSelectedId(pb.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setSelectedId(pb.id);
+                  }
+                }}
+                className={cn(
+                  "cursor-pointer rounded-xl border p-3 text-left transition",
+                  selected
+                    ? "border-indigo-500 bg-indigo-50/70"
+                    : "border-slate-200 hover:bg-slate-50",
+                )}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-slate-800">{pb.name}</span>
+                      {pb.custom ? (
+                        <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                          自定义
+                        </span>
+                      ) : null}
+                    </div>
+                    {pb.description ? (
+                      <p className="mt-0.5 text-[11px] text-slate-500">{pb.description}</p>
+                    ) : null}
+                  </div>
+                  <div
+                    className="flex shrink-0 items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    {step.title}
-                  </span>
-                ))}
+                    {pb.custom ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditEditor(pb, false)}
+                          title="编辑子任务编排"
+                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-slate-500 hover:bg-white hover:text-indigo-600"
+                        >
+                          <Pencil size={12} /> 编辑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteCustom(pb)}
+                          title="删除自定义流水线"
+                          className="rounded-md p-1 text-slate-400 hover:bg-white hover:text-rose-600"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => openEditEditor(pb, true)}
+                        title="基于此模板复制并自定义子任务步骤"
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-slate-500 hover:bg-white hover:text-indigo-600"
+                      >
+                        <Copy size={12} /> 复制编排
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1">
+                  {pb.steps.map((step, idx) => {
+                    const emp = step.employeeId
+                      ? employees.find((e) => e.id === step.employeeId)
+                      : undefined;
+                    return (
+                      <Fragment key={idx}>
+                        {idx > 0 ? (
+                          <ArrowRight size={10} className="shrink-0 text-slate-400" />
+                        ) : null}
+                        <span className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] text-slate-600 ring-1 ring-inset ring-slate-200">
+                          <span>{step.title}</span>
+                          {emp ? (
+                            <span className="font-mono text-violet-600">@{emp.handle}</span>
+                          ) : null}
+                        </span>
+                      </Fragment>
+                    );
+                  })}
+                </div>
               </div>
-            </button>
-          ))}
+            );
+          })}
         </div>
 
         <Field label="流水线目标 / 主题">
@@ -533,13 +965,11 @@ export function PlaybookModal({
               className={inputClass}
             >
               <option value="">自动路由可用 CLI</option>
-              {bootstrap.tools
-                .filter((t) => t.mode === "cli")
-                .map((t) => (
-                  <option key={t.key} value={t.key}>
-                    {t.name}
-                  </option>
-                ))}
+              {cliTools.map((t) => (
+                <option key={t.key} value={t.key}>
+                  {t.name}
+                </option>
+              ))}
             </select>
           </Field>
           <Field label="自动验收命令（可选，用于代码实现阶段）">

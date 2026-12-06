@@ -90,21 +90,68 @@ pub fn start_scheduler(
                         for trigger in due_triggers {
                             let title = trigger.task_title.replace("{date}", &today);
                             let desc = trigger.task_description.replace("{date}", &today);
-                            let mut task = db::Task::new(
-                                title.clone(),
-                                desc,
-                                trigger.assigned_tool.clone(),
-                                trigger.auto_run,
-                                trigger.context_doc_ids.clone(),
-                            );
-                            task.work_dir = trigger.work_dir.clone();
-                            task.verify_cmd = trigger.verify_cmd.clone();
-                            task.auto_approve = trigger.auto_approve;
-                            task.max_retries = trigger.max_retries;
-                            task.priority = trigger.priority;
-                            task.tags = trigger.tags.clone();
-                            if db::insert_task(&conn, &task).is_ok() {
-                                fired += 1;
+                            let inserted_count: usize = if let Some(pb_id) = trigger
+                                .playbook_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                match crate::commands::autonomy::build_playbook_tasks(
+                                    &conn,
+                                    pb_id,
+                                    &title,
+                                    trigger.work_dir.clone(),
+                                    trigger.assigned_tool.clone(),
+                                    trigger.verify_cmd.clone(),
+                                    trigger.auto_run,
+                                ) {
+                                    Ok(mut tasks) => {
+                                        let mut ok_cnt = 0usize;
+                                        for t in &mut tasks {
+                                            if !trigger.context_doc_ids.is_empty() {
+                                                t.context_doc_ids = trigger.context_doc_ids.clone();
+                                            }
+                                            if db::insert_task(&conn, t).is_ok() {
+                                                ok_cnt += 1;
+                                            }
+                                        }
+                                        ok_cnt
+                                    }
+                                    Err(_) => 0,
+                                }
+                            } else {
+                                let emp = trigger
+                                    .employee_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|eid| db::get_employee(&conn, eid).ok().flatten());
+                                let resolved_tool = trigger
+                                    .assigned_tool
+                                    .clone()
+                                    .or_else(|| emp.as_ref().and_then(|e| e.tool_key.clone()));
+                                let mut task = db::Task::new(
+                                    title.clone(),
+                                    desc,
+                                    resolved_tool,
+                                    trigger.auto_run,
+                                    trigger.context_doc_ids.clone(),
+                                );
+                                task.employee_id = emp.as_ref().map(|e| e.id.clone());
+                                task.work_dir = trigger.work_dir.clone().or_else(|| {
+                                    emp.as_ref().and_then(|e| e.default_work_dir.clone())
+                                });
+                                task.verify_cmd = trigger.verify_cmd.clone().or_else(|| {
+                                    emp.as_ref().and_then(|e| e.default_verify_cmd.clone())
+                                });
+                                task.auto_approve = trigger.auto_approve;
+                                task.max_retries = trigger.max_retries;
+                                task.priority = trigger.priority;
+                                task.tags = trigger.tags.clone();
+                                usize::from(db::insert_task(&conn, &task).is_ok())
+                            };
+                            if inserted_count > 0 {
+                                fired += inserted_count;
                                 if let Ok(next_at) = db::compute_next_run(
                                     &trigger.schedule_kind,
                                     &trigger.schedule_value,
@@ -118,7 +165,14 @@ pub fn start_scheduler(
                                 }
                                 sink.notify(
                                     "定时触发器已生成任务",
-                                    &format!("「{}」已自动加入待办队列", title),
+                                    &if inserted_count > 1 {
+                                        format!(
+                                            "流水线「{}」已生成 {} 个串联任务",
+                                            title, inserted_count
+                                        )
+                                    } else {
+                                        format!("「{}」已自动加入待办队列", title)
+                                    },
                                 );
                             }
                         }
@@ -213,6 +267,8 @@ pub fn start_scheduler(
                     .unwrap_or(max_concurrency);
                 let mut slots = max_concurrency.saturating_sub(active);
                 let mut dispatched = 0usize;
+                // 同工作目录并发互斥：不同目录可并行，同一目录自动串行排队避免互相覆盖文件
+                let mut batch_claimed_dirs: HashSet<String> = HashSet::new();
                 for (task, resolved_tool_key) in candidates {
                     if slots == 0 {
                         skipped.push(SchedulerSkip {
@@ -222,6 +278,23 @@ pub fn start_scheduler(
                         });
                         continue;
                     }
+                    if let Some(ref wd) = task.work_dir {
+                        let wd_key = runner::normalize_work_dir_key(wd);
+                        let occupied_by_running = running
+                            .lock()
+                            .ok()
+                            .and_then(|m| runner::work_dir_busy_by(&m, wd, Some(&task.id)))
+                            .is_some();
+                        if occupied_by_running || batch_claimed_dirs.contains(&wd_key) {
+                            skipped.push(SchedulerSkip {
+                                task_id: task.id.clone(),
+                                title: task.title.clone(),
+                                reason: "工作目录正被其他运行中任务占用，等待串行执行".to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                    let task_wd_key = task.work_dir.as_deref().map(runner::normalize_work_dir_key);
                     match runner::dispatch(
                         db.clone(),
                         cfg.clone(),
@@ -235,6 +308,9 @@ pub fn start_scheduler(
                         Ok(_) => {
                             dispatched += 1;
                             slots -= 1;
+                            if let Some(key) = task_wd_key {
+                                batch_claimed_dirs.insert(key);
+                            }
                             let _ = app.emit(
                                 "tasks-changed",
                                 json!({ "reason": "auto-dispatch", "taskId": task.id }),
@@ -245,6 +321,59 @@ pub fn start_scheduler(
                             title: task.title.clone(),
                             reason: e,
                         }),
+                    }
+                }
+
+                // 3. 低频自动维护：每 6 小时自动运行零 Token 司南规则体检，每 24 小时自动执行记忆库合并治理
+                if let Ok(root) = cfg.read().map(|b| b.workspace_root.clone()) {
+                    let maint = db.lock().ok().and_then(|conn| {
+                        crate::advisor::run_scheduled_maintenance(&conn, &root, 6, 24).ok()
+                    });
+                    if let Some(outcome) = maint {
+                        if outcome.rule_scan_ran {
+                            append_patrol_log(
+                                &cfg,
+                                &format!(
+                                    "[scheduler] 自动规则体检完成：新增 {} 条司南建议",
+                                    outcome.insights_created
+                                ),
+                            );
+                            if outcome.insights_created > 0 {
+                                let _ = app.emit(
+                                    "insights-changed",
+                                    json!({
+                                        "reason": "scheduled-rule-scan",
+                                        "count": outcome.insights_created
+                                    }),
+                                );
+                                sink.notify(
+                                    "司南自动体检发现新建议",
+                                    &format!(
+                                        "新增 {} 条工作优化建议，可在司南主动简报或参谋面板一键处理",
+                                        outcome.insights_created
+                                    ),
+                                );
+                            }
+                        }
+                        if outcome.memory_consolidate_ran {
+                            append_patrol_log(
+                                &cfg,
+                                &format!(
+                                    "[scheduler] 自动记忆治理完成：合并冗余 {} 条，归档陈旧 {} 条",
+                                    outcome.merged_memories, outcome.archived_memories
+                                ),
+                            );
+                            if outcome.merged_memories > 0 || outcome.archived_memories > 0 {
+                                let _ = app.emit(
+                                    "insights-changed",
+                                    json!({
+                                        "reason": "scheduled-memory-consolidate",
+                                        "merged": outcome.merged_memories,
+                                        "archived": outcome.archived_memories
+                                    }),
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -404,6 +533,8 @@ pub fn start_meeting_watcher(
                         );
                     }
                     let _ = app.emit("documents-changed", json!({}));
+                    drop(conn);
+                    crate::advisor::spawn_background_embedding_sync(db.clone(), root.clone());
                 }
                 Err(e) => {
                     logging::append_app_log(&root, &format!("[watcher] 同步文档失败: {e}"));

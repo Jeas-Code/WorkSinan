@@ -39,6 +39,7 @@ import {
   mergeWorkDirHistory,
 } from "./tasks/helpers";
 import type { DetailTabKey, FilterKey, GroupKey } from "./tasks/helpers";
+import { summarizeDependencies } from "./tasks/autonomyHelpers";
 import { TaskCard } from "./tasks/TaskCard";
 import { TaskFormModal } from "./tasks/TaskFormModal";
 import { TaskDetailDrawer } from "./tasks/TaskDetailDrawer";
@@ -220,6 +221,12 @@ export default function TasksView({ bootstrap, notify }: Props) {
     return map;
   }, [employees]);
 
+  const taskMap = useMemo(() => {
+    const map = new Map<string, TaskItem>();
+    for (const item of tasks) map.set(item.id, item);
+    return map;
+  }, [tasks]);
+
   const groups = useMemo(
     () => groupTasks(tasks, groupBy, tagOptions),
     [tasks, groupBy, tagOptions],
@@ -336,11 +343,23 @@ export default function TasksView({ bootstrap, notify }: Props) {
     await loadTasks({ append: true, size: pageSize });
   };
 
-  const handleReview = async (task: TaskItem, approved: boolean, note: string) => {
+  const handleReview = async (
+    task: TaskItem,
+    approved: boolean,
+    note: string,
+    archiveToKnowledge = false,
+  ) => {
     setBusyId(task.id);
     try {
-      await api.reviewTask(task.id, approved, note);
-      notify(approved ? "任务审核通过" : "任务已打回待办", "success");
+      await api.reviewTask(task.id, approved, note, archiveToKnowledge);
+      notify(
+        approved
+          ? archiveToKnowledge
+            ? "任务审核通过并已沉淀至知识库"
+            : "任务审核通过"
+          : "任务已打回待办",
+        "success",
+      );
       setReviewTarget(null);
       setDetail(null);
       await loadTasks();
@@ -384,6 +403,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
         toolName={info?.name ?? task.assignedTool ?? "未分配"}
         toolMode={info?.mode}
         employee={employee}
+        depSummary={summarizeDependencies(task, taskMap)}
         busy={busyId === task.id}
         onDispatch={handleDispatch}
         onAbort={handleAbort}
@@ -611,7 +631,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
           task={reviewTarget}
           busy={busyId === reviewTarget.id}
           onClose={() => setReviewTarget(null)}
-          onSubmit={(approved, note) => void handleReview(reviewTarget, approved, note)}
+          onSubmit={(approved, note, archiveToKnowledge) =>
+            void handleReview(reviewTarget, approved, note, archiveToKnowledge)
+          }
         />
       ) : null}
 

@@ -30,6 +30,8 @@ pub struct TriggerInputDto {
     pub priority: Option<i64>,
     pub tags: Option<Vec<String>>,
     pub context_doc_ids: Option<Vec<String>>,
+    pub playbook_id: Option<String>,
+    pub employee_id: Option<String>,
 }
 
 #[tauri::command]
@@ -77,6 +79,14 @@ pub fn create_trigger(
         priority: input.priority.unwrap_or(0).clamp(0, 2),
         tags,
         context_doc_ids,
+        playbook_id: input
+            .playbook_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        employee_id: input
+            .employee_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         last_run_at: None,
         next_run_at: Some(next_run_at),
         created_at: now.clone(),
@@ -136,6 +146,28 @@ pub fn update_trigger(
         priority: input.priority.unwrap_or(existing.priority).clamp(0, 2),
         tags,
         context_doc_ids,
+        playbook_id: match input.playbook_id {
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            }
+            None => existing.playbook_id,
+        },
+        employee_id: match input.employee_id {
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            }
+            None => existing.employee_id,
+        },
         last_run_at: existing.last_run_at,
         next_run_at: Some(next_run_at),
         created_at: existing.created_at,
@@ -177,24 +209,69 @@ pub fn run_trigger_now(
         let trigger = db::get_trigger(&conn, &id)?.ok_or_else(|| "定时触发器不存在".to_string())?;
         let title = trigger.task_title.replace("{date}", &today);
         let desc = trigger.task_description.replace("{date}", &today);
-        let mut task = Task::new(
-            title,
-            desc,
-            trigger.assigned_tool.clone(),
-            trigger.auto_run,
-            trigger.context_doc_ids.clone(),
-        );
-        task.work_dir = trigger.work_dir.clone();
-        task.verify_cmd = trigger.verify_cmd.clone();
-        task.auto_approve = trigger.auto_approve;
-        task.max_retries = trigger.max_retries;
-        task.priority = trigger.priority;
-        task.tags = trigger.tags.clone();
-        db::insert_task(&conn, &task)?;
+        let first_task = if let Some(pb_id) = trigger
+            .playbook_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut tasks = build_playbook_tasks(
+                &conn,
+                pb_id,
+                &title,
+                trigger.work_dir.clone(),
+                trigger.assigned_tool.clone(),
+                trigger.verify_cmd.clone(),
+                trigger.auto_run,
+            )?;
+            for t in &mut tasks {
+                if !trigger.context_doc_ids.is_empty() {
+                    t.context_doc_ids = trigger.context_doc_ids.clone();
+                }
+                db::insert_task(&conn, t)?;
+            }
+            tasks
+                .into_iter()
+                .next()
+                .ok_or_else(|| "流水线未生成任何任务".to_string())?
+        } else {
+            let emp = trigger
+                .employee_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|eid| db::get_employee(&conn, eid).ok().flatten());
+            let resolved_tool = trigger
+                .assigned_tool
+                .clone()
+                .or_else(|| emp.as_ref().and_then(|e| e.tool_key.clone()));
+            let mut task = Task::new(
+                title,
+                desc,
+                resolved_tool,
+                trigger.auto_run,
+                trigger.context_doc_ids.clone(),
+            );
+            task.employee_id = emp.as_ref().map(|e| e.id.clone());
+            task.work_dir = trigger
+                .work_dir
+                .clone()
+                .or_else(|| emp.as_ref().and_then(|e| e.default_work_dir.clone()));
+            task.verify_cmd = trigger
+                .verify_cmd
+                .clone()
+                .or_else(|| emp.as_ref().and_then(|e| e.default_verify_cmd.clone()));
+            task.auto_approve = trigger.auto_approve;
+            task.max_retries = trigger.max_retries;
+            task.priority = trigger.priority;
+            task.tags = trigger.tags.clone();
+            db::insert_task(&conn, &task)?;
+            task
+        };
         if let Ok(next_at) = db::compute_next_run(&trigger.schedule_kind, &trigger.schedule_value) {
             let _ = db::mark_trigger_fired(&conn, &trigger.id, &now_str, &next_at);
         }
-        task
+        first_task
     };
     let _ = app.emit(
         "tasks-changed",
@@ -246,11 +323,21 @@ pub async fn answer_clarification(
 
 // ------------------------------------------------------------------ Playbook 流水线
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybookStepDto {
     pub title: String,
     pub role: String,
+    #[serde(default)]
+    pub prompt_template: String,
+    #[serde(default)]
+    pub auto_approve: bool,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub assigned_tool: Option<String>,
+    #[serde(default)]
+    pub employee_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,7 +347,18 @@ pub struct PlaybookDto {
     pub name: String,
     pub description: String,
     pub steps: Vec<PlaybookStepDto>,
+    pub tags: Vec<String>,
     pub custom: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveCustomPlaybookInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub steps: Vec<PlaybookStepDto>,
+    pub tags: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -276,16 +374,32 @@ pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
                 PlaybookStepDto {
                     title: "步骤 1：复现问题并定位根因".to_string(),
                     role: "分析与方案设计".to_string(),
+                    prompt_template: "围绕目标「{topic}」定位根因与影响范围，给出清晰修复方案并写入 RESULT.md（本步只分析，不改核心业务代码）。".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
                 },
                 PlaybookStepDto {
                     title: "步骤 2：编写修复代码与单元测试".to_string(),
                     role: "编码实现 + 验收门禁".to_string(),
+                    prompt_template: "严格按照前置任务给出的根因与修复方案，完成「{topic}」的代码修改与单元测试，确保验收命令通过。".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
                 },
                 PlaybookStepDto {
                     title: "步骤 3：变更审查与总结说明".to_string(),
                     role: "Diff Review + 交付摘要".to_string(),
+                    prompt_template: "检查前置任务针对「{topic}」的全部代码变更与测试结果，输出审查结论、潜在风险与变更摘要到 RESULT.md。".to_string(),
+                    auto_approve: false,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
                 },
             ],
+            tags: vec!["代码修复".to_string()],
             custom: false,
         },
         PlaybookDto {
@@ -298,12 +412,23 @@ pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
                 PlaybookStepDto {
                     title: "步骤 1：资料收集与核心大纲".to_string(),
                     role: "信息检索与结构化".to_string(),
+                    prompt_template: "围绕「{topic}」检索本地知识库、会议纪要与相关资料，提炼关键事实与对比维度，输出结构化大纲到 RESULT.md。".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
                 },
                 PlaybookStepDto {
                     title: "步骤 2：撰写完整报告并沉淀知识库".to_string(),
                     role: "报告交付 + 知识反哺".to_string(),
+                    prompt_template: "基于前置调研大纲撰写完整的「{topic}」分析报告写入产物目录，并将核心结论通过 MCP write_workspace_doc 沉淀至知识库。".to_string(),
+                    auto_approve: false,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
                 },
             ],
+            tags: vec!["调研".to_string()],
             custom: false,
         },
         PlaybookDto {
@@ -314,7 +439,13 @@ pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
             steps: vec![PlaybookStepDto {
                 title: "汇总当日变更与会议待办并输出日报".to_string(),
                 role: "自动巡检 + 汇总交付".to_string(),
+                prompt_template: "扫描工作目录近期 Git 提交与会议纪要，围绕「{topic}」生成今日进展、阻塞项与明日优先事项，写入 RESULT.md。".to_string(),
+                auto_approve: true,
+                verify_cmd: None,
+                assigned_tool: None,
+                employee_id: None,
             }],
+            tags: vec!["日报".to_string()],
             custom: false,
         },
     ];
@@ -331,14 +462,119 @@ pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
                         .map(|s| PlaybookStepDto {
                             title: s.title,
                             role: s.role,
+                            prompt_template: s.prompt_template,
+                            auto_approve: s.auto_approve,
+                            verify_cmd: s.verify_cmd,
+                            assigned_tool: s.assigned_tool,
+                            employee_id: s.employee_id,
                         })
                         .collect(),
+                    tags: pb.tags,
                     custom: true,
                 });
             }
         }
     }
     list
+}
+
+#[tauri::command]
+pub fn save_custom_playbook(
+    state: State<'_, AppState>,
+    input: SaveCustomPlaybookInput,
+) -> Result<PlaybookDto, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("请填写流水线名称".to_string());
+    }
+    let steps: Vec<db::CustomPlaybookStep> = input
+        .steps
+        .into_iter()
+        .filter_map(|s| {
+            let title = s.title.trim().to_string();
+            if title.is_empty() {
+                return None;
+            }
+            Some(db::CustomPlaybookStep {
+                title,
+                role: s.role.trim().to_string(),
+                prompt_template: s.prompt_template.trim().to_string(),
+                auto_approve: s.auto_approve,
+                verify_cmd: s
+                    .verify_cmd
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+                assigned_tool: s
+                    .assigned_tool
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+                employee_id: s
+                    .employee_id
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+            })
+        })
+        .collect();
+    if steps.is_empty() {
+        return Err("请至少保留 1 个有效子任务步骤".to_string());
+    }
+    let description = input.description.unwrap_or_default().trim().to_string();
+    let tags = db::normalize_tags(&input.tags.unwrap_or_default()).unwrap_or_default();
+    let now = db::now_string();
+    let existing_id = input
+        .id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let pb = if let Some(id) = existing_id {
+        let existing = db::get_custom_playbook(&conn, &id)?
+            .ok_or_else(|| "自定义 Playbook 不存在".to_string())?;
+        let updated = db::CustomPlaybook {
+            id: existing.id,
+            name,
+            description,
+            steps,
+            tags,
+            created_at: existing.created_at,
+            updated_at: now,
+        };
+        db::update_custom_playbook(&conn, &updated)?;
+        updated
+    } else {
+        let created = db::CustomPlaybook {
+            id: format!("custom_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            name,
+            description,
+            steps,
+            tags,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db::insert_custom_playbook(&conn, &created)?;
+        created
+    };
+
+    Ok(PlaybookDto {
+        id: pb.id,
+        name: pb.name,
+        description: pb.description,
+        steps: pb
+            .steps
+            .into_iter()
+            .map(|s| PlaybookStepDto {
+                title: s.title,
+                role: s.role,
+                prompt_template: s.prompt_template,
+                auto_approve: s.auto_approve,
+                verify_cmd: s.verify_cmd,
+                assigned_tool: s.assigned_tool,
+                employee_id: s.employee_id,
+            })
+            .collect(),
+        tags: pb.tags,
+        custom: true,
+    })
 }
 
 #[derive(Deserialize)]
@@ -352,32 +588,32 @@ pub struct RunPlaybookInput {
     pub auto_run: Option<bool>,
 }
 
-#[tauri::command]
-pub fn run_playbook(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    input: RunPlaybookInput,
+/// 根据 Playbook ID 展开生成带 `depends_on` 依赖链的一组串联任务（供手动拉起与定时触发器共用）
+pub(crate) fn build_playbook_tasks(
+    conn: &rusqlite::Connection,
+    playbook_id: &str,
+    topic: &str,
+    work_dir: Option<String>,
+    assigned_tool: Option<String>,
+    verify_cmd: Option<String>,
+    auto_run: bool,
 ) -> Result<Vec<Task>, String> {
-    let topic = input.topic.trim();
+    let topic = topic.trim();
     if topic.is_empty() {
         return Err("请填写流水线主题或目标".to_string());
     }
-    let auto_run = input.auto_run.unwrap_or(true);
-    let work_dir = input
-        .work_dir
+    let work_dir = work_dir
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let assigned_tool = input
-        .assigned_tool
+    let assigned_tool = assigned_tool
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let verify_cmd = input
-        .verify_cmd
+    let verify_cmd = verify_cmd
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     let mut created: Vec<Task> = Vec::new();
-    match input.playbook_id.as_str() {
+    match playbook_id {
         "code_fix_pipeline" => {
             let mut t1 = Task::new(
                 format!("[1/3 定位] {topic}"),
@@ -465,12 +701,15 @@ pub fn run_playbook(
             created.push(t1);
         }
         other => {
-            let custom_pb = {
-                let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-                db::get_custom_playbook(&conn, other)?
-            }
-            .ok_or_else(|| format!("未知 Playbook 模板: {other}"))?;
+            let custom_pb = db::get_custom_playbook(conn, other)?
+                .ok_or_else(|| format!("未知 Playbook 模板: {other}"))?;
             let total = custom_pb.steps.len().max(1);
+            let any_step_verify = custom_pb.steps.iter().any(|s| {
+                s.verify_cmd
+                    .as_deref()
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+            });
             let mut prev_id: Option<String> = None;
             for (idx, step) in custom_pb.steps.iter().enumerate() {
                 let step_title = if step.title.contains("{topic}") {
@@ -486,19 +725,43 @@ pub fn run_playbook(
                 } else {
                     step.prompt_template.replace("{topic}", topic)
                 };
-                let mut t = Task::new(
-                    step_title,
-                    desc,
-                    assigned_tool.clone(),
-                    auto_run,
-                    Vec::new(),
-                );
-                t.work_dir = work_dir.clone();
+                let emp = step
+                    .employee_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|eid| db::get_employee(conn, eid).ok().flatten());
+                let step_tool = step
+                    .assigned_tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| emp.as_ref().and_then(|e| e.tool_key.clone()))
+                    .or_else(|| assigned_tool.clone());
+                let mut t = Task::new(step_title, desc, step_tool, auto_run, Vec::new());
+                t.employee_id = emp.as_ref().map(|e| e.id.clone());
+                t.work_dir = work_dir
+                    .clone()
+                    .or_else(|| emp.as_ref().and_then(|e| e.default_work_dir.clone()));
                 if let Some(pid) = prev_id.clone() {
                     t.depends_on = vec![pid];
                 }
-                if idx + 1 == total {
+                let step_verify = step
+                    .verify_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| emp.as_ref().and_then(|e| e.default_verify_cmd.clone()));
+                if let Some(cmd) = step_verify {
+                    t.verify_cmd = Some(cmd);
+                    t.max_retries = 2;
+                } else if !any_step_verify && idx + 1 == total {
                     t.verify_cmd = verify_cmd.clone();
+                    if t.verify_cmd.is_some() {
+                        t.max_retries = 2;
+                    }
                 }
                 t.auto_approve = step.auto_approve;
                 t.priority = 1;
@@ -510,13 +773,31 @@ pub fn run_playbook(
             }
         }
     }
+    Ok(created)
+}
 
-    {
+#[tauri::command]
+pub fn run_playbook(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: RunPlaybookInput,
+) -> Result<Vec<Task>, String> {
+    let created = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        for task in &created {
+        let tasks = build_playbook_tasks(
+            &conn,
+            &input.playbook_id,
+            &input.topic,
+            input.work_dir,
+            input.assigned_tool,
+            input.verify_cmd,
+            input.auto_run.unwrap_or(true),
+        )?;
+        for task in &tasks {
             db::insert_task(&conn, task)?;
         }
-    }
+        tasks
+    };
     let _ = app.emit(
         "tasks-changed",
         json!({ "reason": "playbook-created", "count": created.len() }),

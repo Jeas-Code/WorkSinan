@@ -827,53 +827,92 @@ pub fn embedding_index_status(
     })
 }
 
-/// FTS5 + 云端语义向量混合检索（RRF 倒数排名融合）
-pub fn hybrid_search_documents(
+/// FTS5 + 云端语义向量混合检索（RRF 倒数排名融合），支持完整过滤条件（类型 / 标签 / 时间范围）
+pub fn hybrid_search_documents_with_options(
     conn: &Connection,
     query: &str,
     query_vec: Option<&[f32]>,
     model: &str,
-    doc_type: Option<&str>,
-    limit: usize,
+    opts: &super::DocumentSearchOptions<'_>,
 ) -> Result<Vec<super::DocumentHit>, String> {
-    let limit = limit.clamp(1, 30);
+    let limit = opts.limit.unwrap_or(10).clamp(1, 30);
     let fts_hits = super::search_documents_with_options(
         conn,
         query,
         &super::DocumentSearchOptions {
-            doc_type,
+            doc_type: opts.doc_type,
+            tag: opts.tag,
+            updated_after: opts.updated_after,
+            updated_before: opts.updated_before,
             limit: Some(limit * 2),
-            ..Default::default()
         },
     )?;
 
     let Some(qvec) = query_vec.filter(|v| !v.is_empty()) else {
         return Ok(fts_hits.into_iter().take(limit).collect());
     };
+    let model_trimmed = model.trim();
+    if model_trimmed.is_empty() {
+        return Ok(fts_hits.into_iter().take(limit).collect());
+    }
+
+    let tag_filter = opts
+        .tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let updated_after = opts.updated_after.map(str::trim).filter(|s| !s.is_empty());
+    let updated_before = opts.updated_before.map(str::trim).filter(|s| !s.is_empty());
 
     let mut vec_scored: Vec<(String, f64)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT e.doc_id, e.vector_blob, d.doc_type
+                "SELECT e.doc_id, e.vector_blob, d.doc_type, COALESCE(d.tags, ''), COALESCE(d.updated_at, '')
                  FROM doc_embeddings e
                  JOIN documents d ON d.id = e.doc_id
                  WHERE e.model = ?1",
             )
             .map_err(|e| format!("查询向量表失败: {e}"))?;
         let rows = stmt
-            .query_map(params![model.trim()], |row| {
+            .query_map(params![model_trimmed], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(|e| format!("遍历向量失败: {e}"))?;
         for row in rows.flatten() {
-            let (doc_id, blob, dt) = row;
-            if let Some(expected_type) = doc_type {
+            let (doc_id, blob, dt, tags, updated_at) = row;
+            if let Some(expected_type) = opts.doc_type {
                 if dt != expected_type {
+                    continue;
+                }
+            }
+            if let Some(ref target_tag) = tag_filter {
+                let matched = tags
+                    .split(',')
+                    .map(|t| t.trim().to_lowercase())
+                    .any(|t| t == *target_tag);
+                if !matched {
+                    continue;
+                }
+            }
+            if let Some(after) = updated_after {
+                if updated_at.as_str() < after {
+                    continue;
+                }
+            }
+            if let Some(before) = updated_before {
+                let bound = if before.len() == 10 {
+                    format!("{before} 23:59:59")
+                } else {
+                    before.to_string()
+                };
+                if updated_at > bound {
                     continue;
                 }
             }
@@ -926,6 +965,28 @@ pub fn hybrid_search_documents(
         .collect())
 }
 
+/// FTS5 + 云端语义向量混合检索（RRF 倒数排名融合）
+pub fn hybrid_search_documents(
+    conn: &Connection,
+    query: &str,
+    query_vec: Option<&[f32]>,
+    model: &str,
+    doc_type: Option<&str>,
+    limit: usize,
+) -> Result<Vec<super::DocumentHit>, String> {
+    hybrid_search_documents_with_options(
+        conn,
+        query,
+        query_vec,
+        model,
+        &super::DocumentSearchOptions {
+            doc_type,
+            limit: Some(limit),
+            ..Default::default()
+        },
+    )
+}
+
 // ------------------------------------------------------------------ Phase 3: 自定义 Playbook 沉淀
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -937,6 +998,12 @@ pub struct CustomPlaybookStep {
     pub prompt_template: String,
     #[serde(default)]
     pub auto_approve: bool,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub assigned_tool: Option<String>,
+    #[serde(default)]
+    pub employee_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -968,6 +1035,30 @@ pub fn insert_custom_playbook(conn: &Connection, pb: &CustomPlaybook) -> Result<
         ],
     )
     .map_err(|e| format!("保存自定义 Playbook 失败: {e}"))?;
+    Ok(())
+}
+
+pub fn update_custom_playbook(conn: &Connection, pb: &CustomPlaybook) -> Result<(), String> {
+    let steps_json = serde_json::to_string(&pb.steps).unwrap_or_else(|_| "[]".into());
+    let tags_json = serde_json::to_string(&pb.tags).unwrap_or_else(|_| "[]".into());
+    let changed = conn
+        .execute(
+            "UPDATE custom_playbooks
+             SET name = ?1, description = ?2, steps_json = ?3, tags = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                pb.name.trim(),
+                pb.description.trim(),
+                steps_json,
+                tags_json,
+                pb.updated_at,
+                pb.id,
+            ],
+        )
+        .map_err(|e| format!("更新自定义 Playbook 失败: {e}"))?;
+    if changed == 0 {
+        return Err("自定义 Playbook 不存在".to_string());
+    }
     Ok(())
 }
 
@@ -1101,5 +1192,119 @@ mod tests {
         let feedbacks = list_recent_dismissed_feedback(&conn, 5).unwrap();
         assert_eq!(feedbacks.len(), 1);
         assert_eq!(feedbacks[0].1, "已线下处理");
+    }
+
+    #[test]
+    fn custom_playbook_crud_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("pb.db")).unwrap();
+        let now = now_string();
+        let pb = CustomPlaybook {
+            id: "custom_demo01".to_string(),
+            name: "需求拆解到单测".to_string(),
+            description: "自定义两步流水线".to_string(),
+            steps: vec![
+                CustomPlaybookStep {
+                    title: "梳理方案".to_string(),
+                    role: "架构分析".to_string(),
+                    prompt_template: "围绕「{topic}」输出技术方案".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: Some("claude_cli".to_string()),
+                    employee_id: Some("emp-jase".to_string()),
+                },
+                CustomPlaybookStep {
+                    title: "编码与自测".to_string(),
+                    role: "实现交付".to_string(),
+                    prompt_template: "根据前置方案实现「{topic}」".to_string(),
+                    auto_approve: false,
+                    verify_cmd: Some("cargo test".to_string()),
+                    assigned_tool: None,
+                    employee_id: None,
+                },
+            ],
+            tags: vec!["研发".to_string()],
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        insert_custom_playbook(&conn, &pb).unwrap();
+        let loaded = get_custom_playbook(&conn, &pb.id).unwrap().unwrap();
+        assert_eq!(loaded.steps.len(), 2);
+        assert_eq!(loaded.steps[0].assigned_tool.as_deref(), Some("claude_cli"));
+        assert_eq!(loaded.steps[1].verify_cmd.as_deref(), Some("cargo test"));
+
+        let mut updated = loaded.clone();
+        updated.name = "需求拆解到单测（新版）".to_string();
+        updated.steps.pop();
+        updated.updated_at = now_string();
+        update_custom_playbook(&conn, &updated).unwrap();
+
+        let reloaded = get_custom_playbook(&conn, &pb.id).unwrap().unwrap();
+        assert_eq!(reloaded.name, "需求拆解到单测（新版）");
+        assert_eq!(reloaded.steps.len(), 1);
+
+        delete_custom_playbook(&conn, &pb.id).unwrap();
+        assert!(get_custom_playbook(&conn, &pb.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn hybrid_search_with_options_recalls_semantic_match_and_respects_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("hybrid.db")).unwrap();
+
+        crate::db::upsert_document(
+            &conn,
+            "knowledge",
+            "knowledge/reconcile.md",
+            "应收应付对账差额处理规范",
+            "财务,ERP",
+            "差额容忍度说明",
+            "差额在 0.01 元以内自动抹平。",
+            "2026-12-03 10:00:00",
+        )
+        .unwrap();
+        crate::db::upsert_document(
+            &conn,
+            "meeting",
+            "meetings/old.md",
+            "旧版对账讨论",
+            "行政",
+            "历史记录",
+            "旧版会议纪要",
+            "2026-10-01 10:00:00",
+        )
+        .unwrap();
+
+        let docs = crate::db::list_documents(&conn, None).unwrap();
+        let k_doc = docs
+            .iter()
+            .find(|d| d.rel_path == "knowledge/reconcile.md")
+            .unwrap();
+        let m_doc = docs
+            .iter()
+            .find(|d| d.rel_path == "meetings/old.md")
+            .unwrap();
+
+        upsert_doc_embedding(&conn, &k_doc.id, "text-embed", "h1", &[1.0, 0.0, 0.0]).unwrap();
+        upsert_doc_embedding(&conn, &m_doc.id, "text-embed", "h2", &[0.99, 0.1, 0.0]).unwrap();
+
+        // 查询词与文档标题/正文完全无字面重合，仅靠语义向量召回，同时验证 tag 与时间过滤
+        let hits = hybrid_search_documents_with_options(
+            &conn,
+            "发票核销尾差精度",
+            Some(&[1.0, 0.0, 0.0]),
+            "text-embed",
+            &crate::db::DocumentSearchOptions {
+                doc_type: Some("knowledge"),
+                tag: Some("财务"),
+                updated_after: Some("2026-12-01"),
+                updated_before: Some("2026-12-06"),
+                limit: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel_path, "knowledge/reconcile.md");
+        assert!(hits[0].snippet.contains("语义相关"));
     }
 }

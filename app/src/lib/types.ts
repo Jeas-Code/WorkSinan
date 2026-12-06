@@ -305,6 +305,21 @@ export interface TodoItem {
   line: number;
 }
 
+export interface MeetingActionDraft {
+  title: string;
+  description: string;
+  priority: number;
+  tags: string[];
+}
+
+export interface MeetingDistillResult {
+  mode: "cloud_llm" | "rule_based" | string;
+  summary: string;
+  decisions: string[];
+  risks: string[];
+  actionItems: MeetingActionDraft[];
+}
+
 export interface ToolQuota {
   key: string;
   name: string;
@@ -385,7 +400,7 @@ export interface TriggerItem {
   id: string;
   name: string;
   enabled: boolean;
-  scheduleKind: "daily" | "interval" | string;
+  scheduleKind: "daily" | "weekly" | "interval" | string;
   scheduleValue: string;
   taskTitle: string;
   taskDescription: string;
@@ -398,6 +413,8 @@ export interface TriggerItem {
   priority: number;
   tags: string[];
   contextDocIds?: string[];
+  playbookId?: string | null;
+  employeeId?: string | null;
   lastRunAt?: string | null;
   nextRunAt?: string | null;
   createdAt: string;
@@ -407,7 +424,7 @@ export interface TriggerItem {
 export interface TriggerInput {
   name: string;
   enabled?: boolean;
-  scheduleKind: "daily" | "interval";
+  scheduleKind: "daily" | "weekly" | "interval";
   scheduleValue: string;
   taskTitle: string;
   taskDescription?: string;
@@ -420,11 +437,18 @@ export interface TriggerInput {
   priority?: number;
   tags?: string[];
   contextDocIds?: string[];
+  playbookId?: string | null;
+  employeeId?: string | null;
 }
 
 export interface PlaybookStep {
   title: string;
   role: string;
+  promptTemplate?: string;
+  autoApprove?: boolean;
+  verifyCmd?: string | null;
+  assignedTool?: string | null;
+  employeeId?: string | null;
 }
 
 export interface PlaybookItem {
@@ -432,7 +456,16 @@ export interface PlaybookItem {
   name: string;
   description: string;
   steps: PlaybookStep[];
+  tags?: string[];
   custom?: boolean;
+}
+
+export interface SaveCustomPlaybookInput {
+  id?: string | null;
+  name: string;
+  description?: string;
+  steps: PlaybookStep[];
+  tags?: string[];
 }
 
 export interface RunPlaybookInput {

@@ -321,6 +321,7 @@ pub fn save_chat_to_knowledge(
         db::get_document_by_rel(&conn, &rel_path)?
             .ok_or_else(|| "知识库索引同步失败".to_string())?
     };
+    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit("documents-changed", json!({ "reason": "chat-saved" }));
     Ok(doc)
 }

@@ -25,10 +25,12 @@ const MIGRATIONS: &[Migration] = &[
     (14, migrate_chat_group_context_limit),
     (15, migrate_watch_folders),
     (16, migrate_chat_message_attachments),
+    (17, migrate_trigger_playbook),
+    (18, migrate_trigger_employee),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 16;
+pub const LATEST_VERSION: i64 = 18;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -653,6 +655,16 @@ fn migrate_chat_message_attachments(conn: &Connection) -> Result<(), String> {
         "attachments",
         "TEXT NOT NULL DEFAULT '[]'",
     )
+}
+
+/// v17：定时触发器支持直接绑定 Playbook 流水线模板（playbook_id）
+fn migrate_trigger_playbook(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "triggers", "playbook_id", "TEXT")
+}
+
+/// v18：定时触发器支持直接指派数字员工（employee_id）
+fn migrate_trigger_employee(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "triggers", "employee_id", "TEXT")
 }
 
 #[cfg(test)]

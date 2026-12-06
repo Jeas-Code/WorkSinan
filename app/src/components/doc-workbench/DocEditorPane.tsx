@@ -12,6 +12,7 @@ import {
   Loader2,
   Pencil,
   Save,
+  Sparkles,
   SquareArrowOutUpRight,
   Tag,
   Trash2,
@@ -38,6 +39,8 @@ interface DocEditorPaneProps {
   enableTodoExtract?: boolean;
   extracting: boolean;
   onExtractTodos: () => void;
+  distilling?: boolean;
+  onDistillMeeting?: () => void;
   onSave: () => void;
   onRename: () => void;
   onEditTags: () => void;
@@ -60,6 +63,8 @@ export function DocEditorPane({
   enableTodoExtract,
   extracting,
   onExtractTodos,
+  distilling,
+  onDistillMeeting,
   onSave,
   onRename,
   onEditTags,
@@ -146,6 +151,20 @@ export function DocEditorPane({
           </p>
         </div>
         <div className="flex items-center gap-1.5">
+          {enableTodoExtract && onDistillMeeting ? (
+            <SecondaryButton
+              onClick={onDistillMeeting}
+              disabled={distilling}
+              title="AI / 规则双引擎提炼会议核心结论、关键决策、风险与行动项"
+            >
+              {distilling ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Sparkles size={13} className="text-indigo-500" />
+              )}
+              智能提炼
+            </SecondaryButton>
+          ) : null}
           {enableTodoExtract ? (
             <SecondaryButton onClick={onExtractTodos} disabled={extracting}>
               {extracting ? (

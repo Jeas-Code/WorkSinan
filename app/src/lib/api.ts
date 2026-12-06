@@ -33,6 +33,7 @@ import type {
   ReflectionRun,
   RunPlaybookInput,
   SaveCloudLlmInput,
+  SaveCustomPlaybookInput,
   SaveMemoryInput,
   SchedulerStatus,
   SendChatMessageResult,
@@ -49,6 +50,7 @@ import type {
   ToolProbe,
   ToolQuota,
   ToolRecommendation,
+  MeetingDistillResult,
   TodoItem,
   TrashItem,
   DetectedWatchDir,
@@ -153,8 +155,20 @@ export const api = {
     invoke<string>("read_task_attachment", { id, attachmentId }),
   /** 把附件文件写进系统剪贴板，可直接粘进 CLI / AI 客户端 */
   copyTaskAttachments: (id: string) => invoke<number>("copy_task_attachments", { id }),
-  reviewTask: (id: string, approved: boolean, note?: string) =>
-    invoke<void>("review_task", { id, approved, note: note ?? null }),
+  reviewTask: (
+    id: string,
+    approved: boolean,
+    note?: string,
+    archiveToKnowledge?: boolean,
+  ) =>
+    invoke<void>("review_task", {
+      id,
+      approved,
+      note: note ?? null,
+      archiveToKnowledge: archiveToKnowledge ?? null,
+    }),
+  archiveTaskToKnowledge: (id: string) =>
+    invoke<DocumentItem>("archive_task_to_knowledge", { id }),
   listTaskRuns: (id: string) => invoke<TaskRun[]>("list_task_runs", { id }),
   listTags: () => invoke<TagInfo[]>("list_tags"),
   createTag: (name: string) => invoke<TagInfo>("create_tag", { name }),
@@ -168,6 +182,8 @@ export const api = {
       keyword,
       docType: docType ?? null,
     }),
+  distillMeetingDocument: (relPath: string) =>
+    invoke<MeetingDistillResult>("distill_meeting_document", { relPath }),
   getSchedulerStatus: () => invoke<SchedulerStatus>("get_scheduler_status"),
   listTrash: () => invoke<TrashItem[]>("list_trash"),
   restoreTrashItem: (name: string) =>
@@ -243,6 +259,8 @@ export const api = {
   answerClarification: (id: string, answer: string, dispatchNow = true) =>
     invoke<void>("answer_clarification", { id, answer, dispatchNow }),
   listPlaybooks: () => invoke<PlaybookItem[]>("list_playbooks"),
+  saveCustomPlaybook: (input: SaveCustomPlaybookInput) =>
+    invoke<PlaybookItem>("save_custom_playbook", { input }),
   runPlaybook: (input: RunPlaybookInput) => invoke<TaskItem[]>("run_playbook", { input }),
   getDailyDigest: () => invoke<DailyDigest>("get_daily_digest"),
   rotateWebhookToken: (clear = false) =>

@@ -18,9 +18,10 @@ export function ReviewModal({
   task: TaskItem;
   busy: boolean;
   onClose: () => void;
-  onSubmit: (approved: boolean, note: string) => void;
+  onSubmit: (approved: boolean, note: string, archiveToKnowledge: boolean) => void;
 }) {
   const [note, setNote] = useState("");
+  const [archiveToKnowledge, setArchiveToKnowledge] = useState(false);
   return (
     <Modal
       open
@@ -31,29 +32,43 @@ export function ReviewModal({
       footer={
         <>
           <SecondaryButton onClick={onClose}>取消</SecondaryButton>
-          <SecondaryButton onClick={() => onSubmit(false, note)} disabled={busy}>
+          <SecondaryButton onClick={() => onSubmit(false, note, false)} disabled={busy}>
             <XCircle size={13} /> 打回待办
           </SecondaryButton>
-          <PrimaryButton onClick={() => onSubmit(true, note)} disabled={busy}>
+          <PrimaryButton
+            onClick={() => onSubmit(true, note, archiveToKnowledge)}
+            disabled={busy}
+          >
             {busy ? (
               <Loader2 size={13} className="animate-spin" />
             ) : (
               <CheckCheck size={13} />
             )}
-            通过并完成
+            {archiveToKnowledge ? "通过并沉淀知识库" : "通过并完成"}
           </PrimaryButton>
         </>
       }
     >
-      <Field label="审核备注" hint="可选，打回时建议说明原因">
-        <textarea
-          value={note}
-          onChange={(event) => setNote(event.target.value)}
-          rows={4}
-          placeholder="例如：数据口径需要再确认 / 产物缺少对比表…"
-          className={textareaClass}
-        />
-      </Field>
+      <div className="space-y-3">
+        <Field label="审核备注" hint="可选，打回时建议说明原因">
+          <textarea
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            rows={4}
+            placeholder="例如：数据口径需要再确认 / 产物缺少对比表…"
+            className={textareaClass}
+          />
+        </Field>
+        <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs text-slate-700 hover:bg-slate-100/70">
+          <input
+            type="checkbox"
+            checked={archiveToKnowledge}
+            onChange={(event) => setArchiveToKnowledge(event.target.checked)}
+            className="rounded border-slate-300 text-indigo-600"
+          />
+          <span>通过时顺手将交付结论（RESULT.md）沉淀至知识库，供后续任务自动召回</span>
+        </label>
+      </div>
     </Modal>
   );
 }

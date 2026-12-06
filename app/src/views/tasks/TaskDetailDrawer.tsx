@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  BookPlus,
   CheckCheck,
   ClipboardCopy,
   FolderOpen,
   History,
+  Loader2,
   Maximize2,
   Minimize2,
   Package,
@@ -51,6 +53,20 @@ export function TaskDetailDrawer({
 }: TaskDetailDrawerProps) {
   const [tab, setTab] = useState<DetailTabKey>(initialTab);
   const [maximized, setMaximized] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+
+  const handleArchiveToKnowledge = useCallback(async () => {
+    if (archiving) return;
+    setArchiving(true);
+    try {
+      const doc = await api.archiveTaskToKnowledge(task.id);
+      notify(`已将交付结论沉淀至知识库「${doc.title}」`, "success");
+    } catch (error) {
+      notify(`沉淀知识库失败：${errText(error)}`, "error");
+    } finally {
+      setArchiving(false);
+    }
+  }, [archiving, notify, task.id]);
   const [phase, setPhase] = useState<"entering" | "open" | "closing">("entering");
   const [offset, setOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const panelRef = useRef<HTMLDivElement>(null);
@@ -208,6 +224,22 @@ export function TaskDetailDrawer({
                 className="flex items-center gap-1 rounded-md bg-violet-500/20 px-2 py-1 text-[11px] text-violet-200 transition hover:bg-violet-500/30"
               >
                 <CheckCheck size={13} /> 审核
+              </button>
+            ) : null}
+            {task.status === "done" || task.status === "waiting_review" ? (
+              <button
+                type="button"
+                disabled={archiving}
+                onClick={() => void handleArchiveToKnowledge()}
+                title="将本任务的 RESULT.md 交付结论沉淀为知识库文档，供后续同类任务自动召回"
+                className="flex items-center gap-1 rounded-md bg-teal-500/20 px-2 py-1 text-[11px] text-teal-200 transition hover:bg-teal-500/30 disabled:opacity-50"
+              >
+                {archiving ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <BookPlus size={13} />
+                )}
+                沉淀知识库
               </button>
             ) : null}
             {task.attachments.length > 0 ? (

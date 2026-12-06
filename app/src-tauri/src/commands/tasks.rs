@@ -145,6 +145,11 @@ pub fn create_task(
     let task = make_task(&state, input)?;
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if db::detect_dependency_cycle(&conn, &task.id, &task.depends_on)?.is_some() {
+            return Err(
+                "检测到循环依赖：所选前置任务直接或间接依赖当前任务，请调整依赖链".to_string(),
+            );
+        }
         db::insert_task(&conn, &task)?;
     }
     let _ = app.emit(
@@ -248,6 +253,11 @@ pub fn update_task(
     updated.created_at = existing.created_at.clone();
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if db::detect_dependency_cycle(&conn, &updated.id, &updated.depends_on)?.is_some() {
+            return Err(
+                "检测到循环依赖：所选前置任务直接或间接依赖当前任务，请调整依赖链".to_string(),
+            );
+        }
         db::update_task(&conn, &updated)?;
     }
     let _ = app.emit(
@@ -451,6 +461,91 @@ pub fn read_task_artifact(
     runner::read_artifact(&root, &resolve_task_output(task), &rel_path)
 }
 
+fn archive_task_result_to_knowledge(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    task: &Task,
+    review_note: Option<&str>,
+) -> Result<db::Document, String> {
+    let resolved = resolve_task_output(task.clone());
+    let dir = runner::artifact_dir(root, &resolved);
+    let result_body = fs::read_to_string(dir.join("RESULT.md"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let review_md = fs::read_to_string(dir.join("REVIEW.md"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if result_body.is_none() && review_md.is_none() && task.description.trim().is_empty() {
+        return Err("该任务尚未生成 RESULT.md 交付摘要，暂无法沉淀至知识库".to_string());
+    }
+
+    let mut tags: Vec<String> = task.tags.clone();
+    if !tags.iter().any(|t| t == "任务交付") {
+        tags.push("任务交付".to_string());
+    }
+    let rel_path = workspace::create_document(root, "knowledge", &task.title, &tags)?;
+    let existing_header = workspace::read_document(root, &rel_path)?;
+
+    let mut body = String::new();
+    body.push_str(&format!("- 来源任务 ID：`{}`\n", task.id));
+    if let Some(ref wd) = task.work_dir {
+        body.push_str(&format!("- 工作目录：`{wd}`\n"));
+    }
+    if let Some(ref tool) = task.assigned_tool {
+        body.push_str(&format!("- 执行工具：`{tool}`\n"));
+    }
+    body.push_str(&format!("- 沉淀时间：{}\n", db::now_string()));
+
+    if !task.description.trim().is_empty() {
+        body.push_str("\n## 任务背景与目标\n\n");
+        body.push_str(task.description.trim());
+        body.push('\n');
+    }
+    if let Some(res) = result_body {
+        body.push_str("\n## 交付结论（RESULT.md）\n\n");
+        body.push_str(&res);
+        body.push('\n');
+    }
+    if let Some(note) = review_note.map(str::trim).filter(|s| !s.is_empty()) {
+        body.push_str("\n## 审核备注\n\n");
+        body.push_str(note);
+        body.push('\n');
+    } else if let Some(rev) = review_md {
+        body.push_str("\n## 审核记录（REVIEW.md）\n\n");
+        body.push_str(&rev);
+        body.push('\n');
+    }
+
+    let full_content = format!("{existing_header}{body}\n");
+    workspace::save_document(root, &rel_path, &full_content)?;
+    let _ = workspace::sync_documents(conn, root)?;
+    db::get_document_by_rel(conn, &rel_path)?
+        .ok_or_else(|| "沉淀知识库文档后读取索引失败".to_string())
+}
+
+#[tauri::command]
+pub fn archive_task_to_knowledge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<db::Document, String> {
+    let root = task_root(&state)?;
+    let doc = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        archive_task_result_to_knowledge(&conn, &root, &task, task.review_note.as_deref())?
+    };
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "task-archived", "taskId": id, "relPath": doc.rel_path }),
+    );
+    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
+    Ok(doc)
+}
+
 #[tauri::command]
 pub fn review_task(
     app: AppHandle,
@@ -458,6 +553,7 @@ pub fn review_task(
     id: String,
     approved: bool,
     note: Option<String>,
+    archive_to_knowledge: Option<bool>,
 ) -> Result<(), String> {
     let root = state
         .config
@@ -466,6 +562,7 @@ pub fn review_task(
         .workspace_root
         .clone();
     let note = note.unwrap_or_default().trim().to_string();
+    let mut archived_rel: Option<String> = None;
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
@@ -492,8 +589,8 @@ pub fn review_task(
                 "pending_confirm",
             );
         }
-        let task = resolve_task_output(task);
-        let dir = runner::artifact_dir(&root, &task);
+        let task_resolved = resolve_task_output(task.clone());
+        let dir = runner::artifact_dir(&root, &task_resolved);
         let _ = fs::create_dir_all(&dir);
         let content = format!(
             "# 任务审核\n\n- 结论：{}\n- 审核时间：{}\n- 备注：{}\n",
@@ -506,11 +603,32 @@ pub fn review_task(
             }
         );
         let _ = fs::write(dir.join("REVIEW.md"), content);
+        if approved && archive_to_knowledge.unwrap_or(false) {
+            if let Ok(doc) = archive_task_result_to_knowledge(
+                &conn,
+                &root,
+                &task,
+                if note.is_empty() {
+                    None
+                } else {
+                    Some(note.as_str())
+                },
+            ) {
+                archived_rel = Some(doc.rel_path);
+            }
+        }
     }
     let _ = app.emit(
         "tasks-changed",
         json!({ "reason": if approved { "approved" } else { "rejected" }, "taskId": id }),
     );
+    if let Some(rel_path) = archived_rel {
+        let _ = app.emit(
+            "documents-changed",
+            json!({ "reason": "task-archived", "taskId": id, "relPath": rel_path }),
+        );
+        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
+    }
     Ok(())
 }
 

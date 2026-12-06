@@ -70,10 +70,12 @@ pub fn create_document(
         .workspace_root
         .clone();
     let rel_path = workspace::create_document(&root, &doc_type, &title, &tags.unwrap_or_default())?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let doc =
-        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引创建失败".to_string())?;
+    let doc = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_documents(&conn, &root)?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引创建失败".to_string())?
+    };
+    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit("documents-changed", json!({}));
     Ok(doc)
 }
@@ -103,10 +105,12 @@ pub fn save_document(
         }
     }
     workspace::save_document(&root, &rel_path, &content)?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let doc =
-        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?;
+    let doc = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_documents(&conn, &root)?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?
+    };
+    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit("documents-changed", json!({}));
     Ok(doc)
 }
@@ -294,6 +298,9 @@ pub async fn import_documents(
     let result =
         import::import_documents(&conn, &root, &doc_type, &paths, &tags.unwrap_or_default())?;
     drop(conn);
+    if !result.imported.is_empty() {
+        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
+    }
     let _ = app.emit(
         "documents-changed",
         json!({ "reason": "imported", "count": result.imported.len() }),
@@ -302,13 +309,44 @@ pub async fn import_documents(
 }
 
 #[tauri::command]
-pub fn search_documents(
+pub async fn search_documents(
     state: State<'_, AppState>,
     keyword: String,
     doc_type: Option<String>,
 ) -> Result<Vec<db::DocumentHit>, String> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = task_root(&state)?;
+    let query_embedding = crate::advisor::try_embed_query(&root, trimmed).await;
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    db::search_documents(&conn, &keyword, doc_type.as_deref())
+    if let Some((ref model, ref vec)) = query_embedding {
+        let opts = db::DocumentSearchOptions {
+            doc_type: doc_type.as_deref(),
+            tag: None,
+            updated_after: None,
+            updated_before: None,
+            limit: Some(50),
+        };
+        db::hybrid_search_documents_with_options(&conn, trimmed, Some(vec.as_slice()), model, &opts)
+    } else {
+        db::search_documents(&conn, trimmed, doc_type.as_deref())
+    }
+}
+
+#[tauri::command]
+pub async fn distill_meeting_document(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<crate::advisor::MeetingDistillResult, String> {
+    let root = task_root(&state)?;
+    let doc = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::get_document_by_rel(&conn, &rel_path)?
+            .ok_or_else(|| format!("文档不存在: {rel_path}"))?
+    };
+    crate::advisor::distill_meeting_document(&root, &doc).await
 }
 
 // ------------------------------------------------------------------ 命令：多模态工作区资源

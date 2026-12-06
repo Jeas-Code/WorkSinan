@@ -740,6 +740,8 @@ pub fn execute_insight_action(
                     })
                     .unwrap_or_default(),
                 context_doc_ids: Vec::new(),
+                playbook_id: None,
+                employee_id: None,
                 last_run_at: None,
                 next_run_at: Some(next_run_at),
                 created_at: now.clone(),
@@ -812,12 +814,18 @@ pub fn execute_insight_action(
                             role: "方案梳理".to_string(),
                             prompt_template: String::new(),
                             auto_approve: true,
+                            verify_cmd: None,
+                            assigned_tool: None,
+                            employee_id: None,
                         },
                         db::CustomPlaybookStep {
                             title: "阶段 2：执行与交付".to_string(),
                             role: "核心实现".to_string(),
                             prompt_template: String::new(),
                             auto_approve: false,
+                            verify_cmd: None,
+                            assigned_tool: None,
+                            employee_id: None,
                         },
                     ]
                 });
@@ -1099,6 +1107,264 @@ pub fn ingest_meeting_document(
         insights_created,
         memories_created,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingActionDraft {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingDistillResult {
+    pub mode: String,
+    pub summary: String,
+    pub decisions: Vec<String>,
+    pub risks: Vec<String>,
+    pub action_items: Vec<MeetingActionDraft>,
+}
+
+/// 零 Token 规则版会议纪要结构化提炼（未配置云端模型或网络异常时作为回退）
+pub fn distill_meeting_rule_based(title: &str, raw: &str) -> MeetingDistillResult {
+    let body = strip_frontmatter_for_meeting(raw);
+    let decision_markers = [
+        "决定",
+        "确认采用",
+        "统一使用",
+        "定为",
+        "原则上",
+        "约定",
+        "规范为",
+        "最终方案",
+        "达成一致",
+    ];
+    let risk_markers = ["风险", "阻塞", "延期", "卡点", "隐患", "无法按期"];
+    let action_markers = [
+        "需要",
+        "尽快",
+        "负责",
+        "跟进",
+        "本周完成",
+        "下周",
+        "待确认",
+        "安排",
+        "排期",
+        "补充",
+    ];
+
+    let mut decisions: Vec<String> = Vec::new();
+    let mut risks: Vec<String> = Vec::new();
+    let mut action_items: Vec<MeetingActionDraft> = Vec::new();
+    let mut seen_actions: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut summary_lines: Vec<String> = Vec::new();
+
+    for todo in workspace::extract_todos(raw) {
+        let key = todo.text.trim().to_lowercase();
+        if !key.is_empty() && seen_actions.insert(key) {
+            action_items.push(MeetingActionDraft {
+                title: short_clip(&todo.text, 60),
+                description: format!("源自会议《{title}》第 {} 行待办项", todo.line),
+                priority: 1,
+                tags: vec!["会议待办".to_string()],
+            });
+        }
+    }
+
+    let mut in_fence = false;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("- [ ]")
+            || trimmed.starts_with("- [x]")
+            || trimmed.starts_with("- [X]")
+            || trimmed.starts_with("* [ ]")
+        {
+            continue;
+        }
+        let clean = clean_bullet_line(trimmed);
+        let len = clean.chars().count();
+        if len < 4 {
+            continue;
+        }
+        if summary_lines.len() < 3 && len <= 120 {
+            summary_lines.push(clean.clone());
+        }
+        if len > 180 {
+            continue;
+        }
+        if decisions.len() < 6 && decision_markers.iter().any(|m| clean.contains(m)) {
+            if !decisions.contains(&clean) {
+                decisions.push(clean.clone());
+            }
+            continue;
+        }
+        if risks.len() < 5 && risk_markers.iter().any(|m| clean.contains(m)) {
+            if !risks.contains(&clean) {
+                risks.push(clean.clone());
+            }
+            continue;
+        }
+        if action_items.len() < 10 && action_markers.iter().any(|m| clean.contains(m)) {
+            let key = clean.to_lowercase();
+            if seen_actions.insert(key) {
+                action_items.push(MeetingActionDraft {
+                    title: short_clip(&clean, 60),
+                    description: format!("源自会议《{title}》隐性行动项：{clean}"),
+                    priority: 1,
+                    tags: vec!["会议待办".to_string()],
+                });
+            }
+        }
+    }
+
+    let summary = if summary_lines.is_empty() {
+        format!(
+            "会议《{title}》共识别 {} 条关键决策、{} 条风险与 {} 条行动项。",
+            decisions.len(),
+            risks.len(),
+            action_items.len()
+        )
+    } else {
+        summary_lines.join("；")
+    };
+
+    MeetingDistillResult {
+        mode: "rule_based".to_string(),
+        summary,
+        decisions,
+        risks,
+        action_items,
+    }
+}
+
+/// 一键结构化提炼会议纪要：优先调用已配置的云端模型，未配置或请求异常时自动回退离线规则引擎
+pub async fn distill_meeting_document(
+    workspace_root: &Path,
+    doc: &db::Document,
+) -> Result<MeetingDistillResult, String> {
+    let raw = workspace::read_document(workspace_root, &doc.rel_path)?;
+    let body = strip_frontmatter_for_meeting(&raw);
+    if body.trim().is_empty() {
+        return Err("会议纪要正文为空，无法提炼".to_string());
+    }
+
+    let cfg = crate::cloud_llm::load_config(workspace_root);
+    if cfg.is_chat_ready() {
+        let system_prompt = r#"你是 WorkSinan（司南）的会议纪要结构化提炼助手。请阅读以下会议纪要，输出严格合法的纯 JSON 对象，不要包含额外解释：
+{
+  "summary": "2~3 句简明核心结论摘要",
+  "decisions": ["已达成的关键决策、规范或约定（每条一句话，最多 6 条）"],
+  "risks": ["提及的阻塞点、延期风险或隐患（每条一句话，最多 5 条）"],
+  "actionItems": [
+    {
+      "title": "可执行任务标题（≤48字）",
+      "description": "补充上下文、验收标准或责任人",
+      "priority": 1,
+      "tags": ["会议待办"]
+    }
+  ]
+}
+说明：actionItems 需同时覆盖显式 `- [ ]` 待办和正文中的隐性行动承诺，priority 取值 0（普通）/ 1（高）/ 2（紧急）。"#;
+        let user_prompt = format!(
+            "会议标题：{}\n标签：{}\n\n正文：\n{}",
+            doc.title,
+            doc.tags,
+            short_clip(body, 12_000)
+        );
+        if let Ok(Ok(chat)) = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            crate::cloud_llm::chat_json(&cfg, system_prompt, &user_prompt),
+        )
+        .await
+        {
+            let summary = chat
+                .value
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            let decisions: Vec<String> = chat
+                .value
+                .get("decisions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(8)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let risks: Vec<String> = chat
+                .value
+                .get("risks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(6)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let action_items: Vec<MeetingActionDraft> = chat
+                .value
+                .get("actionItems")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            serde_json::from_value::<MeetingActionDraft>(v.clone()).ok()
+                        })
+                        .filter(|a| !a.title.trim().is_empty())
+                        .take(12)
+                        .map(|mut a| {
+                            a.title = a.title.trim().to_string();
+                            a.description = a.description.trim().to_string();
+                            a.priority = a.priority.clamp(0, 2);
+                            if a.tags.is_empty() {
+                                a.tags = vec!["会议待办".to_string()];
+                            }
+                            a
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !summary.is_empty()
+                || !decisions.is_empty()
+                || !risks.is_empty()
+                || !action_items.is_empty()
+            {
+                return Ok(MeetingDistillResult {
+                    mode: "cloud_llm".to_string(),
+                    summary,
+                    decisions,
+                    risks,
+                    action_items,
+                });
+            }
+        }
+    }
+
+    Ok(distill_meeting_rule_based(&doc.title, &raw))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1559,6 +1825,145 @@ pub async fn sync_doc_embeddings(
     })
 }
 
+/// 尝试为单条查询文本生成云端语义向量；未配置 Embedding 或网络超时/异常时静默返回 `None`，
+/// 调用方自动回退为纯 FTS5 检索，确保任务派发、群聊回复与 MCP 检索绝不被云端接口阻塞。
+pub async fn try_embed_query(workspace_root: &Path, query: &str) -> Option<(String, Vec<f32>)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cfg = crate::cloud_llm::load_config(workspace_root);
+    if !cfg.is_embedding_ready() {
+        return None;
+    }
+    let model = cfg.embedding_model.trim().to_string();
+    let clipped: String = trimmed.chars().take(1200).collect();
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        crate::cloud_llm::embed_texts(&cfg, &[clipped]),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let vec = res.into_iter().next()?;
+    if vec.is_empty() {
+        None
+    } else {
+        Some((model, vec))
+    }
+}
+
+static EMBEDDING_SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 在后台静默增量同步文档向量索引（同一时刻仅允许一个同步任务在途，避免文件连续保存时并发刷接口）。
+/// 未配置云端向量模型时直接空转返回，零网络与性能开销。
+pub fn spawn_background_embedding_sync(
+    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
+    workspace_root: std::path::PathBuf,
+) {
+    let cfg = crate::cloud_llm::load_config(&workspace_root);
+    if !cfg.is_embedding_ready() {
+        return;
+    }
+    if EMBEDDING_SYNC_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let res = sync_doc_embeddings(db_handle, &workspace_root, &cfg).await;
+        EMBEDDING_SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+        match res {
+            Ok(stats) if stats.newly_indexed > 0 => {
+                crate::logging::append_app_log(
+                    &workspace_root,
+                    &format!(
+                        "[embedding] 后台增量同步完成：新增 {} 篇向量索引（共 {}/{} 篇，模型 {}）",
+                        stats.newly_indexed, stats.total_indexed, stats.total_docs, stats.model
+                    ),
+                );
+            }
+            Err(e) => {
+                crate::logging::append_app_log(
+                    &workspace_root,
+                    &format!("[embedding] 后台增量同步失败（已忽略，不影响 FTS5 检索）: {e}"),
+                );
+            }
+            _ => {}
+        }
+    });
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoMaintenanceOutcome {
+    pub rule_scan_ran: bool,
+    pub insights_created: usize,
+    pub memory_consolidate_ran: bool,
+    pub merged_memories: usize,
+    pub archived_memories: usize,
+}
+
+fn cursor_is_due(cursor: Option<&str>, interval_hours: i64) -> bool {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let cutoff = (Local::now() - Duration::hours(interval_hours.max(1)))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    raw <= cutoff.as_str()
+}
+
+/// 供主动工作引擎后台低频调用：按间隔自动运行零 Token 规则体检与记忆库合并治理，
+/// 借助 `reflection_runs` 持久化游标，重启应用也不会重复刷屏。
+pub fn run_scheduled_maintenance(
+    conn: &Connection,
+    workspace_root: &Path,
+    rule_scan_interval_hours: i64,
+    consolidate_interval_hours: i64,
+) -> Result<AutoMaintenanceOutcome, String> {
+    let mut outcome = AutoMaintenanceOutcome::default();
+
+    let last_rule = db::latest_reflection_cursor(conn, "rule_scan")?;
+    if cursor_is_due(last_rule.as_deref(), rule_scan_interval_hours) {
+        let scan = run_rule_probes(conn, workspace_root)?;
+        outcome.rule_scan_ran = true;
+        outcome.insights_created = scan.insights_created;
+    }
+
+    let last_consolidate = db::latest_reflection_cursor(conn, "memory_consolidate")?;
+    if cursor_is_due(last_consolidate.as_deref(), consolidate_interval_hours) {
+        let cons = db::consolidate_memories(conn)?;
+        let now = db::now_string();
+        let summary = format!(
+            "定时记忆治理完成：合并冗余 {} 条，归档陈旧 {} 条，当前有效 {} 条",
+            cons.merged_count, cons.archived_stale_count, cons.active_remaining
+        );
+        let _ = db::record_reflection_run(
+            conn,
+            "memory_consolidate",
+            &now,
+            0,
+            0,
+            (cons.merged_count + cons.archived_stale_count) as i64,
+            "done",
+            &summary,
+        );
+        outcome.memory_consolidate_ran = true;
+        outcome.merged_memories = cons.merged_count;
+        outcome.archived_memories = cons.archived_stale_count;
+    }
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1705,5 +2110,47 @@ mod tests {
         let res = db::consolidate_memories(&conn).unwrap();
         assert_eq!(res.merged_count, 1);
         assert_eq!(res.active_remaining, 1);
+    }
+
+    #[test]
+    fn scheduled_maintenance_runs_once_and_respects_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/meetings")).unwrap();
+        fs::write(
+            root.join("data/meetings/daily.md"),
+            "---\ntitle: 每日站会\n---\n\n- [ ] 补齐支付回调重试单测\n",
+        )
+        .unwrap();
+
+        let conn = db::init(&root.join("data/maint.db")).unwrap();
+        workspace::sync_documents(&conn, root).unwrap();
+
+        let first = run_scheduled_maintenance(&conn, root, 6, 24).unwrap();
+        assert!(first.rule_scan_ran);
+        assert_eq!(first.insights_created, 1);
+        assert!(first.memory_consolidate_ran);
+
+        // 冷却期内再次调用不应重复执行
+        let second = run_scheduled_maintenance(&conn, root, 6, 24).unwrap();
+        assert!(!second.rule_scan_ran);
+        assert!(!second.memory_consolidate_ran);
+    }
+
+    #[test]
+    fn distill_meeting_rule_based_extracts_summary_decisions_risks_and_actions() {
+        let raw = "---\ntitle: 研发周会\n---\n\n\
+- 确认采用 SQLite FTS5 + 向量混合检索作为默认方案\n\
+- 第三方向量接口高峰期存在超时风险\n\
+- [ ] 补齐前端搜索防抖与空态测试\n\
+- 小李下周负责完成日志归档压测\n";
+        let res = distill_meeting_rule_based("研发周会", raw);
+        assert_eq!(res.mode, "rule_based");
+        assert!(!res.summary.is_empty());
+        assert_eq!(res.decisions.len(), 1);
+        assert!(res.decisions[0].contains("混合检索"));
+        assert_eq!(res.risks.len(), 1);
+        assert!(res.risks[0].contains("超时风险"));
+        assert_eq!(res.action_items.len(), 2);
     }
 }

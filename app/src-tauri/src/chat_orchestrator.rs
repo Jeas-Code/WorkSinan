@@ -608,7 +608,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
 
 const CLOUD_TOOL_MAX_ROUNDS: usize = 8;
 const CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
-const CLOUD_TASK_WAIT_MAX_SECS: u64 = 30;
+const CLOUD_TASK_WAIT_MAX_SECS: u64 = 180;
 const CLOUD_OLD_TOOL_COMPACT_CHARS: usize = 1000;
 
 /// 压缩历史轮次中体积过大的 `role: "tool"` 返回结果，
@@ -896,21 +896,35 @@ async fn wait_for_task_completion(
             return Err(());
         }
 
-        let is_still_active = ctx
+        let task_snapshot = ctx
             .db
             .lock()
             .ok()
-            .and_then(|conn| db::get_task(&conn, task_id).ok().flatten())
+            .and_then(|conn| db::get_task(&conn, task_id).ok().flatten());
+        let is_still_active = task_snapshot
+            .as_ref()
             .map(|t| matches!(t.status.as_str(), "running" | "todo"))
             .unwrap_or(false);
         if !is_still_active {
+            let done_line = format!(
+                "[后台任务 {short}] 执行已结束（耗时 {}s），正在整理结果…",
+                started.elapsed().as_secs()
+            );
+            runner::append_log(log_path, &done_line);
+            let _ = ctx.app.emit(
+                "chat-message-chunk",
+                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": done_line }),
+            );
             return Ok(true);
         }
 
-        if elapsed == 1 || elapsed % 5 == 0 {
+        if elapsed == 1 || elapsed % 3 == 0 {
+            let (status_zh, progress) = task_snapshot
+                .as_ref()
+                .map(|t| (task_status_label(&t.status), t.progress))
+                .unwrap_or(("执行中", 0));
             let line = format!(
-                "[等待任务] {} 正在后台执行中（已等待 {}s）…",
-                short,
+                "[后台任务 {short}] {status_zh} · 进度 {progress}% · 已耗时 {}s",
                 started.elapsed().as_secs()
             );
             runner::append_log(log_path, &line);

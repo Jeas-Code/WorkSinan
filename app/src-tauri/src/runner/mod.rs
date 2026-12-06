@@ -46,6 +46,7 @@ pub trait EventSink: Send + Sync {
     fn notify(&self, title: &str, body: &str);
     fn output_changed(&self, _task_id: &str) {}
     fn chat_message_created(&self, _message: &db::ChatMessage) {}
+    fn chat_message_updated(&self, _message: &db::ChatMessage) {}
     fn clipboard(&self, _text: &str) {}
     /// 一次性把 Prompt 文本与附件真实文件写入剪贴板。
     ///
@@ -802,32 +803,52 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 let content = format!(
                     "后台任务「{title}」（`{short_tid}`）**{status_label}**。{result_excerpt}"
                 );
-                let now = db::now_string();
-                let (sender_type, sender_id) = match employee_id {
-                    Some(eid) if !eid.trim().is_empty() => ("employee".to_string(), eid),
-                    _ => ("system".to_string(), "system".to_string()),
-                };
-                let report = db::ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    group_id,
-                    sender_type,
-                    sender_id,
-                    content,
-                    mentions: Vec::new(),
-                    reply_to_id: source_message_id,
-                    linked_task_ids: vec![task_id.clone()],
-                    tool_calls_log: Vec::new(),
-                    status: if status == "failed" {
-                        "failed".to_string()
-                    } else {
-                        "done".to_string()
-                    },
-                    created_at: now.clone(),
-                    updated_at: now,
-                };
+                let final_msg_status = if status == "failed" { "failed" } else { "done" };
                 if let Ok(conn) = db_handle.lock() {
-                    if db::insert_chat_message(&conn, &report).is_ok() {
-                        sink.chat_message_created(&report);
+                    // 优先原地更新触发该任务的同一张消息卡片，避免在群聊中出现两条重复消息；
+                    // 仅当原消息已被清空或不存在时，才补发一条新消息。
+                    let updated_in_place = source_message_id.as_deref().and_then(|mid| {
+                        let existing = db::get_chat_message(&conn, mid).ok().flatten()?;
+                        let mut linked = existing.linked_task_ids;
+                        if !linked.iter().any(|x| x == &task_id) {
+                            linked.push(task_id.clone());
+                        }
+                        db::update_chat_message(
+                            &conn,
+                            mid,
+                            &content,
+                            final_msg_status,
+                            &linked,
+                            &existing.tool_calls_log,
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                    if let Some(updated) = updated_in_place {
+                        sink.chat_message_updated(&updated);
+                    } else {
+                        let now = db::now_string();
+                        let (sender_type, sender_id) = match employee_id {
+                            Some(eid) if !eid.trim().is_empty() => ("employee".to_string(), eid),
+                            _ => ("system".to_string(), "system".to_string()),
+                        };
+                        let report = db::ChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            group_id,
+                            sender_type,
+                            sender_id,
+                            content,
+                            mentions: Vec::new(),
+                            reply_to_id: source_message_id,
+                            linked_task_ids: vec![task_id.clone()],
+                            tool_calls_log: Vec::new(),
+                            status: final_msg_status.to_string(),
+                            created_at: now.clone(),
+                            updated_at: now,
+                        };
+                        if db::insert_chat_message(&conn, &report).is_ok() {
+                            sink.chat_message_created(&report);
+                        }
                     }
                 }
             }

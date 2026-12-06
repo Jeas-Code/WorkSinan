@@ -841,22 +841,28 @@ export default function ChatGroupsView({
                         <div className="overflow-hidden rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-4 py-3 shadow-card">
                           {isRunning ? (
                             <div className="space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-xs text-slate-600">
-                                  正在处理你的请求…
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="min-w-0 truncate text-xs text-slate-600">
+                                  {chunks.length > 0
+                                    ? chunks[chunks.length - 1]
+                                    : "正在处理你的请求…"}
                                 </span>
                                 <button
                                   type="button"
                                   onClick={() => void handleAbort(msg.id)}
-                                  className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-100"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-100"
                                 >
                                   <Square size={10} /> 中止
                                 </button>
                               </div>
-                              {chunks.length > 0 ? (
-                                <pre className="max-h-36 overflow-y-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] leading-5 text-slate-300">
-                                  {chunks.join("\n")}
-                                </pre>
+                              {chunks.length > 1 ? (
+                                <div className="space-y-0.5 rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-2 text-[11px] leading-5 text-slate-500">
+                                  {chunks.slice(-4).map((line, idx) => (
+                                    <div key={idx} className="truncate">
+                                      {line}
+                                    </div>
+                                  ))}
+                                </div>
                               ) : null}
                             </div>
                           ) : (

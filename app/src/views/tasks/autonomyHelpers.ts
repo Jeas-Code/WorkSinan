@@ -92,3 +92,170 @@ export function normalizePlaybookDraftSteps(steps: DraftPlaybookStep[]): Playboo
       employeeId: s.employeeId || null,
     }));
 }
+
+export type PipelineOverallStatus = "failed" | "running" | "waiting_review" | "done" | "todo";
+
+export interface PipelineBatch {
+  key: string;
+  title: string;
+  tasks: TaskItem[];
+  doneCount: number;
+  runningCount: number;
+  waitingReviewCount: number;
+  failedCount: number;
+  total: number;
+  progressPercent: number;
+  overallStatus: PipelineOverallStatus;
+  latestUpdatedAt: string;
+}
+
+/** 提取流水线批次的干净主题名：去掉 `[1/3 定位] ` 或 `[日报 2026-12-06] ` 等阶段前缀 */
+export function extractPipelineTopic(title: string): string {
+  const cleaned = title.replace(/^\[[^\]]+\]\s*/, "").trim();
+  return cleaned || title.trim() || "未命名流水线";
+}
+
+/** 统计每个任务有多少个下游任务直接依赖它 */
+export function countDownstreamDependents(
+  tasks: Array<Pick<TaskItem, "id" | "dependsOn">>,
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const task of tasks) {
+    for (const depId of task.dependsOn ?? []) {
+      counts.set(depId, (counts.get(depId) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+/**
+ * 将已加载任务按 `dependsOn` 连通分量自动聚合为流水线批次（≥2 个串联任务），
+ * 每个批次内部按拓扑顺序（上游 → 下游）排列，独立任务归入 `standalone`。
+ */
+export function buildPipelineBatches(tasks: TaskItem[]): {
+  batches: PipelineBatch[];
+  standalone: TaskItem[];
+} {
+  if (tasks.length === 0) return { batches: [], standalone: [] };
+  const byId = new Map<string, TaskItem>();
+  const adjacency = new Map<string, Set<string>>();
+  for (const t of tasks) {
+    byId.set(t.id, t);
+    adjacency.set(t.id, new Set());
+  }
+  for (const t of tasks) {
+    for (const depId of t.dependsOn ?? []) {
+      if (!byId.has(depId)) continue;
+      adjacency.get(t.id)?.add(depId);
+      adjacency.get(depId)?.add(t.id);
+    }
+  }
+
+  const visited = new Set<string>();
+  const batches: PipelineBatch[] = [];
+  const standalone: TaskItem[] = [];
+
+  for (const task of tasks) {
+    if (visited.has(task.id)) continue;
+    const compIds: string[] = [];
+    const queue: string[] = [task.id];
+    visited.add(task.id);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      compIds.push(curr);
+      for (const next of adjacency.get(curr) ?? []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+
+    if (compIds.length < 2) {
+      standalone.push(task);
+      continue;
+    }
+
+    // 批次内拓扑排序（Kahn 算法）：上游先、下游后，同层按创建时间升序
+    const compSet = new Set(compIds);
+    const inDegree = new Map<string, number>();
+    const children = new Map<string, string[]>();
+    for (const id of compIds) {
+      inDegree.set(id, 0);
+      children.set(id, []);
+    }
+    for (const id of compIds) {
+      const item = byId.get(id)!;
+      for (const depId of item.dependsOn ?? []) {
+        if (compSet.has(depId)) {
+          inDegree.set(id, (inDegree.get(id) ?? 0) + 1);
+          children.get(depId)?.push(id);
+        }
+      }
+    }
+
+    const ready = compIds
+      .filter((id) => (inDegree.get(id) ?? 0) === 0)
+      .sort((a, b) => (byId.get(a)!.createdAt || "").localeCompare(byId.get(b)!.createdAt || ""));
+    const ordered: TaskItem[] = [];
+    while (ready.length > 0) {
+      const curr = ready.shift()!;
+      ordered.push(byId.get(curr)!);
+      for (const child of children.get(curr) ?? []) {
+        const nextDeg = (inDegree.get(child) ?? 1) - 1;
+        inDegree.set(child, nextDeg);
+        if (nextDeg === 0) {
+          ready.push(child);
+          ready.sort((a, b) =>
+            (byId.get(a)!.createdAt || "").localeCompare(byId.get(b)!.createdAt || ""),
+          );
+        }
+      }
+    }
+    // 兜底：若历史脏数据存在环路，补齐未入队节点
+    if (ordered.length < compIds.length) {
+      const seenOrdered = new Set(ordered.map((t) => t.id));
+      for (const id of compIds) {
+        if (!seenOrdered.has(id)) ordered.push(byId.get(id)!);
+      }
+    }
+
+    const doneCount = ordered.filter((t) => t.status === "done").length;
+    const runningCount = ordered.filter((t) => t.status === "running").length;
+    const waitingReviewCount = ordered.filter((t) => t.status === "waiting_review").length;
+    const failedCount = ordered.filter((t) => t.status === "failed").length;
+    const total = ordered.length;
+    const progressPercent = Math.round((doneCount / total) * 100);
+    const overallStatus: PipelineOverallStatus =
+      failedCount > 0
+        ? "failed"
+        : runningCount > 0
+          ? "running"
+          : waitingReviewCount > 0
+            ? "waiting_review"
+            : doneCount === total
+              ? "done"
+              : "todo";
+    const latestUpdatedAt = ordered.reduce(
+      (max, t) => ((t.updatedAt || "") > max ? t.updatedAt || "" : max),
+      "",
+    );
+
+    batches.push({
+      key: `pipeline-${ordered[0].id}`,
+      title: extractPipelineTopic(ordered[0].title),
+      tasks: ordered,
+      doneCount,
+      runningCount,
+      waitingReviewCount,
+      failedCount,
+      total,
+      progressPercent,
+      overallStatus,
+      latestUpdatedAt,
+    });
+  }
+
+  batches.sort((a, b) => b.latestUpdatedAt.localeCompare(a.latestUpdatedAt));
+  return { batches, standalone };
+}

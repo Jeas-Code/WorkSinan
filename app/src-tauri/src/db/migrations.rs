@@ -27,10 +27,11 @@ const MIGRATIONS: &[Migration] = &[
     (16, migrate_chat_message_attachments),
     (17, migrate_trigger_playbook),
     (18, migrate_trigger_employee),
+    (19, migrate_doc_embedding_chunks),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 18;
+pub const LATEST_VERSION: i64 = 19;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -665,6 +666,28 @@ fn migrate_trigger_playbook(conn: &Connection) -> Result<(), String> {
 /// v18：定时触发器支持直接指派数字员工（employee_id）
 fn migrate_trigger_employee(conn: &Connection) -> Result<(), String> {
     add_column_if_missing(conn, "triggers", "employee_id", "TEXT")
+}
+
+/// v19：长文档分段切片语义向量表（doc_embedding_chunks），支持按章节/段落精准召回
+fn migrate_doc_embedding_chunks(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS doc_embedding_chunks (
+            doc_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            model TEXT NOT NULL,
+            heading TEXT NOT NULL DEFAULT '',
+            excerpt TEXT NOT NULL DEFAULT '',
+            vector_blob BLOB NOT NULL,
+            dims INTEGER NOT NULL,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY (doc_id, chunk_index, model)
+        );
+        CREATE INDEX IF NOT EXISTS idx_doc_embedding_chunks_model
+            ON doc_embedding_chunks(model, doc_id);
+        "#,
+    )
+    .map_err(|e| format!("创建文档切片向量表失败: {e}"))
 }
 
 #[cfg(test)]

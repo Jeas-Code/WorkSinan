@@ -369,6 +369,104 @@ pub fn run_rule_probes(
         }
     }
 
+    // ------------------------------------------------------------------ 探针 5：数字员工技能 SOP 自进化
+    if let Ok(employees) = db::list_employees(conn, true) {
+        for emp in employees {
+            let emp_tasks: Vec<&Task> = recent_tasks
+                .iter()
+                .filter(|t| {
+                    t.employee_id.as_deref() == Some(emp.id.as_str()) && t.updated_at >= since_30d
+                })
+                .collect();
+            let friction_tasks: Vec<&Task> = emp_tasks
+                .iter()
+                .copied()
+                .filter(|t| {
+                    t.status == "failed"
+                        || t.retry_count >= 1
+                        || t.review_note
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                })
+                .collect();
+            if friction_tasks.len() < 2 {
+                continue;
+            }
+            let mut lessons: Vec<String> = Vec::new();
+            for t in friction_tasks.iter().take(4) {
+                if let Some(note) = t
+                    .review_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lessons.push(format!(
+                        "任务「{}」：{}。",
+                        short_clip(&t.title, 24),
+                        short_clip(note, 80)
+                    ));
+                } else {
+                    lessons.push(format!(
+                        "任务「{}」曾发生失败/重试，执行前需先确认边界与验收命令。",
+                        short_clip(&t.title, 28)
+                    ));
+                }
+            }
+            if lessons.is_empty() {
+                continue;
+            }
+            let skill_name = format!("高频避坑自检（{}）", Local::now().format("%Y-%m"));
+            let skill_instructions = format!(
+                "基于近 30 天 {} 次复盘记录自动归纳，动手前逐项自检：\n{}",
+                friction_tasks.len(),
+                lessons
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}. {l}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "employee_evolve".to_string(),
+                severity: "info".to_string(),
+                title: format!("数字员工 @{} 技能自进化提案", emp.handle),
+                rationale: format!(
+                    "{}（@{}）近 30 天内有 {} 个任务出现打回、失败或重试，建议将关键教训沉淀为其专属技能 SOP，后续派发自动生效。",
+                    emp.name,
+                    emp.handle,
+                    friction_tasks.len()
+                ),
+                evidence: friction_tasks
+                    .iter()
+                    .take(3)
+                    .map(|t| InsightEvidence {
+                        kind: "task".to_string(),
+                        label: t.title.clone(),
+                        target_id: t.id.clone(),
+                    })
+                    .collect(),
+                action_type: "evolve_employee".to_string(),
+                action_payload: json!({
+                    "employeeId": emp.id,
+                    "employeeName": emp.name,
+                    "skillName": skill_name,
+                    "skillDescription": "从历史打回与重试记录中自动沉淀的交付自检 SOP",
+                    "skillInstructions": skill_instructions
+                }),
+                fingerprint: format!("employee_evolve:{}:{}", emp.id, friction_tasks.len()),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+                created += 1;
+            }
+        }
+    }
+
     let active_insights = db::list_insights(conn, Some("new"), 50)?.len();
     let pending_memories = db::list_memory_items(conn, None, Some("pending_confirm"), 50)?.len();
     let summary = format!(
@@ -851,6 +949,75 @@ pub fn execute_insight_action(
             };
             db::insert_custom_playbook(conn, &pb)?;
             message = format!("已沉淀自定义流水线「{name}」，可在任务工作台「流水线」中一键拉起");
+        }
+        "evolve_employee" => {
+            let employee_id = payload
+                .get("employeeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "建议缺少 employeeId 参数".to_string())?;
+            let emp = db::get_employee(conn, employee_id)?
+                .ok_or_else(|| format!("数字员工不存在: {employee_id}"))?;
+            let skill_name = payload
+                .get("skillName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("自动沉淀避坑 SOP")
+                .to_string();
+            let skill_desc = payload
+                .get("skillDescription")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("由司南参谋从历史任务中归纳的技能规范")
+                .to_string();
+            let skill_instructions = payload
+                .get("skillInstructions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&insight.rationale)
+                .to_string();
+            let mut skills = emp.skills.clone();
+            if let Some(existing) = skills.iter_mut().find(|s| s.name == skill_name) {
+                existing.description = skill_desc;
+                existing.instructions = skill_instructions;
+            } else {
+                if skills.len() >= 20 {
+                    skills.pop();
+                }
+                skills.push(db::EmployeeSkill {
+                    name: skill_name.clone(),
+                    description: skill_desc,
+                    instructions: skill_instructions,
+                });
+            }
+            db::update_employee(
+                conn,
+                &emp.id,
+                &db::EmployeeInput {
+                    name: emp.name.clone(),
+                    handle: emp.handle.clone(),
+                    role: Some(emp.role.clone()),
+                    avatar_color: Some(emp.avatar_color.clone()),
+                    bio: Some(emp.bio.clone()),
+                    persona_prompt: Some(emp.persona_prompt.clone()),
+                    skills: Some(skills),
+                    runtime_mode: Some(emp.runtime_mode.clone()),
+                    tool_key: emp.tool_key.clone(),
+                    default_work_dir: emp.default_work_dir.clone(),
+                    default_verify_cmd: emp.default_verify_cmd.clone(),
+                    permission_level: Some(emp.permission_level.clone()),
+                    allowed_mcp_tools: Some(emp.allowed_mcp_tools.clone()),
+                    enabled: Some(emp.enabled),
+                },
+            )?;
+            message = format!(
+                "已为数字员工「{}（@{}）」沉淀技能 SOP「{skill_name}」",
+                emp.name, emp.handle
+            );
         }
         _ => {
             message = "已标记采纳该建议".to_string();
@@ -1699,11 +1866,11 @@ pub async fn run_cloud_reflection(
 {
   "insights": [
     {
-      "kind": "missing_todo | task_optimize | tool_routing | playbook_suggest | knowledge_conflict | work_rhythm",
+      "kind": "missing_todo | task_optimize | tool_routing | playbook_suggest | employee_evolve | knowledge_conflict | work_rhythm",
       "severity": "info | warn | high",
       "title": "简明建议标题（≤32字）",
       "rationale": "具体原因与可落地建议",
-      "actionType": "create_task | create_trigger | create_playbook | update_memory | none",
+      "actionType": "create_task | create_trigger | create_playbook | evolve_employee | update_memory | none",
       "actionPayload": {}
     }
   ],
@@ -1766,7 +1933,95 @@ pub async fn run_cloud_reflection(
     })
 }
 
-/// 增量构建所有知识库与会议文档的云端语义向量索引（内容未变自动跳过）
+#[derive(Debug, Clone)]
+struct MarkdownChunk {
+    heading: String,
+    excerpt: String,
+    embed_text: String,
+}
+
+const MAX_CHUNK_CHARS: usize = 1200;
+const MAX_CHUNKS_PER_DOC: usize = 24;
+
+/// 按 Markdown 章节标题与段落边界切分长文档，确保万字文档与长 PDF 后半部分同样可被语义向量召回
+fn chunk_markdown_for_embedding(title: &str, tags: &str, body: &str) -> Vec<MarkdownChunk> {
+    let mut chunks: Vec<MarkdownChunk> = Vec::new();
+    let mut current_heading = String::new();
+    let mut buf = String::new();
+
+    let flush = |chunks: &mut Vec<MarkdownChunk>, heading: &str, buf: &mut String| {
+        let text = buf.trim().to_string();
+        buf.clear();
+        if text.is_empty() || chunks.len() >= MAX_CHUNKS_PER_DOC {
+            return;
+        }
+        let excerpt = short_clip(&text.replace('\n', " "), 180);
+        let embed_text = if heading.is_empty() {
+            format!("{title}\n标签：{tags}\n{text}")
+        } else {
+            format!("{title} · {heading}\n标签：{tags}\n{text}")
+        };
+        chunks.push(MarkdownChunk {
+            heading: heading.to_string(),
+            excerpt,
+            embed_text,
+        });
+    };
+
+    for raw_line in body.lines() {
+        if chunks.len() >= MAX_CHUNKS_PER_DOC {
+            break;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            if (1..=3).contains(&hashes) {
+                let heading_text = trimmed[hashes..].trim();
+                if !heading_text.is_empty() {
+                    if !buf.trim().is_empty() {
+                        flush(&mut chunks, &current_heading, &mut buf);
+                    }
+                    current_heading = short_clip(heading_text, 60);
+                    continue;
+                }
+            }
+        }
+        let next_len = buf.chars().count() + raw_line.chars().count() + 1;
+        if next_len > MAX_CHUNK_CHARS && !buf.trim().is_empty() {
+            flush(&mut chunks, &current_heading, &mut buf);
+        }
+        if raw_line.chars().count() > MAX_CHUNK_CHARS {
+            let mut slice_start = 0usize;
+            let chars: Vec<char> = raw_line.chars().collect();
+            while slice_start < chars.len() && chunks.len() < MAX_CHUNKS_PER_DOC {
+                let end = (slice_start + MAX_CHUNK_CHARS).min(chars.len());
+                let part: String = chars[slice_start..end].iter().collect();
+                buf.push_str(&part);
+                flush(&mut chunks, &current_heading, &mut buf);
+                slice_start = end;
+            }
+        } else {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(raw_line);
+        }
+    }
+    if !buf.trim().is_empty() && chunks.len() < MAX_CHUNKS_PER_DOC {
+        flush(&mut chunks, &current_heading, &mut buf);
+    }
+    if chunks.is_empty() {
+        let fallback = format!("{title}\n标签：{tags}");
+        chunks.push(MarkdownChunk {
+            heading: String::new(),
+            excerpt: short_clip(title, 120),
+            embed_text: fallback,
+        });
+    }
+    chunks
+}
+
+/// 增量构建所有知识库与会议文档的云端分段切片语义向量索引（内容未变自动跳过）
 pub async fn sync_doc_embeddings(
     db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
     workspace_root: &Path,
@@ -1781,15 +2036,15 @@ pub async fn sync_doc_embeddings(
         db::list_documents(&conn, None)?
     };
     let total_docs = docs.len();
-    let mut pending: Vec<(String, String, String)> = Vec::new();
+    let mut pending: Vec<(String, String, Vec<MarkdownChunk>)> = Vec::new();
     let mut skipped_unchanged = 0usize;
 
     for doc in docs {
         let body = workspace::read_document(workspace_root, &doc.rel_path)
-            .map(|raw| short_clip(strip_frontmatter_for_meeting(&raw), 2400))
+            .map(|raw| short_clip(strip_frontmatter_for_meeting(&raw), 40_000))
             .unwrap_or_else(|_| doc.summary.clone());
-        let text = format!("{}\n标签：{}\n{}", doc.title, doc.tags, body);
-        let hash = content_hash_hex(&text);
+        let hash_source = format!("v2-chunk:{}\n标签：{}\n{}", doc.title, doc.tags, body);
+        let hash = content_hash_hex(&hash_source);
         let existing_hash = {
             let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
             db::get_doc_embedding_hash(&conn, &doc.id, &model)?
@@ -1797,17 +2052,29 @@ pub async fn sync_doc_embeddings(
         if existing_hash.as_deref() == Some(hash.as_str()) {
             skipped_unchanged += 1;
         } else {
-            pending.push((doc.id, hash, text));
+            let chunks = chunk_markdown_for_embedding(&doc.title, &doc.tags, &body);
+            pending.push((doc.id, hash, chunks));
         }
     }
 
     let mut newly_indexed = 0usize;
-    for chunk in pending.chunks(8) {
-        let inputs: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
-        let vectors = crate::cloud_llm::embed_texts(cfg, &inputs).await?;
-        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        for ((doc_id, hash, _), vec) in chunk.iter().zip(vectors.iter()) {
-            db::upsert_doc_embedding(&conn, doc_id, &model, hash, vec)?;
+    for (doc_id, hash, chunks) in pending {
+        let mut chunk_records: Vec<db::DocChunkRecord> = Vec::with_capacity(chunks.len());
+        for batch in chunks.chunks(8) {
+            let inputs: Vec<String> = batch.iter().map(|c| c.embed_text.clone()).collect();
+            let vectors = crate::cloud_llm::embed_texts(cfg, &inputs).await?;
+            for (c, vec) in batch.iter().zip(vectors) {
+                chunk_records.push(db::DocChunkRecord {
+                    heading: c.heading.clone(),
+                    excerpt: c.excerpt.clone(),
+                    vector: vec,
+                });
+            }
+        }
+        if let Some(first) = chunk_records.first() {
+            let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            db::replace_doc_embedding_chunks(&conn, &doc_id, &model, &chunk_records)?;
+            db::upsert_doc_embedding(&conn, &doc_id, &model, &hash, &first.vector)?;
             newly_indexed += 1;
         }
     }
@@ -2152,5 +2419,56 @@ mod tests {
         assert_eq!(res.risks.len(), 1);
         assert!(res.risks[0].contains("超时风险"));
         assert_eq!(res.action_items.len(), 2);
+    }
+
+    #[test]
+    fn chunk_markdown_splits_long_doc_by_headings() {
+        let long_para = "这是一段用于测试长文档分段切片向量检索的详细业务规范说明。".repeat(40);
+        let body = format!(
+            "# 第一章 背景\n{long_para}\n\n## 第二章 发票冲销回滚\n冲销失败时必须按幂等键重试并记录审计日志。\n"
+        );
+        let chunks = chunk_markdown_for_embedding("ERP 规范", "ERP", &body);
+        assert!(chunks.len() >= 2, "长文档应按章节切分为多个切片");
+        assert!(chunks
+            .iter()
+            .any(|c| c.heading.contains("发票冲销回滚") && c.embed_text.contains("幂等键")));
+    }
+
+    #[test]
+    fn employee_evolution_probe_and_execute_appends_skill_sop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = db::init(&root.join("evo_emp.db")).unwrap();
+        let seeded = db::seed_default_employees(&conn, true).unwrap();
+        let jase = seeded.into_iter().find(|e| e.handle == "Jase").unwrap();
+        let before_skills = jase.skills.len();
+
+        for i in 0..2 {
+            let mut t = Task::new(format!("接口开发 {i}"), String::new(), None, false, vec![]);
+            t.employee_id = Some(jase.id.clone());
+            t.status = "failed".to_string();
+            t.retry_count = 1;
+            t.review_note = Some("缺少边界单测与空值校验".to_string());
+            db::insert_task(&conn, &t).unwrap();
+        }
+
+        let scan = run_rule_probes(&conn, root).unwrap();
+        assert!(scan.insights_created >= 1);
+        let insights = db::list_insights(&conn, Some("new"), 20).unwrap();
+        let evo = insights
+            .iter()
+            .find(|i| i.action_type == "evolve_employee")
+            .expect("应生成数字员工技能自进化提案");
+
+        let exec = execute_insight_action(&conn, root, &evo.id).unwrap();
+        assert!(exec.message.contains("沉淀技能 SOP"));
+        let updated = db::get_employee(&conn, &jase.id).unwrap().unwrap();
+        assert_eq!(updated.skills.len(), before_skills + 1);
+        assert!(updated
+            .skills
+            .last()
+            .unwrap()
+            .instructions
+            .contains("缺少边界单测"));
     }
 }

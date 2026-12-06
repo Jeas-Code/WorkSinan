@@ -44,6 +44,7 @@ import type {
   TaskExportResult,
   TaskImportOptions,
   TaskImportResult,
+  TaskGitDiff,
   TaskItem,
   TaskPage,
   TaskRun,
@@ -197,6 +198,7 @@ export const api = {
   completeDesktopTask: (id: string, summary?: string) =>
     invoke<void>("complete_desktop_task", { id, summary: summary ?? null }),
   getTaskLog: (id: string) => invoke<string>("get_task_log", { id }),
+  getTaskGitDiff: (id: string) => invoke<TaskGitDiff>("get_task_git_diff", { id }),
 
   getQuotaOverview: () => invoke<ToolQuota[]>("get_quota_overview"),
   resetQuota: (toolKey?: string | null) =>

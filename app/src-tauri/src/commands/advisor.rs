@@ -133,6 +133,12 @@ pub fn resolve_insight(
             json!({ "reason": "insight-task", "taskId": result.created_task_id }),
         );
     }
+    if result.insight.action_type == "evolve_employee" {
+        let _ = app.emit(
+            "employees-changed",
+            json!({ "reason": "insight-evolve-employee", "insightId": id }),
+        );
+    }
     Ok(result)
 }
 

@@ -377,6 +377,7 @@ pub fn run() {
             commands::tasks::abort_task,
             commands::tasks::complete_desktop_task,
             commands::tasks::get_task_log,
+            commands::tasks::get_task_git_diff,
             commands::tasks::list_task_runs,
             commands::tasks::list_task_artifacts,
             commands::tasks::read_task_artifact,

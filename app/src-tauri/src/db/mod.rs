@@ -42,10 +42,10 @@ pub use evolution::{
     hybrid_search_documents_with_options, insert_custom_playbook, insert_memory_item,
     latest_reflection_cursor, list_custom_playbooks, list_insights, list_memory_items,
     list_recent_dismissed_feedback, list_reflection_runs, recall_relevant_memories,
-    record_reflection_run, resolve_insight, update_custom_playbook, update_memory_item,
-    upsert_doc_embedding, upsert_insight_with_cooldown, upsert_memory_item, CustomPlaybook,
-    CustomPlaybookStep, EmbeddingIndexStatus, InsightEvidence, MemoryConsolidateResult, MemoryItem,
-    ProactiveInsight, ReflectionRun,
+    record_reflection_run, replace_doc_embedding_chunks, resolve_insight, update_custom_playbook,
+    update_memory_item, upsert_doc_embedding, upsert_insight_with_cooldown, upsert_memory_item,
+    CustomPlaybook, CustomPlaybookStep, DocChunkRecord, EmbeddingIndexStatus, InsightEvidence,
+    MemoryConsolidateResult, MemoryItem, ProactiveInsight, ReflectionRun,
 };
 pub use migrations::{init, LATEST_VERSION};
 pub use quota::{

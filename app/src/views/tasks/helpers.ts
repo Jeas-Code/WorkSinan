@@ -12,16 +12,17 @@ export const FILTERS: Array<{ key: FilterKey; label: string }> = [
   { key: "failed", label: "失败" },
 ];
 
-export type GroupKey = "date" | "tag" | "workdir" | "none";
+export type GroupKey = "date" | "pipeline" | "tag" | "workdir" | "none";
 
 export const GROUP_OPTIONS: Array<{ key: GroupKey; label: string }> = [
   { key: "date", label: "按日期" },
+  { key: "pipeline", label: "按流水线" },
   { key: "tag", label: "按标签" },
   { key: "workdir", label: "按目录" },
   { key: "none", label: "不分组" },
 ];
 
-export type DetailTabKey = "artifacts" | "attachments" | "history" | "log";
+export type DetailTabKey = "artifacts" | "diff" | "attachments" | "history" | "log";
 
 /** 未打标签的任务在「按标签」分组下的兜底分组 */
 export const UNTAGGED_KEY = "__untagged__";

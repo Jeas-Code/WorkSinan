@@ -4,6 +4,7 @@ import {
   CheckCheck,
   ClipboardCopy,
   FolderOpen,
+  GitCompareArrows,
   History,
   Loader2,
   Maximize2,
@@ -19,11 +20,13 @@ import { cn, errText } from "../../lib/utils";
 import type { DetailTabKey } from "./helpers";
 import { ArtifactsTab } from "./detail/ArtifactsTab";
 import { AttachmentsTab } from "./detail/AttachmentsTab";
+import { DiffTab } from "./detail/DiffTab";
 import { HistoryTab } from "./detail/HistoryTab";
 import { LogTab } from "./detail/LogTab";
 
 const DETAIL_TABS = [
   { key: "artifacts", label: "产物", icon: Package },
+  { key: "diff", label: "代码变更", icon: GitCompareArrows },
   { key: "attachments", label: "附件", icon: Paperclip },
   { key: "history", label: "执行历史", icon: History },
   { key: "log", label: "运行日志", icon: Terminal },
@@ -195,7 +198,7 @@ export function TaskDetailDrawer({
               {task.id.slice(0, 8)}
             </span>
             <div className="flex items-center rounded-lg bg-white/5 p-0.5">
-              {DETAIL_TABS.map(({ key, label, icon: Icon }) => (
+              {DETAIL_TABS.filter(({ key }) => key !== "diff" || Boolean(task.workDir)).map(({ key, label, icon: Icon }) => (
                 <button
                   key={key}
                   type="button"
@@ -286,6 +289,9 @@ export function TaskDetailDrawer({
 
         {tab === "artifacts" ? (
           <ArtifactsTab key={`artifacts-${task.id}`} taskId={task.id} notify={notify} />
+        ) : null}
+        {tab === "diff" ? (
+          <DiffTab key={`diff-${task.id}`} taskId={task.id} notify={notify} />
         ) : null}
         {tab === "attachments" ? (
           <AttachmentsTab

@@ -225,6 +225,18 @@ export interface ArtifactListing {
   maxDepth: number;
 }
 
+export interface TaskGitDiff {
+  isGitRepo: boolean;
+  workDir: string;
+  branch: string;
+  statusShort: string;
+  stat: string;
+  diff: string;
+  truncated: boolean;
+  changedFiles: number;
+  message?: string | null;
+}
+
 export interface SchedulerSkip {
   taskId: string;
   title: string;
@@ -651,7 +663,14 @@ export interface ProactiveInsight {
   title: string;
   rationale: string;
   evidence: InsightEvidence[];
-  actionType: "create_task" | "create_trigger" | "update_memory" | "none" | string;
+  actionType:
+    | "create_task"
+    | "create_trigger"
+    | "create_playbook"
+    | "evolve_employee"
+    | "update_memory"
+    | "none"
+    | string;
   actionPayload: Record<string, unknown>;
   fingerprint: string;
   status: "new" | "accepted" | "dismissed" | "snoozed" | string;

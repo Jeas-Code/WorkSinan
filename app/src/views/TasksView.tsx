@@ -39,7 +39,12 @@ import {
   mergeWorkDirHistory,
 } from "./tasks/helpers";
 import type { DetailTabKey, FilterKey, GroupKey } from "./tasks/helpers";
-import { summarizeDependencies } from "./tasks/autonomyHelpers";
+import {
+  buildPipelineBatches,
+  countDownstreamDependents,
+  summarizeDependencies,
+} from "./tasks/autonomyHelpers";
+import { PipelineBatchCard } from "./tasks/PipelineBatchCard";
 import { TaskCard } from "./tasks/TaskCard";
 import { TaskFormModal } from "./tasks/TaskFormModal";
 import { TaskDetailDrawer } from "./tasks/TaskDetailDrawer";
@@ -99,7 +104,9 @@ export default function TasksView({ bootstrap, notify }: Props) {
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [groupBy, setGroupBy] = useState<GroupKey>(() => {
     const saved = window.localStorage.getItem("worksinan.taskGroup");
-    return saved === "tag" || saved === "workdir" || saved === "none" ? saved : "date";
+    return saved === "pipeline" || saved === "tag" || saved === "workdir" || saved === "none"
+      ? saved
+      : "date";
   });
 
   useEffect(() => {
@@ -227,8 +234,15 @@ export default function TasksView({ bootstrap, notify }: Props) {
     return map;
   }, [tasks]);
 
+  const downstreamMap = useMemo(() => countDownstreamDependents(tasks), [tasks]);
+
+  const pipelineView = useMemo(
+    () => (groupBy === "pipeline" ? buildPipelineBatches(tasks) : null),
+    [tasks, groupBy],
+  );
+
   const groups = useMemo(
-    () => groupTasks(tasks, groupBy, tagOptions),
+    () => (groupBy === "pipeline" ? [] : groupTasks(tasks, groupBy, tagOptions)),
     [tasks, groupBy, tagOptions],
   );
 
@@ -404,6 +418,7 @@ export default function TasksView({ bootstrap, notify }: Props) {
         toolMode={info?.mode}
         employee={employee}
         depSummary={summarizeDependencies(task, taskMap)}
+        downstreamCount={downstreamMap.get(task.id) ?? 0}
         busy={busyId === task.id}
         onDispatch={handleDispatch}
         onAbort={handleAbort}
@@ -559,6 +574,39 @@ export default function TasksView({ bootstrap, notify }: Props) {
           />
         ) : groupBy === "none" ? (
           tasks.map(renderTaskCard)
+        ) : groupBy === "pipeline" && pipelineView ? (
+          <div className="space-y-5">
+            {pipelineView.batches.length > 0 ? (
+              <div className="space-y-4">
+                {pipelineView.batches.map((batch) => (
+                  <PipelineBatchCard
+                    key={batch.key}
+                    batch={batch}
+                    renderTask={(item) => renderTaskCard(item)}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-white/70 px-4 py-3 text-xs text-slate-500">
+                当前列表中暂无多阶段串联任务；通过「流水线」拉起或为任务设置「前置依赖」后，会自动按批次聚合并展示进度条。
+              </div>
+            )}
+            {pipelineView.standalone.length > 0 ? (
+              <section>
+                <header className="sticky top-0 z-10 -mx-1 mb-2 flex items-center gap-2 bg-slate-50/95 px-1 py-1 backdrop-blur">
+                  <ListTodo size={12} className="text-slate-400" />
+                  <h2 className="text-xs font-semibold text-slate-700">独立任务</h2>
+                  <span className="rounded-full bg-slate-200/70 px-1.5 py-0.5 text-[10px] text-slate-600">
+                    {pipelineView.standalone.length}
+                  </span>
+                  <span className="h-px flex-1 bg-slate-200" />
+                </header>
+                <div className="space-y-3">
+                  {pipelineView.standalone.map(renderTaskCard)}
+                </div>
+              </section>
+            ) : null}
+          </div>
         ) : (
           <div className="space-y-6">
             {groups.map((group) => (

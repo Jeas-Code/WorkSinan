@@ -32,6 +32,7 @@ interface Props {
   toolMode?: string;
   employee?: DigitalEmployee;
   depSummary?: DependencySummary;
+  downstreamCount?: number;
   busy: boolean;
   onDispatch: (task: TaskItem) => void;
   onAbort: (task: TaskItem) => void;
@@ -51,6 +52,7 @@ export const TaskCard = memo(function TaskCard({
   toolMode,
   employee,
   depSummary,
+  downstreamCount = 0,
   busy,
   onDispatch,
   onAbort,
@@ -151,6 +153,14 @@ export const TaskCard = memo(function TaskCard({
             ) : (task.dependsOn?.length ?? 0) > 0 ? (
               <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200">
                 依赖 {task.dependsOn?.length}
+              </span>
+            ) : null}
+            {downstreamCount > 0 ? (
+              <span
+                title={`有 ${downstreamCount} 个下游任务依赖此任务`}
+                className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-inset ring-sky-200"
+              >
+                下游 {downstreamCount}
               </span>
             ) : null}
             {(task.retryCount ?? 0) > 0 || (task.maxRetries ?? 0) > 0 ? (

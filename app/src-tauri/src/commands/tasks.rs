@@ -763,3 +763,144 @@ pub fn import_tasks(
     }
     Ok(result)
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskGitDiff {
+    pub is_git_repo: bool,
+    pub work_dir: String,
+    pub branch: String,
+    pub status_short: String,
+    pub stat: String,
+    pub diff: String,
+    pub truncated: bool,
+    pub changed_files: usize,
+    pub message: Option<String>,
+}
+
+const MAX_GIT_DIFF_CHARS: usize = 120_000;
+
+fn run_git_cmd(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(dir);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|e| format!("执行 git 失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git 命令返回非零状态: {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 读取任务关联本地工作目录的 Git 变更摘要与 Diff，供详情抽屉「代码变更」页签审查
+#[tauri::command]
+pub async fn get_task_git_diff(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<TaskGitDiff, String> {
+    let work_dir = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        task.work_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let Some(dir_str) = work_dir else {
+        return Ok(TaskGitDiff {
+            is_git_repo: false,
+            work_dir: String::new(),
+            branch: String::new(),
+            status_short: String::new(),
+            stat: String::new(),
+            diff: String::new(),
+            truncated: false,
+            changed_files: 0,
+            message: Some("该任务未指定本地工作目录，无代码仓库变更可预览".to_string()),
+        });
+    };
+
+    let dir_path = PathBuf::from(&dir_str);
+    if !dir_path.is_dir() {
+        return Ok(TaskGitDiff {
+            is_git_repo: false,
+            work_dir: dir_str,
+            branch: String::new(),
+            status_short: String::new(),
+            stat: String::new(),
+            diff: String::new(),
+            truncated: false,
+            changed_files: 0,
+            message: Some("关联的本地工作目录已不存在".to_string()),
+        });
+    }
+
+    let is_repo = run_git_cmd(&dir_path, &["rev-parse", "--is-inside-work-tree"])
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false);
+    if !is_repo {
+        return Ok(TaskGitDiff {
+            is_git_repo: false,
+            work_dir: dir_str,
+            branch: String::new(),
+            status_short: String::new(),
+            stat: String::new(),
+            diff: String::new(),
+            truncated: false,
+            changed_files: 0,
+            message: Some("该工作目录不是 Git 仓库（未检测到 .git）".to_string()),
+        });
+    }
+
+    let branch = run_git_cmd(&dir_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+    let status_short = run_git_cmd(&dir_path, &["status", "--short"]).unwrap_or_default();
+    let changed_files = status_short
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let stat = run_git_cmd(&dir_path, &["diff", "--stat", "HEAD"])
+        .or_else(|_| run_git_cmd(&dir_path, &["diff", "--stat"]))
+        .unwrap_or_default();
+    let raw_diff = run_git_cmd(&dir_path, &["diff", "HEAD"])
+        .or_else(|_| run_git_cmd(&dir_path, &["diff"]))
+        .unwrap_or_default();
+
+    let (diff, truncated) = if raw_diff.chars().count() > MAX_GIT_DIFF_CHARS {
+        (
+            raw_diff
+                .chars()
+                .take(MAX_GIT_DIFF_CHARS)
+                .collect::<String>(),
+            true,
+        )
+    } else {
+        (raw_diff, false)
+    };
+
+    let message = if changed_files == 0 && diff.trim().is_empty() {
+        Some("工作区当前干净，暂无未提交的代码变更".to_string())
+    } else {
+        None
+    };
+
+    Ok(TaskGitDiff {
+        is_git_repo: true,
+        work_dir: dir_str,
+        branch,
+        status_short,
+        stat,
+        diff,
+        truncated,
+        changed_files,
+        message,
+    })
+}

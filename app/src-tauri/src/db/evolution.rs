@@ -764,6 +764,13 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DocChunkRecord {
+    pub heading: String,
+    pub excerpt: String,
+    pub vector: Vec<f32>,
+}
+
 pub fn upsert_doc_embedding(
     conn: &Connection,
     doc_id: &str,
@@ -785,6 +792,41 @@ pub fn upsert_doc_embedding(
         params![doc_id, model, content_hash, blob, vector.len() as i64, now],
     )
     .map_err(|e| format!("写入文档向量失败: {e}"))?;
+    Ok(())
+}
+
+/// 覆写单篇文档在指定模型下的全部分段切片向量
+pub fn replace_doc_embedding_chunks(
+    conn: &Connection,
+    doc_id: &str,
+    model: &str,
+    chunks: &[DocChunkRecord],
+) -> Result<(), String> {
+    let now = now_string();
+    conn.execute(
+        "DELETE FROM doc_embedding_chunks WHERE doc_id = ?1 AND model = ?2",
+        params![doc_id, model],
+    )
+    .map_err(|e| format!("清理旧文档切片向量失败: {e}"))?;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let blob = encode_f32_vec(&chunk.vector);
+        conn.execute(
+            "INSERT INTO doc_embedding_chunks
+             (doc_id, chunk_index, model, heading, excerpt, vector_blob, dims, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                doc_id,
+                idx as i64,
+                model,
+                chunk.heading.trim(),
+                chunk.excerpt.trim(),
+                blob,
+                chunk.vector.len() as i64,
+                now
+            ],
+        )
+        .map_err(|e| format!("写入文档切片向量失败: {e}"))?;
+    }
     Ok(())
 }
 
@@ -864,7 +906,82 @@ pub fn hybrid_search_documents_with_options(
     let updated_after = opts.updated_after.map(str::trim).filter(|s| !s.is_empty());
     let updated_before = opts.updated_before.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut vec_scored: Vec<(String, f64)> = Vec::new();
+    let matches_meta = |dt: &str, tags: &str, updated_at: &str| -> bool {
+        if let Some(expected_type) = opts.doc_type {
+            if dt != expected_type {
+                return false;
+            }
+        }
+        if let Some(ref target_tag) = tag_filter {
+            let matched = tags
+                .split(',')
+                .map(|t| t.trim().to_lowercase())
+                .any(|t| t == *target_tag);
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(after) = updated_after {
+            if updated_at < after {
+                return false;
+            }
+        }
+        if let Some(before) = updated_before {
+            let bound = if before.len() == 10 {
+                format!("{before} 23:59:59")
+            } else {
+                before.to_string()
+            };
+            if updated_at > bound.as_str() {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 每篇文档保留最高分的切片命中（doc_id -> (sim, heading, excerpt)）
+    let mut best_by_doc: std::collections::HashMap<String, (f64, String, String)> =
+        std::collections::HashMap::new();
+    let mut docs_with_chunks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT c.doc_id, c.heading, c.excerpt, c.vector_blob, d.doc_type, COALESCE(d.tags, ''), COALESCE(d.updated_at, '')
+         FROM doc_embedding_chunks c
+         JOIN documents d ON d.id = c.doc_id
+         WHERE c.model = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![model_trimmed], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (doc_id, heading, excerpt, blob, dt, tags, updated_at) = row;
+                docs_with_chunks.insert(doc_id.clone());
+                if !matches_meta(&dt, &tags, &updated_at) {
+                    continue;
+                }
+                let vec = decode_f32_vec(&blob);
+                let sim = cosine_similarity(qvec, &vec);
+                if sim >= 0.25 {
+                    let replace = best_by_doc
+                        .get(&doc_id)
+                        .map(|(old_sim, _, _)| sim > *old_sim)
+                        .unwrap_or(true);
+                    if replace {
+                        best_by_doc.insert(doc_id, (sim, heading, excerpt));
+                    }
+                }
+            }
+        }
+    }
+
+    // 兼容尚未切片的旧版整篇向量记录
     {
         let mut stmt = conn
             .prepare(
@@ -887,42 +1004,21 @@ pub fn hybrid_search_documents_with_options(
             .map_err(|e| format!("遍历向量失败: {e}"))?;
         for row in rows.flatten() {
             let (doc_id, blob, dt, tags, updated_at) = row;
-            if let Some(expected_type) = opts.doc_type {
-                if dt != expected_type {
-                    continue;
-                }
-            }
-            if let Some(ref target_tag) = tag_filter {
-                let matched = tags
-                    .split(',')
-                    .map(|t| t.trim().to_lowercase())
-                    .any(|t| t == *target_tag);
-                if !matched {
-                    continue;
-                }
-            }
-            if let Some(after) = updated_after {
-                if updated_at.as_str() < after {
-                    continue;
-                }
-            }
-            if let Some(before) = updated_before {
-                let bound = if before.len() == 10 {
-                    format!("{before} 23:59:59")
-                } else {
-                    before.to_string()
-                };
-                if updated_at > bound {
-                    continue;
-                }
+            if docs_with_chunks.contains(&doc_id) || !matches_meta(&dt, &tags, &updated_at) {
+                continue;
             }
             let vec = decode_f32_vec(&blob);
             let sim = cosine_similarity(qvec, &vec);
             if sim >= 0.25 {
-                vec_scored.push((doc_id, sim));
+                best_by_doc.insert(doc_id, (sim, String::new(), String::new()));
             }
         }
     }
+
+    let mut vec_scored: Vec<(String, f64, String, String)> = best_by_doc
+        .into_iter()
+        .map(|(id, (sim, heading, excerpt))| (id, sim, heading, excerpt))
+        .collect();
     vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     vec_scored.truncate(limit * 2);
 
@@ -934,23 +1030,34 @@ pub fn hybrid_search_documents_with_options(
         *rrf_scores.entry(hit.id.clone()).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
         hit_map.insert(hit.id.clone(), hit);
     }
-    for (rank, (doc_id, sim)) in vec_scored.into_iter().enumerate() {
+    for (rank, (doc_id, sim, heading, excerpt)) in vec_scored.into_iter().enumerate() {
         *rrf_scores.entry(doc_id.clone()).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
         if let std::collections::hash_map::Entry::Vacant(entry) = hit_map.entry(doc_id) {
             if let Ok(Some(doc)) = super::get_document_by_id(conn, entry.key()) {
+                let preview = if !excerpt.trim().is_empty() {
+                    excerpt.chars().take(140).collect::<String>()
+                } else {
+                    doc.summary.chars().take(120).collect::<String>()
+                };
+                let snippet = if !heading.trim().is_empty() {
+                    format!(
+                        "[语义相关 {:.0}% · {}] {}",
+                        sim * 100.0,
+                        heading.trim(),
+                        preview
+                    )
+                } else {
+                    format!("[语义相关 {:.0}%] {}", sim * 100.0, preview)
+                };
                 entry.insert(super::DocumentHit {
                     id: doc.id,
                     doc_type: doc.doc_type,
                     title: doc.title,
                     rel_path: doc.rel_path,
                     tags: doc.tags,
-                    summary: doc.summary.clone(),
+                    summary: doc.summary,
                     updated_at: doc.updated_at,
-                    snippet: format!(
-                        "[语义相关 {:.0}%] {}",
-                        sim * 100.0,
-                        doc.summary.chars().take(120).collect::<String>()
-                    ),
+                    snippet,
                 });
             }
         }
@@ -1306,5 +1413,59 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rel_path, "knowledge/reconcile.md");
         assert!(hits[0].snippet.contains("语义相关"));
+    }
+
+    #[test]
+    fn hybrid_search_recalls_long_doc_tail_chunk_and_surfaces_chunk_excerpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("chunk.db")).unwrap();
+
+        crate::db::upsert_document(
+            &conn,
+            "knowledge",
+            "knowledge/erp-spec.md",
+            "ERP 系统总体设计文档",
+            "ERP,架构",
+            "系统总览",
+            "第一章概述了系统背景。",
+            "2026-12-06 10:00:00",
+        )
+        .unwrap();
+        let docs = crate::db::list_documents(&conn, None).unwrap();
+        let doc = &docs[0];
+
+        replace_doc_embedding_chunks(
+            &conn,
+            &doc.id,
+            "text-embed",
+            &[
+                DocChunkRecord {
+                    heading: "第一章 背景".to_string(),
+                    excerpt: "系统背景与目标说明".to_string(),
+                    vector: vec![0.0, 1.0, 0.0],
+                },
+                DocChunkRecord {
+                    heading: "第八章 发票冲销回滚机制".to_string(),
+                    excerpt: "冲销失败时按幂等键自动重试并记录尾差审计日志".to_string(),
+                    vector: vec![1.0, 0.0, 0.0],
+                },
+            ],
+        )
+        .unwrap();
+
+        let hits = hybrid_search_documents_with_options(
+            &conn,
+            "红字冲正异常恢复",
+            Some(&[0.98, 0.05, 0.0]),
+            "text-embed",
+            &crate::db::DocumentSearchOptions {
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("第八章 发票冲销回滚机制"));
+        assert!(hits[0].snippet.contains("幂等键"));
     }
 }

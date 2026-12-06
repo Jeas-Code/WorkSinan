@@ -951,6 +951,7 @@ html.dark main header.bg-white,
 html.dark main aside.bg-white,
 html.dark .bg-white\/80,
 html.dark .bg-white\/85,
+html.dark .bg-white\/90,
 html.dark .bg-white\/95 {
   background-color: rgba(17, 24, 39, var(--ws-header-alpha));
 }
@@ -1093,6 +1094,7 @@ html.dark .bg-indigo-100 {
   background-color: rgba(var(--ws-accent-500), 0.2);
 }
 html.dark .hover\:bg-indigo-50:hover,
+html.dark .hover\:bg-indigo-50\/40:hover,
 html.dark .hover\:bg-indigo-50\/50:hover,
 html.dark .hover\:bg-indigo-100:hover {
   background-color: rgba(var(--ws-accent-500), 0.3);

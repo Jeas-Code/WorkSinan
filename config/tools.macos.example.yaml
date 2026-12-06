@@ -66,6 +66,7 @@ tools:
     context_file: "CLAUDE.md"
     mcp_enabled: true
     usage_format: "json"
+    usage_aggregate: "last"
     quota:
       type: "token_billing"
       monthly_budget_usd: 100.0
@@ -76,6 +77,7 @@ tools:
     mode: "cli"
     # 若 agy 不在 PATH 中，请改成绝对路径，例如 /Users/<用户名>/.antigravity/bin/agy
     executable: "agy"
+    # 非交互无头模式默认使用 Orchestrator (Carbon)（gemini-pro-orchestrator），并自动放行文件写入与终端命令
     args_template: ["--model", "gemini-pro-orchestrator", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "-p", "{prompt}"]
     context_file: "GEMINI.md"
     usage_format: "json"

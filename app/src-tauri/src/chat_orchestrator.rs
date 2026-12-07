@@ -3798,9 +3798,8 @@ mod tests {
     #[test]
     fn finalize_cli_chat_reply_surfaces_stderr_and_fails_on_empty_output() {
         let missing = Path::new("/nonexistent/REPLY.md");
-        let stderr = vec![
-            "jetski: no output produced — a tool required the \"mcp\" permission that headless mode cannot prompt for, so it was auto-denied.".to_string(),
-        ];
+        let err_msg = "jetski: no output produced — a tool required the \"mcp\" permission that headless mode cannot prompt for, so it was auto-denied.";
+        let stderr = vec![err_msg.to_string()];
 
         // 即使 exit_code == 0，只要无正文且存在 stderr，就应标记为 failed 并透出错误输出
         let (text, status) = finalize_cli_chat_reply(missing, &[], &stderr, 0);

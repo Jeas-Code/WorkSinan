@@ -291,16 +291,25 @@ fn is_agy_print_flag(arg: &str) -> bool {
         || arg.starts_with("--prompt=")
 }
 
+fn executable_stem(tool_executable: &str) -> String {
+    let file_name = tool_executable
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 /// 运行期兼容修正：
 /// 1. Claude Code CLI 使用 `-p`/`--print` 搭配 `--output-format stream-json` 时强制要求 `--verbose`；
 /// 2. 非交互模式（`-p`/`--print`/`--prompt`）若未显式声明权限策略，为 Claude Code 与 Antigravity CLI
 ///    (`agy` / `jetski`) 自动补齐 `--dangerously-skip-permissions`，避免后台无终端审批时 MCP/写文件/终端工具被静默拒绝。
 pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<String> {
     let mut out = args.to_vec();
-    let exe_stem = Path::new(tool_executable)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let exe_stem = executable_stem(tool_executable);
     let is_claude = exe_stem == "claude";
     let is_agy = matches!(exe_stem.as_str(), "agy" | "jetski");
     let has_print = out

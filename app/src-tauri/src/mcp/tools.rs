@@ -1191,9 +1191,10 @@ fn import_workspace_docs_impl(
         })
         .unwrap_or_default();
 
+    let batch = crate::import::run_import_files(root, doc_type, &paths, &tags, "", None, |_| {})?;
     let result = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        crate::import::import_documents(&conn, root, doc_type, &paths, &tags)?
+        crate::import::index_import_batch(&conn, root, batch)?
     };
 
     if !result.imported.is_empty() {

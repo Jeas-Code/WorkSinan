@@ -3,21 +3,87 @@
 //! 扫描件图片型 PDF 或加密 PDF 无可读文本层，会明确返回跳过原因，绝不静默丢内容或导致主进程 panic。
 
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use super::docx::collapse_blank_lines;
 
+const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STUCK_PDF_THREADS: usize = 4;
+const PDF_STATE_RUNNING: u8 = 0;
+const PDF_STATE_FINISHED: u8 = 1;
+const PDF_STATE_TIMED_OUT: u8 = 2;
+static STUCK_PDF_THREADS: AtomicUsize = AtomicUsize::new(0);
+
 /// 从 PDF 原始字节中提取纯文本并整理为适合 Markdown 的段落格式
 pub(super) fn pdf_to_markdown(bytes: &[u8]) -> Result<String, String> {
+    pdf_to_markdown_with_timeout(bytes, PDF_EXTRACT_TIMEOUT)
+}
+
+pub(super) fn pdf_to_markdown_with_timeout(
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<String, String> {
     if bytes.len() < 5 || !bytes.starts_with(b"%PDF-") {
         return Err("不是有效的 PDF 文件（缺少 %PDF- 文件头）".to_string());
     }
+    if STUCK_PDF_THREADS.load(Ordering::SeqCst) >= MAX_STUCK_PDF_THREADS {
+        return Err("当前已有多个复杂 PDF 解析超时未退出，为避免卡顿已暂时跳过该 PDF".to_string());
+    }
 
-    // pdf-extract 在遇到极端畸形 PDF 时可能内部 panic，用 catch_unwind 兜底隔离
-    let extracted = panic::catch_unwind(AssertUnwindSafe(|| {
-        pdf_extract::extract_text_from_mem(bytes)
-    }))
-    .map_err(|_| "PDF 结构异常，解析器未能处理该文件".to_string())?
-    .map_err(|e| format!("解析 PDF 失败（可能已加密或格式受损）: {e}"))?;
+    let owned_bytes = bytes.to_vec();
+    let (tx, rx) = mpsc::channel();
+    let state = Arc::new(AtomicU8::new(PDF_STATE_RUNNING));
+    let state_worker = state.clone();
+
+    std::thread::spawn(move || {
+        // pdf-extract 在遇到极端畸形 PDF 时可能内部 panic，用 catch_unwind 兜底隔离
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            pdf_extract::extract_text_from_mem(&owned_bytes)
+        }))
+        .map_err(|_| "PDF 结构异常，解析器未能处理该文件".to_string())
+        .and_then(|inner| inner.map_err(|e| format!("解析 PDF 失败（可能已加密或格式受损）: {e}")));
+        if state_worker
+            .compare_exchange(
+                PDF_STATE_RUNNING,
+                PDF_STATE_FINISHED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = tx.send(res);
+        } else {
+            STUCK_PDF_THREADS.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+
+    let extracted = match rx.recv_timeout(timeout) {
+        Ok(res) => res?,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            STUCK_PDF_THREADS.fetch_add(1, Ordering::SeqCst);
+            if state
+                .compare_exchange(
+                    PDF_STATE_RUNNING,
+                    PDF_STATE_TIMED_OUT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                // Worker already transitioned to FINISHED and will not decrement
+                STUCK_PDF_THREADS.fetch_sub(1, Ordering::SeqCst);
+            }
+            return Err(format!(
+                "解析 PDF 超时（超过 {} 秒，可能为复杂矢量图或扫描件），已自动跳过",
+                timeout.as_secs().max(1)
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("PDF 解析线程意外中断".to_string());
+        }
+    };
 
     let normalized = clean_pdf_text(&extracted);
     if normalized.is_empty() {

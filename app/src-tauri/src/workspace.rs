@@ -133,74 +133,150 @@ fn collect_markdown_files(dir: &Path, base: &Path, out: &mut Vec<(String, PathBu
     }
 }
 
+fn upsert_document_raw(
+    conn: &Connection,
+    doc_type: &str,
+    rel_path: &str,
+    path: &Path,
+    raw: &str,
+) -> Result<(), String> {
+    let fallback = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "未命名".to_string());
+    let parsed = parse_markdown(raw, &fallback);
+    let updated_at = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            let dt: DateTime<Local> = t.into();
+            dt.format("%Y-%m-%d %H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|_| db::now_string());
+    db::upsert_document(
+        conn,
+        doc_type,
+        rel_path,
+        &parsed.title,
+        &parsed.tags,
+        &parsed.summary,
+        &parsed.body,
+        &updated_at,
+    )
+}
+
+fn upsert_document_file(
+    conn: &Connection,
+    doc_type: &str,
+    rel_path: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取文档失败: {e}"))?;
+    upsert_document_raw(conn, doc_type, rel_path, path, &raw)
+}
+
+fn with_savepoint<T, F>(conn: &Connection, name: &str, work: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    conn.execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(|e| format!("开启索引事务失败: {e}"))?;
+    match work() {
+        Ok(value) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(|e| format!("提交索引事务失败: {e}"))?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(err)
+        }
+    }
+}
+
 /// 扫描知识库与会议目录，将 Markdown 同步进 SQLite，返回本次新增的文档
 pub fn sync_documents(conn: &Connection, root: &Path) -> Result<Vec<Document>, String> {
-    let existing: HashSet<String> = db::all_document_rel_paths(conn)?.into_iter().collect();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut added: Vec<Document> = Vec::new();
+    with_savepoint(conn, "ws_sync_docs", || {
+        let existing: HashSet<String> = db::all_document_rel_paths(conn)?.into_iter().collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut added: Vec<Document> = Vec::new();
 
-    let directories = [
-        ("knowledge", "data/knowledge"),
-        ("meeting", "data/meetings"),
-    ];
-    for (doc_type, folder) in directories {
-        let base = root.join(folder);
-        let _ = fs::create_dir_all(&base);
-        let mut files = Vec::new();
-        collect_markdown_files(&base, &base, &mut files);
-        for (relative, path) in files {
-            let rel_path = format!(
-                "{}/{}",
-                if doc_type == "knowledge" {
-                    "knowledge"
-                } else {
-                    "meetings"
-                },
-                relative
-            );
-            if !seen.insert(rel_path.clone()) {
-                continue;
-            }
-            let raw = match fs::read_to_string(&path) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let fallback = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "未命名".to_string());
-            let parsed = parse_markdown(&raw, &fallback);
-            let updated_at = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .map(|t| {
-                    let dt: DateTime<Local> = t.into();
-                    dt.format("%Y-%m-%d %H:%M:%S").to_string()
-                })
-                .unwrap_or_else(|_| db::now_string());
-            db::upsert_document(
-                conn,
-                doc_type,
-                &rel_path,
-                &parsed.title,
-                &parsed.tags,
-                &parsed.summary,
-                &parsed.body,
-                &updated_at,
-            )?;
-            if !existing.contains(&rel_path) {
-                if let Some(doc) = db::get_document_by_rel(conn, &rel_path)? {
-                    added.push(doc);
+        let directories = [
+            ("knowledge", "data/knowledge"),
+            ("meeting", "data/meetings"),
+        ];
+        for (doc_type, folder) in directories {
+            let base = root.join(folder);
+            let _ = fs::create_dir_all(&base);
+            let mut files = Vec::new();
+            collect_markdown_files(&base, &base, &mut files);
+            for (relative, path) in files {
+                let rel_path = format!(
+                    "{}/{}",
+                    if doc_type == "knowledge" {
+                        "knowledge"
+                    } else {
+                        "meetings"
+                    },
+                    relative
+                );
+                if !seen.insert(rel_path.clone()) {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                upsert_document_raw(conn, doc_type, &rel_path, &path, &raw)?;
+                if !existing.contains(&rel_path) {
+                    if let Some(doc) = db::get_document_by_rel(conn, &rel_path)? {
+                        added.push(doc);
+                    }
                 }
             }
         }
-    }
 
-    for old in existing {
-        if !seen.contains(&old) {
-            db::delete_document_by_rel(conn, &old)?;
+        for old in existing {
+            if !seen.contains(&old) {
+                db::delete_document_by_rel(conn, &old)?;
+            }
         }
+        Ok(added)
+    })
+}
+
+/// 仅对指定相对路径（`knowledge/...` 或 `meetings/...`）做增量建索引，避免批量导入时全量重扫与逐篇提交
+pub fn sync_specific_documents(
+    conn: &Connection,
+    root: &Path,
+    rel_paths: &[String],
+) -> Result<Vec<Document>, String> {
+    if rel_paths.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(added)
+    with_savepoint(conn, "ws_sync_specific_docs", || {
+        let mut seen = HashSet::new();
+        let mut docs = Vec::new();
+        for raw_rel in rel_paths {
+            let rel = raw_rel.trim().replace('\\', "/");
+            if rel.is_empty() || !seen.insert(rel.clone()) {
+                continue;
+            }
+            let doc_type = if rel.starts_with("meetings/") {
+                "meeting"
+            } else if rel.starts_with("knowledge/") {
+                "knowledge"
+            } else {
+                continue;
+            };
+            let path = resolve_doc_path(root, &rel)?;
+            upsert_document_file(conn, doc_type, &rel, &path)?;
+            if let Some(doc) = db::get_document_by_rel(conn, &rel)? {
+                docs.push(doc);
+            }
+        }
+        Ok(docs)
+    })
 }
 
 pub fn resolve_doc_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {

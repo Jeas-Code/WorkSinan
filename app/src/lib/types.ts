@@ -105,6 +105,19 @@ export interface ImportResult {
   imported: DocumentItem[];
   skipped: ImportSkippedFile[];
   targetDir: string;
+  cancelled?: boolean;
+}
+
+export interface ImportProgress {
+  jobId: string;
+  stage: "scanning" | "importing" | "indexing" | "done" | "cancelled" | string;
+  scannedEntries: number;
+  total: number;
+  processed: number;
+  imported: number;
+  skipped: number;
+  currentFile: string;
+  cancelled: boolean;
 }
 
 export interface WorkspaceAssetInfo {

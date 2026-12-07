@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useDeferredValue, useState } from "react";
 import type {
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
@@ -74,6 +74,7 @@ export function DocEditorPane({
   notify,
 }: DocEditorPaneProps) {
   const [dragActive, setDragActive] = useState(false);
+  const deferredContent = useDeferredValue(content);
 
   const insertSnippetsAtCursor = (snippets: string[]) => {
     if (snippets.length === 0) return;
@@ -260,7 +261,7 @@ export function DocEditorPane({
         ) : null}
         {mode !== "edit" ? (
           <div className="h-full overflow-y-auto px-7 py-5">
-            <MarkdownView content={content} />
+            <MarkdownView content={deferredContent} />
           </div>
         ) : null}
       </div>

@@ -300,7 +300,11 @@ pub fn process_file_for_folder(
                     Some(old_rel),
                 ) {
                     Ok(output) => {
-                        workspace::sync_documents(conn, workspace_root)?;
+                        workspace::sync_specific_documents(
+                            conn,
+                            workspace_root,
+                            std::slice::from_ref(&output.rel_path),
+                        )?;
                         db::upsert_watch_record(
                             conn,
                             &folder.id,
@@ -360,7 +364,11 @@ pub fn process_file_for_folder(
         None,
     ) {
         Ok(output) => {
-            workspace::sync_documents(conn, workspace_root)?;
+            workspace::sync_specific_documents(
+                conn,
+                workspace_root,
+                std::slice::from_ref(&output.rel_path),
+            )?;
             db::upsert_watch_record(
                 conn,
                 &folder.id,

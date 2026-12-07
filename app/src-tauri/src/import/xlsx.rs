@@ -1,4 +1,9 @@
-use super::zip::{read_zip_entries, read_zip_entry, unescape_xml, ZipEntry};
+use super::zip::{read_zip_entries, read_zip_entry_prefix, unescape_xml, ZipEntry};
+
+const MAX_XLSX_SHEETS: usize = 20;
+const MAX_SHARED_STRINGS_XML_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SHEET_XML_BYTES: usize = 8 * 1024 * 1024;
+const MAX_XLSX_OUTPUT_BYTES: usize = 450_000;
 
 fn collect_shared_strings(xml: &str) -> Vec<String> {
     let mut items = Vec::new();
@@ -160,7 +165,7 @@ pub(super) fn xlsx_to_markdown(bytes: &[u8]) -> Result<String, String> {
     let shared = entries
         .iter()
         .find(|entry| entry.name == "xl/sharedStrings.xml")
-        .map(|entry| read_zip_entry(bytes, entry))
+        .map(|entry| read_zip_entry_prefix(bytes, entry, MAX_SHARED_STRINGS_XML_BYTES))
         .transpose()?
         .map(|data| collect_shared_strings(&String::from_utf8_lossy(&data)))
         .unwrap_or_default();
@@ -187,7 +192,7 @@ pub(super) fn xlsx_to_markdown(bytes: &[u8]) -> Result<String, String> {
     let names: Vec<String> = entries
         .iter()
         .find(|entry| entry.name == "xl/workbook.xml")
-        .map(|entry| read_zip_entry(bytes, entry))
+        .map(|entry| read_zip_entry_prefix(bytes, entry, MAX_SHEET_XML_BYTES))
         .transpose()?
         .map(|data| {
             String::from_utf8_lossy(&data)
@@ -203,15 +208,17 @@ pub(super) fn xlsx_to_markdown(bytes: &[u8]) -> Result<String, String> {
         })
         .unwrap_or_default();
 
+    let total_sheets = sheets.len();
+    let mut truncated_notice = total_sheets > MAX_XLSX_SHEETS;
     let mut out = String::new();
-    for (index, entry) in sheets.iter().enumerate() {
-        let xml = read_zip_entry(bytes, entry)?;
+    for (index, entry) in sheets.iter().take(MAX_XLSX_SHEETS).enumerate() {
+        let xml = read_zip_entry_prefix(bytes, entry, MAX_SHEET_XML_BYTES)?;
         let rows = sheet_rows(&String::from_utf8_lossy(&xml), &shared);
         let table = rows_to_markdown(&rows);
         if table.trim().is_empty() {
             continue;
         }
-        if sheets.len() > 1 {
+        if total_sheets > 1 {
             let name = names
                 .get(index)
                 .cloned()
@@ -220,9 +227,16 @@ pub(super) fn xlsx_to_markdown(bytes: &[u8]) -> Result<String, String> {
         }
         out.push_str(&table);
         out.push('\n');
+        if out.len() >= MAX_XLSX_OUTPUT_BYTES {
+            truncated_notice = true;
+            break;
+        }
     }
     if out.trim().is_empty() {
         return Err("工作表里没有可提取的内容".to_string());
+    }
+    if truncated_notice {
+        out.push_str("> 工作表数量或内容较大，已仅提取前部分内容。\n");
     }
     Ok(out)
 }

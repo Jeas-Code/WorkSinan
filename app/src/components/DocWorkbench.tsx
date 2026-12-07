@@ -16,6 +16,7 @@ import type {
   DocumentHit,
   DocumentItem,
   DocumentVersion,
+  ImportProgress,
   MeetingDistillResult,
   ToastTone,
   TodoItem,
@@ -89,6 +90,9 @@ export default function DocWorkbench({
   const [distillResult, setDistillResult] = useState<MeetingDistillResult | null>(null);
   const [showDistill, setShowDistill] = useState(false);
   const [importing, setImporting] = useState<"" | "files" | "dir">("");
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [cancellingImport, setCancellingImport] = useState(false);
+  const activeImportJobRef = useRef<string | null>(null);
 
   const [showRename, setShowRename] = useState(false);
   const [showTags, setShowTags] = useState(false);
@@ -125,6 +129,13 @@ export default function DocWorkbench({
     },
     { debounceMs: 150 },
   );
+
+  useTauriEvent<ImportProgress>("import-progress", (payload) => {
+    if (!activeImportJobRef.current || payload.jobId !== activeImportJobRef.current) {
+      return;
+    }
+    setImportProgress(payload);
+  });
 
   // 只依赖路径：保存后 selected 对象会换新，但正文不需要重新拉取
   const selectedRelPath = selected?.relPath;
@@ -283,9 +294,23 @@ export default function DocWorkbench({
   /** 导入结果统一提示：成功数量 + 前几条跳过原因，避免用户以为文件悄悄丢了 */
   const runImport = async (paths: string[], kind: "files" | "dir") => {
     if (paths.length === 0) return;
+    const jobId = `import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeImportJobRef.current = jobId;
+    setCancellingImport(false);
     setImporting(kind);
+    setImportProgress({
+      jobId,
+      stage: "scanning",
+      scannedEntries: 0,
+      total: 0,
+      processed: 0,
+      imported: 0,
+      skipped: 0,
+      currentFile: paths[0].split(/[\\/]/).pop() ?? paths[0],
+      cancelled: false,
+    });
     try {
-      const result = await api.importDocuments(docType, paths);
+      const result = await api.importDocuments(docType, paths, [], jobId);
       const data = await refreshList();
       if (result.imported.length > 0) {
         const first = data.find((doc) => doc.relPath === result.imported[0].relPath);
@@ -294,6 +319,15 @@ export default function DocWorkbench({
       const skipped = result.skipped
         .slice(0, 3)
         .map((item) => `${item.path.split(/[\\/]/).pop() ?? item.path}：${item.reason}`);
+      if (result.cancelled) {
+        notify(
+          result.imported.length > 0
+            ? `已取消导入：保留已处理的 ${result.imported.length} 篇文档`
+            : "已取消导入",
+          "info",
+        );
+        return;
+      }
       if (result.imported.length === 0) {
         notify(`没有导入任何文档${skipped.length ? `：${skipped.join("；")}` : ""}`, "error");
         return;
@@ -306,7 +340,21 @@ export default function DocWorkbench({
     } catch (error) {
       notify(errText(error), "error");
     } finally {
+      activeImportJobRef.current = null;
       setImporting("");
+      setImportProgress(null);
+      setCancellingImport(false);
+    }
+  };
+
+  const handleCancelImport = async () => {
+    const jobId = activeImportJobRef.current;
+    if (!jobId || cancellingImport) return;
+    setCancellingImport(true);
+    try {
+      await api.cancelImport(jobId);
+    } catch {
+      setCancellingImport(false);
     }
   };
 
@@ -572,6 +620,60 @@ export default function DocWorkbench({
           </PrimaryButton>
         </div>
       </header>
+
+      {importing !== "" && importProgress ? (
+        <div className="border-b border-indigo-100 bg-indigo-50/80 px-8 py-2.5 text-xs text-slate-700">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <Loader2 size={14} className="shrink-0 animate-spin text-indigo-600" />
+              <span className="font-medium text-indigo-900">
+                {importProgress.stage === "scanning"
+                  ? `正在扫描目录（已扫描 ${importProgress.scannedEntries} 项，匹配 ${importProgress.total} 个受支持文件）`
+                  : importProgress.stage === "indexing"
+                    ? "正在写入知识库全文索引…"
+                    : `正在导入（${importProgress.processed}/${Math.max(importProgress.total, 1)}）`}
+              </span>
+              {importProgress.currentFile ? (
+                <span className="truncate text-[11px] text-slate-500">
+                  · {importProgress.currentFile}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-3 text-[11px] text-slate-600">
+              <span>
+                成功 <strong className="text-emerald-700">{importProgress.imported}</strong> · 跳过{" "}
+                <strong className="text-slate-700">{importProgress.skipped}</strong>
+                {importProgress.stage === "importing" && importProgress.total > 0
+                  ? ` · ${Math.round((importProgress.processed / importProgress.total) * 100)}%`
+                  : ""}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCancelImport()}
+                disabled={cancellingImport || importProgress.stage === "indexing"}
+                className="rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {cancellingImport ? "正在取消…" : "取消导入"}
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100">
+            {importProgress.stage === "importing" && importProgress.total > 0 ? (
+              <div
+                className="h-full rounded-full bg-indigo-600 transition-all duration-200"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.max(4, Math.round((importProgress.processed / importProgress.total) * 100)),
+                  )}%`,
+                }}
+              />
+            ) : (
+              <div className="h-full w-1/3 animate-pulse rounded-full bg-indigo-500" />
+            )}
+          </div>
+        </div>
+      ) : null}
 
       <div className="flex min-h-0 flex-1">
         <DocSidebar

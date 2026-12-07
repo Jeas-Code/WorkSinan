@@ -189,3 +189,94 @@ fn imports_multimodal_image_and_video_assets() {
         .join("data/assets/knowledge/演示录屏.mp4")
         .is_file());
 }
+
+#[test]
+fn skips_venv_and_unsupported_files_do_not_exhaust_quota() {
+    let (dir, conn) = setup();
+    let src = dir.path().join("混合项目");
+    write(&src.join("venv/lib/site-packages/ignored.md"), "# 不应进入");
+    write(&src.join("my_env/pyvenv.cfg"), "home = C:\\Python\n");
+    write(&src.join("my_env/Lib/ignored2.md"), "# 也不应进入");
+    write(&src.join("build/output.md"), "# 构建产物不应进入");
+
+    // 制造 320 个不支持的 .py 文件，验证不会抢占 300 篇受支持文件的配额
+    for idx in 0..320 {
+        write(
+            &src.join(format!("scripts/script_{idx:03}.py")),
+            "print(1)\n",
+        );
+    }
+    write(&src.join("docs/有效文档.md"), "# 有效文档\n\n正文内容。\n");
+
+    let result = import::import_documents(
+        &conn,
+        dir.path(),
+        "knowledge",
+        &[src.to_string_lossy().to_string()],
+        &[],
+    )
+    .expect("导入应成功");
+
+    assert_eq!(result.imported.len(), 1);
+    assert_eq!(result.imported[0].title, "有效文档");
+    assert!(
+        result
+            .skipped
+            .iter()
+            .any(|item| item.reason.contains("不支持扩展名的文件已省略")),
+        "超过 200 条不支持文件时应折叠汇总"
+    );
+}
+
+#[test]
+fn run_import_files_supports_cancellation_and_incremental_indexing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let (dir, conn) = setup();
+    let src = dir.path().join("待导入");
+    for idx in 0..25 {
+        write(
+            &src.join(format!("doc_{idx:02}.md")),
+            &format!("# 文档 {idx}\n\n正文关键词批次 {idx}\n"),
+        );
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_in_cb = cancel.clone();
+    let mut events = Vec::new();
+    let batch = import::run_import_files(
+        dir.path(),
+        "knowledge",
+        &[src.to_string_lossy().to_string()],
+        &[],
+        "job-cancel-test",
+        Some(&cancel),
+        |progress| {
+            if progress.stage == "importing" && progress.imported >= 2 {
+                cancel_in_cb.store(true, Ordering::SeqCst);
+            }
+            events.push(progress);
+        },
+    )
+    .expect("阶段 1 应返回已处理批次");
+
+    assert!(batch.cancelled, "应标记为已取消");
+    assert!(
+        batch.written.len() >= 2 && batch.written.len() < 25,
+        "取消后应只保留部分已处理文件，实际={}",
+        batch.written.len()
+    );
+    assert!(events.iter().any(|e| e.stage == "scanning"));
+    assert!(events.iter().any(|e| e.stage == "importing"));
+
+    let expected_count = batch.written.len();
+    let result = import::index_import_batch(&conn, dir.path(), batch).expect("增量索引应成功");
+    assert!(result.cancelled);
+    assert_eq!(result.imported.len(), expected_count);
+
+    let listed = db::list_documents(&conn, Some("knowledge")).unwrap();
+    assert_eq!(listed.len(), expected_count);
+    let hits = db::search_documents(&conn, "正文关键词批次", Some("knowledge")).unwrap();
+    assert_eq!(hits.len(), expected_count);
+}

@@ -94,8 +94,19 @@ export const api = {
   listDocumentVersions: (relPath: string) =>
     invoke<DocumentVersion[]>("list_document_versions", { relPath }),
   /** 批量导入本地文件 / 目录到知识库或会议中心 */
-  importDocuments: (docType: "knowledge" | "meeting", paths: string[], tags: string[] = []) =>
-    invoke<ImportResult>("import_documents", { docType, paths, tags }),
+  importDocuments: (
+    docType: "knowledge" | "meeting",
+    paths: string[],
+    tags: string[] = [],
+    jobId?: string,
+  ) =>
+    invoke<ImportResult>("import_documents", {
+      docType,
+      paths,
+      tags,
+      jobId: jobId ?? null,
+    }),
+  cancelImport: (jobId: string) => invoke<boolean>("cancel_import", { jobId }),
   readWorkspaceAsset: (relPath: string) =>
     invoke<WorkspaceAssetInfo>("read_workspace_asset", { relPath }),
   openWorkspaceAsset: (relPath: string) =>

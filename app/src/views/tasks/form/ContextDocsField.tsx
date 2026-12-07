@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { CalendarDays, FileText, FolderSearch, Loader2 } from "lucide-react";
 import { api } from "../../../lib/api";
-import type { DocumentItem, ToastTone } from "../../../lib/types";
+import { useTauriEvent } from "../../../lib/useTauriEvent";
+import type { DocumentItem, ImportProgress, ToastTone } from "../../../lib/types";
 import { cn, errText, parseTags } from "../../../lib/utils";
 import { inputClass, SecondaryButton } from "../../../components/ui";
 
@@ -25,6 +26,16 @@ export function ContextDocsField({
 }: ContextDocsFieldProps) {
   const [docQuery, setDocQuery] = useState("");
   const [importingDocs, setImportingDocs] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [cancellingImport, setCancellingImport] = useState(false);
+  const activeImportJobRef = useRef<string | null>(null);
+
+  useTauriEvent<ImportProgress>("import-progress", (payload) => {
+    if (!activeImportJobRef.current || payload.jobId !== activeImportJobRef.current) {
+      return;
+    }
+    setImportProgress(payload);
+  });
 
   useEffect(() => {
     if (open) setDocQuery("");
@@ -58,12 +69,33 @@ export function ContextDocsField({
         title: "选择要导入知识库的本地目录",
       });
       if (typeof picked !== "string") return;
+      const jobId = `ctx-import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      activeImportJobRef.current = jobId;
+      setCancellingImport(false);
       setImportingDocs(true);
-      const result = await api.importDocuments("knowledge", [picked]);
+      setImportProgress({
+        jobId,
+        stage: "scanning",
+        scannedEntries: 0,
+        total: 0,
+        processed: 0,
+        imported: 0,
+        skipped: 0,
+        currentFile: picked.split(/[\\/]/).pop() ?? picked,
+        cancelled: false,
+      });
+      const result = await api.importDocuments("knowledge", [picked], [], jobId);
       const ids = result.imported.map((doc) => doc.id);
       onChange([...new Set([...selectedDocs, ...ids])]);
       onDocumentsChanged();
-      if (result.imported.length === 0) {
+      if (result.cancelled) {
+        notify(
+          result.imported.length > 0
+            ? `已取消导入：保留已处理的 ${result.imported.length} 篇文档并自动勾选`
+            : "已取消导入",
+          "info",
+        );
+      } else if (result.imported.length === 0) {
         const reason = result.skipped[0]?.reason ?? "目录里没有可导入的文档";
         notify(`没有导入任何文档：${reason}`, "error");
       } else {
@@ -75,7 +107,21 @@ export function ContextDocsField({
     } catch (error) {
       notify(errText(error), "error");
     } finally {
+      activeImportJobRef.current = null;
       setImportingDocs(false);
+      setImportProgress(null);
+      setCancellingImport(false);
+    }
+  };
+
+  const handleCancelImport = async () => {
+    const jobId = activeImportJobRef.current;
+    if (!jobId || cancellingImport) return;
+    setCancellingImport(true);
+    try {
+      await api.cancelImport(jobId);
+    } catch {
+      setCancellingImport(false);
     }
   };
 
@@ -108,6 +154,42 @@ export function ContextDocsField({
         placeholder="搜索标题、路径或标签…"
         className={cn(inputClass, "mb-2")}
       />
+      {importingDocs && importProgress ? (
+        <div className="mb-2 rounded-lg border border-indigo-100 bg-indigo-50/75 px-3 py-2 text-[11px] text-slate-700">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-medium text-indigo-900">
+              {importProgress.stage === "scanning"
+                ? `扫描目录中（已扫描 ${importProgress.scannedEntries} 项，匹配 ${importProgress.total} 个）`
+                : importProgress.stage === "indexing"
+                  ? "正在写入全文索引…"
+                  : `正在导入 ${importProgress.processed}/${Math.max(importProgress.total, 1)} · ${importProgress.currentFile}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCancelImport()}
+              disabled={cancellingImport || importProgress.stage === "indexing"}
+              className="shrink-0 rounded border border-indigo-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {cancellingImport ? "取消中…" : "取消"}
+            </button>
+          </div>
+          <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-indigo-100">
+            {importProgress.stage === "importing" && importProgress.total > 0 ? (
+              <div
+                className="h-full rounded-full bg-indigo-600 transition-all duration-200"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.max(4, Math.round((importProgress.processed / importProgress.total) * 100)),
+                  )}%`,
+                }}
+              />
+            ) : (
+              <div className="h-full w-1/3 animate-pulse rounded-full bg-indigo-500" />
+            )}
+          </div>
+        </div>
+      ) : null}
       <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200">
         {filteredDocs.length === 0 ? (
           <p className="px-3 py-6 text-center text-xs text-slate-400">

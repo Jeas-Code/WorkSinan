@@ -225,15 +225,15 @@ WorkSinan/
 | `.docx` | 解析 `word/document.xml`，保留段落与表格（同一行的单元格用竖线拼接） |
 | `.xlsx` | 读取共享字符串与各工作表，每张表输出一张 Markdown 表格，多张表加二级标题区分 |
 | `.pptx` | 原文件归档至 `data/assets/<knowledge\|meetings>/` 并按页提取幻灯片正文，正文顶部提供 `worksinan-asset://` 快捷打开原文件 |
-| `.pdf` | 基于纯 Rust `pdf-extract` 提取纯文本层（支持中文 Type0 / ToUnicode CMap），畸形文件异常隔离；扫描件图片型或加密 PDF 明确返回跳过原因 |
-| `.zip` | 原压缩包归档至 `data/assets/<knowledge\|meetings>/`，生成文件清单并自动抽取包内可读文档正文（最多 20 个文件、总计 12 万字符）以支持全文检索 |
+| `.pdf` | 基于纯 Rust `pdf-extract` 提取纯文本层（支持中文 Type0 / ToUnicode CMap），带畸形异常隔离与单文件 **15 秒超时保护**；扫描件图片型、加密或超时 PDF 明确返回跳过原因 |
+| `.zip` | 原压缩包归档至 `data/assets/<knowledge\|meetings>/`；≤ 50MB 的压缩包生成文件清单并自动抽取包内可读文档正文（最多 20 个文件、总计 12 万字符，单条目解压上限 16MB）以支持全文检索，> 50MB 仅归档原文件避免内存暴涨 |
 | 图片 / 视频 / 音频（`.png/.jpg/.jpeg/.gif/.webp/.bmp/.svg/.avif/.ico`、`.mp4/.mov/.webm/.mkv/.avi/.m4v`、`.mp3/.wav/.m4a/.aac/.flac/.ogg`） | 原文件归档至 `data/assets/<knowledge\|meetings>/`，生成带元信息的 Markdown 卡片并通过 `worksinan-asset://` 在应用内直接预览或播放 |
 | `.doc` / `.xls` / `.ppt` | 不做解析，导入结果中提示「另存为 .docx / .xlsx / .pptx 后重试」 |
 
 - 每个文件写入带 `title`、`tags`、`summary`、`source`、`importedAt`（归档原文件时另附 `assetPath`）的 frontmatter；文件名取文档标题，**重名自动加后缀，不覆盖已有文档**（外部监控目录同路径内容更新时覆写原文档并留存历史版本快照）。
-- 目录会递归扫描，跳过 `.git`、`.svn`、`node_modules`、`target`、`dist`、`__pycache__`、`.idea`、`.vscode`、`trash` 以及所有点开头的目录。
-- 保护性上限：普通文档单文件 20MB，多媒体 / `.pptx` / `.zip` 单文件上限 200MB；单次最多 300 个文件（外部监控目录单次扫描最多 500 个文件）、递归 8 层、正文最多约 40 万字符（超出截断并注明）。
-- 导入结束返回「成功 N 个 / 跳过 M 个」以及前几条跳过原因；新文档通过 `documents-changed` 事件立即出现在列表中。
+- 目录会递归扫描，自动跳过 `.git`、`.svn`、`node_modules`、`target`、`dist`、`build`、`out`、`vendor`、`__pycache__`、`venv`、`virtualenv`、`site-packages`、`__MACOSX`、`.idea`、`.vscode`、`trash`、所有点开头的目录，以及包含 `pyvenv.cfg` / `CACHEDIR.TAG` 的虚拟环境与缓存目录；不支持的扩展名不占用受支持文件配额（超过 200 项时折叠汇总）。
+- 保护性上限：普通文档单文件 20MB，多媒体 / `.pptx` / `.zip` 单文件上限 200MB（`.zip` 超过 50MB 跳过内部解压）；单次最多导入 300 个受支持文件（外部监控目录单次扫描最多 500 个文件）、递归 8 层、目录扫描最多 20,000 项、正文最多约 40 万字符（超出截断并注明）；`.xlsx` 最多提取前 20 张工作表、单表 XML 限前 8MB 解压。
+- 批量导入在后台阻塞线程池异步执行（仅在写盘完成后的短事务增量索引阶段短暂持有数据库锁，且导入期间自动抑制文件监听器重复全量扫描）；界面实时展示扫描/导入/索引阶段进度条、成功与跳过计数及当前文件名，支持随时「取消导入」并保留已处理文档；宽表格自动横向滚动，超长文档（> 80,000 字符）默认截取前段预览并支持一键展开全文；导入结束返回「成功 N 个 / 跳过 M 个」以及前几条跳过原因，新文档通过 `documents-changed` 事件立即出现在列表中。
 
 ## 数据库升级
 
@@ -358,7 +358,7 @@ app/src-tauri/src/
 
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 目录递归跳过）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
   1. 11 套主题皮肤、浅色 / 深色 / 跟随系统切换、侧栏快捷换肤弹窗以及自定义壁纸/毛玻璃参数调节正常，状态徽章、审核备注与提示条颜色可读。
@@ -369,7 +369,7 @@ app/src-tauri/src/
   6. 重复双击启动图标时不再新开进程，而是聚焦已有窗口。
   7. 待办描述框拖入图片 / 粘贴截图 / 「添加附件」三种方式都能落库；详情页「附件」页签可预览图片与文本。
   8. 派发桌面工具后在 AI 客户端对话框 `Ctrl+V` 能带出附件文件本体（或退回路径文本），任务卡片「复制附件」同样生效。
-  9. 知识库与会议中心的「导入文件 / 导入目录」可批量导入 md、txt、csv、结构化文本、docx、xlsx、pptx、pdf、zip 及图片/音视频资源，导入结果提示成功数与跳过原因，同名文档不被覆盖。
+  9. 知识库与会议中心的「导入文件 / 导入目录」可批量导入 md、txt、csv、结构化文本、docx、xlsx、pptx、pdf、zip 及图片/音视频资源，导入超大混合目录时界面不卡死并实时显示进度条与当前文件，支持中途「取消导入」并保留已处理文档，宽表格可正常横向滚动浏览，导入结果提示成功数与跳过原因，同名文档不被覆盖。
   10. 设置页「一键写入」后目标客户端配置出现 `worksinan` 条目、原文件生成 `*.json.bak`；「重启服务」后状态恢复为运行中。
   11. 任务表单「历史」下拉能选到最近用过的目录，移除后不再出现，重启应用后列表仍在；工作目录旁可编辑项目长期记忆卡（`MEMORY.md`）。
   12. 关闭窗口后进程驻留托盘，托盘菜单「退出 WorkSinan」可完全退出；开启开机自启后重新登录会自动拉起。

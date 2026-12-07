@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::json;
@@ -244,19 +247,19 @@ pub fn delete_document(
 }
 
 #[tauri::command]
-pub fn rescan_documents(
+pub async fn rescan_documents(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<Document>, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let docs = db::list_documents(&conn, None)?;
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let docs = tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_documents(&conn, &root)?;
+        db::list_documents(&conn, None)
+    })
+    .await
+    .map_err(|e| format!("后台扫描失败: {e}"))??;
     let _ = app.emit("documents-changed", json!({}));
     Ok(docs)
 }
@@ -284,7 +287,22 @@ pub fn extract_todos(
 
 // ------------------------------------------------------------------ 命令：批量导入
 
-/// 批量导入本地文件 / 目录到知识库或会议中心
+struct ImportGuard {
+    active_imports: Arc<AtomicUsize>,
+    flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+}
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        self.active_imports.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.flags.lock() {
+            guard.remove(&self.job_id);
+        }
+    }
+}
+
+/// 批量导入本地文件 / 目录到知识库或会议中心（在独立阻塞线程池运行，不持锁阻塞 UI）
 #[tauri::command]
 pub async fn import_documents(
     app: AppHandle,
@@ -292,20 +310,126 @@ pub async fn import_documents(
     doc_type: String,
     paths: Vec<String>,
     tags: Option<Vec<String>>,
+    job_id: Option<String>,
 ) -> Result<import::ImportResult, String> {
     let root = task_root(&state)?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    let result =
-        import::import_documents(&conn, &root, &doc_type, &paths, &tags.unwrap_or_default())?;
-    drop(conn);
+    let resolved_job_id = job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.import_cancel_flags.lock() {
+        guard.insert(resolved_job_id.clone(), cancel_flag.clone());
+    }
+    state.active_imports.fetch_add(1, Ordering::SeqCst);
+    let _guard = ImportGuard {
+        active_imports: state.active_imports.clone(),
+        flags: state.import_cancel_flags.clone(),
+        job_id: resolved_job_id.clone(),
+    };
+
+    let db = state.db.clone();
+    let root_for_task = root.clone();
+    let tags_vec = tags.unwrap_or_default();
+    let app_for_task = app.clone();
+    let job_for_task = resolved_job_id.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let batch = import::run_import_files(
+            &root_for_task,
+            &doc_type,
+            &paths,
+            &tags_vec,
+            &job_for_task,
+            Some(&cancel_flag),
+            |progress| {
+                let _ = app_for_task.emit("import-progress", &progress);
+            },
+        )?;
+
+        let total = batch.scanned;
+        let written_count = batch.written.len();
+        let skipped_count = batch.skipped.len();
+        let cancelled = batch.cancelled;
+
+        if written_count > 0 {
+            let _ = app_for_task.emit(
+                "import-progress",
+                import::ImportProgress {
+                    job_id: job_for_task.clone(),
+                    stage: "indexing".to_string(),
+                    scanned_entries: 0,
+                    total,
+                    processed: total,
+                    imported: written_count,
+                    skipped: skipped_count,
+                    current_file: "正在写入知识库索引…".to_string(),
+                    cancelled,
+                },
+            );
+        }
+
+        let res = {
+            let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+            import::index_import_batch(&conn, &root_for_task, batch)?
+        };
+
+        let _ = app_for_task.emit(
+            "import-progress",
+            import::ImportProgress {
+                job_id: job_for_task,
+                stage: if res.cancelled {
+                    "cancelled".to_string()
+                } else {
+                    "done".to_string()
+                },
+                scanned_entries: 0,
+                total: res.scanned,
+                processed: res.scanned,
+                imported: res.imported.len(),
+                skipped: res.skipped.len(),
+                current_file: String::new(),
+                cancelled: res.cancelled,
+            },
+        );
+        Ok::<import::ImportResult, String>(res)
+    })
+    .await
+    .map_err(|e| format!("导入任务执行失败: {e}"))??;
+
     if !result.imported.is_empty() {
         crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
+        let _ = app.emit(
+            "documents-changed",
+            json!({ "reason": "imported", "count": result.imported.len() }),
+        );
     }
-    let _ = app.emit(
-        "documents-changed",
-        json!({ "reason": "imported", "count": result.imported.len() }),
-    );
     Ok(result)
+}
+
+#[tauri::command]
+pub fn cancel_import(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    let target = job_id.trim();
+    let guard = state
+        .import_cancel_flags
+        .lock()
+        .map_err(|_| "无法访问导入任务状态".to_string())?;
+    if target == "*" {
+        let mut hit = false;
+        for flag in guard.values() {
+            flag.store(true, Ordering::SeqCst);
+            hit = true;
+        }
+        return Ok(hit);
+    }
+    if let Some(flag) = guard.get(target) {
+        flag.store(true, Ordering::SeqCst);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]

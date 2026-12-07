@@ -243,6 +243,7 @@ pub async fn set_workspace(
         state.db.clone(),
         state.config.clone(),
         state.watcher.clone(),
+        state.active_imports.clone(),
     )?;
     if let Err(e) = crate::watch_folders::reload_external_watchers(
         app.clone(),

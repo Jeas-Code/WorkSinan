@@ -12,6 +12,8 @@ mod zip;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -30,8 +32,14 @@ use self::xlsx::xlsx_to_markdown;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// 媒体 / 压缩包类文件最大处理体积（200 MB）
 const MAX_MEDIA_FILE_BYTES: u64 = 200 * 1024 * 1024;
+/// ZIP 压缩包在内存展开正文的最大体积（50 MB），更大压缩包仅归档原文件
+const MAX_ZIP_INSPECT_BYTES: u64 = 50 * 1024 * 1024;
 /// 单次导入最多处理的文件数
 const MAX_FILES: usize = 300;
+/// 目录遍历最大扫描条目数（避免超大代码/环境树无限扫描）
+const MAX_SCAN_ENTRIES: usize = 20_000;
+/// 最多记录的不支持文件明细条数（超出部分合并计数）
+const MAX_RECORDED_UNSUPPORTED: usize = 200;
 /// 目录递归最大层数
 const MAX_DEPTH: usize = 8;
 /// 单个文档转换后的最大字符数，超出部分截断并标注
@@ -57,6 +65,32 @@ pub struct ImportResult {
     pub skipped: Vec<SkippedFile>,
     /// 目标目录（knowledge / meetings 的绝对路径），便于界面提示
     pub target_dir: String,
+    /// 是否由用户中途取消
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    pub job_id: String,
+    /// scanning | importing | indexing | done | cancelled
+    pub stage: String,
+    pub scanned_entries: usize,
+    pub total: usize,
+    pub processed: usize,
+    pub imported: usize,
+    pub skipped: usize,
+    pub current_file: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportBatchOutput {
+    pub scanned: usize,
+    pub written: Vec<String>,
+    pub skipped: Vec<SkippedFile>,
+    pub target_dir: String,
+    pub cancelled: bool,
 }
 
 fn folder_for(doc_type: &str) -> Result<(&'static str, &'static str), String> {
@@ -121,20 +155,93 @@ pub(crate) fn skip_dir_name(name: &str) -> bool {
             | ".vscode"
             | "trash"
             | "dist"
+            | "venv"
+            | "virtualenv"
+            | "site-packages"
+            | "__macosx"
+            | "build"
+            | "out"
+            | "vendor"
+            | "bower_components"
+            | "coverage"
+            | "cmake-build-debug"
+            | "cmake-build-release"
     ) || name.starts_with('.')
 }
 
-fn collect_from_dir(
+fn is_env_or_cache_dir(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").is_file() || dir.join("CACHEDIR.TAG").is_file()
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+struct ScanState<'a, F> {
+    out: Vec<PathBuf>,
+    skipped: Vec<SkippedFile>,
+    scanned_entries: usize,
+    extra_unsupported: usize,
+    hit_file_limit: bool,
+    hit_entry_limit: bool,
+    cancelled: bool,
+    last_emit: Option<Instant>,
+    cancel: Option<&'a AtomicBool>,
+    on_scan_progress: F,
+}
+
+impl<'a, F: FnMut(usize, usize, &str)> ScanState<'a, F> {
+    fn maybe_emit(&mut self, current: &Path, force: bool) {
+        if force
+            || self
+                .last_emit
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+        {
+            let label = current
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| current.to_string_lossy().to_string());
+            (self.on_scan_progress)(self.scanned_entries, self.out.len(), &label);
+            self.last_emit = Some(Instant::now());
+        }
+    }
+
+    fn record_unsupported(&mut self, path: &Path, ext: &str) {
+        if self.skipped.len() < MAX_RECORDED_UNSUPPORTED {
+            self.skipped.push(SkippedFile {
+                path: path.to_string_lossy().to_string(),
+                reason: if ext.is_empty() {
+                    "没有扩展名，无法判断类型".to_string()
+                } else {
+                    format!("不支持的文件类型: .{ext}")
+                },
+            });
+        } else {
+            self.extra_unsupported += 1;
+        }
+    }
+}
+
+fn collect_from_dir<F: FnMut(usize, usize, &str)>(
     dir: &Path,
     depth: usize,
-    out: &mut Vec<PathBuf>,
-    skipped: &mut Vec<SkippedFile>,
+    state: &mut ScanState<'_, F>,
 ) {
-    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+    if depth > MAX_DEPTH
+        || state.out.len() >= MAX_FILES
+        || state.scanned_entries >= MAX_SCAN_ENTRIES
+        || is_cancelled(state.cancel)
+    {
+        if is_cancelled(state.cancel) {
+            state.cancelled = true;
+        }
+        return;
+    }
+    if depth > 0 && is_env_or_cache_dir(dir) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        skipped.push(SkippedFile {
+        state.skipped.push(SkippedFile {
             path: dir.to_string_lossy().to_string(),
             reason: "目录不可读".to_string(),
         });
@@ -143,50 +250,141 @@ fn collect_from_dir(
     let mut items: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     items.sort();
     for path in items {
-        if out.len() >= MAX_FILES {
-            skipped.push(SkippedFile {
-                path: dir.to_string_lossy().to_string(),
-                reason: format!("单次最多导入 {MAX_FILES} 个文件，其余已跳过"),
-            });
+        if is_cancelled(state.cancel) {
+            state.cancelled = true;
             return;
         }
-        if path.is_dir() {
+        if state.out.len() >= MAX_FILES {
+            if !state.hit_file_limit {
+                state.hit_file_limit = true;
+                state.skipped.push(SkippedFile {
+                    path: dir.to_string_lossy().to_string(),
+                    reason: format!("单次最多导入 {MAX_FILES} 个受支持文件，其余已跳过"),
+                });
+            }
+            return;
+        }
+        if state.scanned_entries >= MAX_SCAN_ENTRIES {
+            if !state.hit_entry_limit {
+                state.hit_entry_limit = true;
+                state.skipped.push(SkippedFile {
+                    path: dir.to_string_lossy().to_string(),
+                    reason: format!(
+                        "目录文件过多，已扫描前 {MAX_SCAN_ENTRIES} 项，建议选择更具体的子目录"
+                    ),
+                });
+            }
+            return;
+        }
+        state.scanned_entries += 1;
+        if state.scanned_entries.is_multiple_of(50) {
+            state.maybe_emit(&path, false);
+        }
+
+        let Ok(ft) = fs::symlink_metadata(&path).map(|m| m.file_type()) else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if skip_dir_name(&name) {
+            if skip_dir_name(&name) || is_env_or_cache_dir(&path) {
                 continue;
             }
-            collect_from_dir(&path, depth + 1, out, skipped);
-        } else if path.is_file() {
-            out.push(path);
+            collect_from_dir(&path, depth + 1, state);
+        } else if ft.is_file() {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if supported_ext(&ext) {
+                state.out.push(path);
+            } else {
+                // 不支持的扩展名（如 .py / .pyc / .dll）直接记录为跳过但不占用受支持文件配额
+                state.record_unsupported(&path, &ext);
+            }
         }
     }
 }
 
-/// 把用户选中的文件 / 目录展开成待处理文件清单
-fn collect_files(paths: &[String]) -> (Vec<PathBuf>, Vec<SkippedFile>) {
-    let mut files = Vec::new();
-    let mut skipped = Vec::new();
+struct CollectedFiles {
+    files: Vec<PathBuf>,
+    skipped: Vec<SkippedFile>,
+    scanned_entries: usize,
+    cancelled: bool,
+}
+
+/// 把用户选中的文件 / 目录展开成待处理文件清单（只保留受支持格式计入配额）
+fn collect_files_with_progress<F: FnMut(usize, usize, &str)>(
+    paths: &[String],
+    cancel: Option<&AtomicBool>,
+    on_scan_progress: F,
+) -> CollectedFiles {
+    let mut state = ScanState {
+        out: Vec::new(),
+        skipped: Vec::new(),
+        scanned_entries: 0,
+        extra_unsupported: 0,
+        hit_file_limit: false,
+        hit_entry_limit: false,
+        cancelled: false,
+        last_emit: None,
+        cancel,
+        on_scan_progress,
+    };
+
     for raw in paths {
+        if is_cancelled(cancel) {
+            state.cancelled = true;
+            break;
+        }
         let text = raw.trim();
         if text.is_empty() {
             continue;
         }
         let path = PathBuf::from(text);
         if path.is_dir() {
-            collect_from_dir(&path, 0, &mut files, &mut skipped);
+            state.maybe_emit(&path, true);
+            collect_from_dir(&path, 0, &mut state);
         } else if path.is_file() {
-            files.push(path);
+            state.scanned_entries += 1;
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if supported_ext(&ext) {
+                state.out.push(path);
+            } else {
+                state.record_unsupported(&path, &ext);
+            }
         } else {
-            skipped.push(SkippedFile {
+            state.skipped.push(SkippedFile {
                 path: text.to_string(),
                 reason: "路径不存在".to_string(),
             });
         }
     }
-    (files, skipped)
+
+    if state.extra_unsupported > 0 {
+        state.skipped.push(SkippedFile {
+            path: paths.first().cloned().unwrap_or_default(),
+            reason: format!(
+                "其余 {} 个不支持扩展名的文件已省略",
+                state.extra_unsupported
+            ),
+        });
+    }
+
+    CollectedFiles {
+        files: state.out,
+        skipped: state.skipped,
+        scanned_entries: state.scanned_entries,
+        cancelled: state.cancelled,
+    }
 }
 
 fn truncate_body(body: &str) -> String {
@@ -573,8 +771,16 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
         }
         "zip" => {
             let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
-            let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
-            let body = zip_to_markdown(&bytes, Some(&asset_rel))?;
+            let body = if meta.len() > MAX_ZIP_INSPECT_BYTES {
+                format!(
+                    "[打开原压缩包](worksinan-asset://{asset_rel})\n\n- 文件大小：{}\n\n> 压缩包超过 {} MB，已跳过内部正文展开，原文件已归档，可通过上方链接直接打开。\n",
+                    format_byte_size(meta.len()),
+                    MAX_ZIP_INSPECT_BYTES / 1024 / 1024
+                )
+            } else {
+                let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
+                zip_to_markdown(&bytes, Some(&asset_rel))?
+            };
             Ok(Converted {
                 title: fallback.clone(),
                 tags: vec!["压缩包".to_string()],
@@ -819,6 +1025,124 @@ pub(crate) fn import_single_file(
     Ok(SingleImportOutput { rel_path })
 }
 
+/// 阶段 1（无数据库锁）：扫描并转换文件写盘到目标目录，实时回调进度并响应取消信号
+pub fn run_import_files<F>(
+    root: &Path,
+    doc_type: &str,
+    paths: &[String],
+    tags: &[String],
+    job_id: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<ImportBatchOutput, String>
+where
+    F: FnMut(ImportProgress),
+{
+    let (folder, _) = folder_for(doc_type)?;
+    let target = root.join(folder);
+    fs::create_dir_all(&target).map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let collected = collect_files_with_progress(paths, cancel, |entries, matched, name| {
+        on_progress(ImportProgress {
+            job_id: job_id.to_string(),
+            stage: "scanning".to_string(),
+            scanned_entries: entries,
+            total: matched,
+            processed: 0,
+            imported: 0,
+            skipped: 0,
+            current_file: name.to_string(),
+            cancelled: false,
+        });
+    });
+
+    if collected.files.is_empty() && collected.skipped.is_empty() && !collected.cancelled {
+        return Err("没有可导入的文件".to_string());
+    }
+
+    let mut skipped = collected.skipped;
+    let total = collected.files.len();
+    let mut written: Vec<String> = Vec::new();
+    let mut processed = 0usize;
+    let mut cancelled = collected.cancelled;
+    let mut last_emit: Option<Instant> = None;
+
+    for path in &collected.files {
+        if is_cancelled(cancel) {
+            cancelled = true;
+            break;
+        }
+        let file_label = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        // 大文件/PDF 转换前先推送当前正在处理的文件名，避免界面显示停在上一篇
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) || processed == 0 {
+            on_progress(ImportProgress {
+                job_id: job_id.to_string(),
+                stage: "importing".to_string(),
+                scanned_entries: collected.scanned_entries,
+                total,
+                processed,
+                imported: written.len(),
+                skipped: skipped.len(),
+                current_file: file_label.clone(),
+                cancelled: false,
+            });
+            last_emit = Some(Instant::now());
+        }
+        match import_single_file(root, doc_type, None, path, tags, None) {
+            Ok(output) => written.push(output.rel_path),
+            Err(reason) => skipped.push(SkippedFile {
+                path: path.to_string_lossy().to_string(),
+                reason,
+            }),
+        }
+        processed += 1;
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+            || processed.is_multiple_of(10)
+            || processed == total
+        {
+            last_emit = Some(Instant::now());
+            on_progress(ImportProgress {
+                job_id: job_id.to_string(),
+                stage: "importing".to_string(),
+                scanned_entries: collected.scanned_entries,
+                total,
+                processed,
+                imported: written.len(),
+                skipped: skipped.len(),
+                current_file: file_label,
+                cancelled: false,
+            });
+        }
+    }
+
+    Ok(ImportBatchOutput {
+        scanned: total,
+        written,
+        skipped,
+        target_dir: target.to_string_lossy().to_string(),
+        cancelled,
+    })
+}
+
+/// 阶段 2（短锁事务）：只把本次新写入的文档增量建索引并查出记录
+pub fn index_import_batch(
+    conn: &Connection,
+    root: &Path,
+    batch: ImportBatchOutput,
+) -> Result<ImportResult, String> {
+    let imported = workspace::sync_specific_documents(conn, root, &batch.written)?;
+    Ok(ImportResult {
+        scanned: batch.scanned,
+        imported,
+        skipped: batch.skipped,
+        target_dir: batch.target_dir,
+        cancelled: batch.cancelled,
+    })
+}
+
 /// 把文件列表批量导入知识库（knowledge）或会议（meeting）目录
 pub fn import_documents(
     conn: &Connection,
@@ -827,56 +1151,8 @@ pub fn import_documents(
     paths: &[String],
     tags: &[String],
 ) -> Result<ImportResult, String> {
-    let (folder, _) = folder_for(doc_type)?;
-    let (files, mut skipped) = collect_files(paths);
-    if files.is_empty() && skipped.is_empty() {
-        return Err("没有可导入的文件".to_string());
-    }
-    let target = root.join(folder);
-    fs::create_dir_all(&target).map_err(|e| format!("创建目标目录失败: {e}"))?;
-
-    let mut written: Vec<String> = Vec::new();
-    let mut scanned = 0usize;
-    for path in &files {
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if !supported_ext(&ext) {
-            skipped.push(SkippedFile {
-                path: path.to_string_lossy().to_string(),
-                reason: if ext.is_empty() {
-                    "没有扩展名，无法判断类型".to_string()
-                } else {
-                    format!("不支持的文件类型: .{ext}")
-                },
-            });
-            continue;
-        }
-        scanned += 1;
-        match import_single_file(root, doc_type, None, path, tags, None) {
-            Ok(output) => written.push(output.rel_path),
-            Err(reason) => skipped.push(SkippedFile {
-                path: path.to_string_lossy().to_string(),
-                reason,
-            }),
-        }
-    }
-
-    workspace::sync_documents(conn, root)?;
-
-    let mut imported = Vec::new();
-    for rel_path in &written {
-        if let Some(doc) = db::get_document_by_rel(conn, rel_path)? {
-            imported.push(doc);
-        }
-    }
-    Ok(ImportResult {
-        scanned,
-        imported,
-        skipped,
-        target_dir: target.to_string_lossy().to_string(),
-    })
+    let batch = run_import_files(root, doc_type, paths, tags, "", None, |_| {})?;
+    index_import_batch(conn, root, batch)
 }
 
 #[cfg(test)]

@@ -2,32 +2,28 @@ use super::zip::{read_zip_entries, read_zip_entry, unescape_xml};
 
 /// 从 document.xml 里抽取正文：`w:p` 为段落，`w:tc`/`w:tr` 拼成表格行
 pub fn docx_xml_to_text(xml: &str) -> String {
-    let chars: Vec<char> = xml.chars().collect();
+    let bytes = xml.as_bytes();
     let mut out = String::new();
     let mut run = String::new();
     let mut in_text = false;
     // 表格里 paragraph 只代表「单元格内的一段」，不能像正文那样断行
     let mut table_depth = 0i32;
     let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '<' {
-            let mut end = index;
-            while end < chars.len() && chars[end] != '>' {
-                end += 1;
-            }
-            if end >= chars.len() {
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let Some(rel_end) = bytes[index + 1..].iter().position(|&b| b == b'>') else {
                 break;
-            }
-            let tag: String = chars[index + 1..end].iter().collect();
-            let name: String = tag
+            };
+            let end = index + 1 + rel_end;
+            let tag = &xml[index + 1..end];
+            let name = tag
                 .trim_start_matches('/')
                 .split([' ', '/', '>'])
                 .next()
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
             let closing = tag.starts_with('/');
             let self_closing = tag.ends_with('/');
-            match name.as_str() {
+            match name {
                 "w:tbl" => {
                     if closing {
                         table_depth = (table_depth - 1).max(0);
@@ -38,7 +34,9 @@ pub fn docx_xml_to_text(xml: &str) -> String {
                 "w:t" => {
                     if closing {
                         in_text = false;
-                        run = run.trim_end().to_string();
+                        while run.ends_with([' ', '\t', '\r', '\n']) {
+                            run.pop();
+                        }
                         out.push_str(&run);
                         run.clear();
                     } else if !self_closing {
@@ -91,10 +89,15 @@ pub fn docx_xml_to_text(xml: &str) -> String {
             index = end + 1;
             continue;
         }
+        let next_lt = bytes[index..]
+            .iter()
+            .position(|&b| b == b'<')
+            .map(|rel| index + rel)
+            .unwrap_or(bytes.len());
         if in_text {
-            run.push(chars[index]);
+            run.push_str(&xml[index..next_lt]);
         }
-        index += 1;
+        index = next_lt;
     }
     if !run.trim().is_empty() {
         out.push_str(&run);

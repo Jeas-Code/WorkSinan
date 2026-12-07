@@ -17,6 +17,7 @@ pub mod workspace;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -111,6 +112,8 @@ pub struct AppState {
     pub(crate) mcp_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     pub(crate) mcp_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub(crate) scheduler_status: Arc<Mutex<SchedulerStatus>>,
+    pub(crate) import_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub(crate) active_imports: Arc<AtomicUsize>,
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), String> {
@@ -269,6 +272,8 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         mcp_shutdown: Arc::new(Mutex::new(None)),
         mcp_task: Arc::new(Mutex::new(None)),
         scheduler_status: Arc::new(Mutex::new(SchedulerStatus::default())),
+        import_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+        active_imports: Arc::new(AtomicUsize::new(0)),
     };
     app.manage(state);
 
@@ -300,6 +305,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         state.db.clone(),
         state.config.clone(),
         state.watcher.clone(),
+        state.active_imports.clone(),
     ) {
         logging::append_app_log(&root, &format!("[watcher] 启动会议目录监听失败: {e}"));
     }
@@ -370,6 +376,7 @@ pub fn run() {
             commands::tasks::read_task_attachment,
             commands::tasks::copy_task_attachments,
             commands::docs::import_documents,
+            commands::docs::cancel_import,
             commands::tasks::list_tags,
             commands::tasks::create_tag,
             commands::tasks::delete_tag,

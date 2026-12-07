@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -436,6 +437,7 @@ pub fn start_meeting_watcher(
     db: Arc<Mutex<Connection>>,
     cfg: Arc<RwLock<ConfigBundle>>,
     slot: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
+    active_imports: Arc<AtomicUsize>,
 ) -> Result<(), String> {
     if let Ok(mut guard) = slot.lock() {
         guard.take();
@@ -468,9 +470,14 @@ pub fn start_meeting_watcher(
 
     std::thread::spawn(move || {
         let mut last_emit: Option<Instant> = None;
-        for res in rx {
+        while let Ok(res) = rx.recv() {
             let Ok(event) = res else { continue };
             if matches!(event.kind, notify::EventKind::Access(_)) {
+                continue;
+            }
+            // 合并同一批突发的文件系统事件，避免逐个触发全量扫描
+            while rx.try_recv().is_ok() {}
+            if active_imports.load(Ordering::Relaxed) > 0 {
                 continue;
             }
             if let Some(last) = last_emit {

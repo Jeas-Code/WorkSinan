@@ -167,6 +167,8 @@ function WorkspaceAssetEmbed({ href, label }: { href: string; label?: string }) 
   );
 }
 
+const MAX_PREVIEW_CHARS = 80_000;
+
 export function MarkdownView({
   content,
   className,
@@ -176,6 +178,15 @@ export function MarkdownView({
   className?: string;
   compact?: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const stripped = stripFrontmatter(content);
+  const isTruncated = !expanded && stripped.length > MAX_PREVIEW_CHARS;
+  const renderedContent = isTruncated ? stripped.slice(0, MAX_PREVIEW_CHARS) : stripped;
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [content]);
+
   return (
     <div className={`markdown-body ${compact ? "markdown-chat" : ""} ${className ?? ""}`}>
       <ReactMarkdown
@@ -208,8 +219,23 @@ export function MarkdownView({
           },
         }}
       >
-        {stripFrontmatter(content)}
+        {renderedContent}
       </ReactMarkdown>
+      {isTruncated ? (
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-800">
+          <span>
+            文档较长（共 {stripped.length.toLocaleString()} 字符），为保持界面流畅，当前仅预览前{" "}
+            {MAX_PREVIEW_CHARS.toLocaleString()} 字符。
+          </span>
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            className="shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-medium text-amber-900 transition hover:bg-amber-100"
+          >
+            展开完整预览
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

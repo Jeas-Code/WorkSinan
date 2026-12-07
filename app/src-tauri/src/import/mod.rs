@@ -169,7 +169,7 @@ pub(crate) fn skip_dir_name(name: &str) -> bool {
     ) || name.starts_with('.')
 }
 
-fn is_env_or_cache_dir(dir: &Path) -> bool {
+pub(crate) fn is_env_or_cache_dir(dir: &Path) -> bool {
     dir.join("pyvenv.cfg").is_file() || dir.join("CACHEDIR.TAG").is_file()
 }
 
@@ -519,7 +519,7 @@ pub(crate) fn zip_to_markdown(
 
     let mut out = String::new();
     if let Some(rel) = asset_rel_path {
-        out.push_str(&format!("[打开原压缩包](worksinan-asset://{rel})\n\n"));
+        out.push_str(&format!("[打开原压缩包](<worksinan-asset://{rel}>)\n\n"));
     }
     out.push_str(&format!(
         "共包含 **{}** 个文件条目：\n\n| 文件路径 | 压缩体积 |\n| --- | --- |\n",
@@ -596,6 +596,76 @@ pub(crate) fn zip_to_markdown(
     Ok(out)
 }
 
+/// 计算不会与正文内已有反引号冲突的安全围栏（至少 3 个反引号）
+fn safe_code_fence(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            current += 1;
+            if current > max_run {
+                max_run = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+/// 从 HTML 中提取纯文本摘要（跳过 script/style 块与标签），便于侧边栏展示和检索
+fn html_plain_summary(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(html.len().min(4096));
+    let bytes = html.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0usize;
+    let mut in_tag = false;
+    while i < bytes.len() && stripped.chars().count() < 240 {
+        if !in_tag && lower_bytes[i..].starts_with(b"<script") {
+            if let Some(pos) = lower[i..].find("</script>") {
+                i += pos + 9;
+                continue;
+            }
+            break;
+        }
+        if !in_tag && lower_bytes[i..].starts_with(b"<style") {
+            if let Some(pos) = lower[i..].find("</style>") {
+                i += pos + 8;
+                continue;
+            }
+            break;
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+        if ch == '<' {
+            in_tag = true;
+            stripped.push(' ');
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag {
+            stripped.push(ch);
+        }
+    }
+    let normalized = stripped
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"");
+    normalized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect()
+}
+
 fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, String> {
     let ext = path
         .extension()
@@ -626,7 +696,7 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
         let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
         let size_text = format_byte_size(meta.len());
         let body = format!(
-            "![{fallback}](worksinan-asset://{asset_rel})\n\n- 文件类型：图片（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
+            "![{fallback}](<worksinan-asset://{asset_rel}>)\n\n- 文件类型：图片（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
         );
         return Ok(Converted {
             title: fallback.clone(),
@@ -640,7 +710,7 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
         let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
         let size_text = format_byte_size(meta.len());
         let body = format!(
-            "[点击播放视频：{fallback}](worksinan-asset://{asset_rel})\n\n- 文件类型：视频（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
+            "[点击播放视频：{fallback}](<worksinan-asset://{asset_rel}>)\n\n- 文件类型：视频（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
         );
         return Ok(Converted {
             title: fallback.clone(),
@@ -654,7 +724,7 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
         let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
         let size_text = format_byte_size(meta.len());
         let body = format!(
-            "[点击播放音频：{fallback}](worksinan-asset://{asset_rel})\n\n- 文件类型：音频（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
+            "[点击播放音频：{fallback}](<worksinan-asset://{asset_rel}>)\n\n- 文件类型：音频（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
         );
         return Ok(Converted {
             title: fallback.clone(),
@@ -664,12 +734,36 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
             asset_rel_path: Some(asset_rel),
         });
     }
+    if ext == "html" || ext == "htm" {
+        let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+        let raw = read_text(path)?;
+        let trimmed = raw.trim();
+        let fence = safe_code_fence(trimmed);
+        let body = format!(
+            "[在系统浏览器中打开原 HTML](<worksinan-asset://{asset_rel}>)\n\n{fence}html\n{trimmed}\n{fence}\n"
+        );
+        let plain_summary = html_plain_summary(trimmed);
+        let summary = if plain_summary.is_empty() {
+            format!("HTML 网页文档（{}）", format_byte_size(meta.len()))
+        } else {
+            plain_summary
+        };
+        return Ok(Converted {
+            title: fallback.clone(),
+            tags: vec!["HTML".to_string()],
+            summary,
+            body: truncate_body(&body),
+            asset_rel_path: Some(asset_rel),
+        });
+    }
     if is_structured_text_ext(&ext) {
         let raw = read_text(path)?;
+        let trimmed = raw.trim();
         let body = if ext == "tsv" {
             csv_to_markdown(&raw.replace('\t', ","))
         } else {
-            format!("```{ext}\n{}\n```", raw.trim())
+            let fence = safe_code_fence(trimmed);
+            format!("{fence}{ext}\n{trimmed}\n{fence}")
         };
         return Ok(Converted {
             title: fallback.clone(),
@@ -749,7 +843,8 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
             let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
             let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
             let slides_md = pptx_to_markdown(&bytes)?;
-            let body = format!("[打开原 PPTX 文件](worksinan-asset://{asset_rel})\n\n{slides_md}");
+            let body =
+                format!("[打开原 PPTX 文件](<worksinan-asset://{asset_rel}>)\n\n{slides_md}");
             Ok(Converted {
                 title: fallback.clone(),
                 tags: vec!["PPT".to_string()],
@@ -773,7 +868,7 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
             let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
             let body = if meta.len() > MAX_ZIP_INSPECT_BYTES {
                 format!(
-                    "[打开原压缩包](worksinan-asset://{asset_rel})\n\n- 文件大小：{}\n\n> 压缩包超过 {} MB，已跳过内部正文展开，原文件已归档，可通过上方链接直接打开。\n",
+                    "[打开原压缩包](<worksinan-asset://{asset_rel}>)\n\n- 文件大小：{}\n\n> 压缩包超过 {} MB，已跳过内部正文展开，原文件已归档，可通过上方链接直接打开。\n",
                     format_byte_size(meta.len()),
                     MAX_ZIP_INSPECT_BYTES / 1024 / 1024
                 )

@@ -133,6 +133,16 @@ fn collect_markdown_files(dir: &Path, base: &Path, out: &mut Vec<(String, PathBu
     }
 }
 
+fn file_updated_at(path: &Path) -> String {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            let dt: DateTime<Local> = t.into();
+            dt.format("%Y-%m-%d %H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|_| db::now_string())
+}
+
 fn upsert_document_raw(
     conn: &Connection,
     doc_type: &str,
@@ -145,13 +155,7 @@ fn upsert_document_raw(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "未命名".to_string());
     let parsed = parse_markdown(raw, &fallback);
-    let updated_at = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|t| {
-            let dt: DateTime<Local> = t.into();
-            dt.format("%Y-%m-%d %H:%M:%S").to_string()
-        })
-        .unwrap_or_else(|_| db::now_string());
+    let updated_at = file_updated_at(path);
     db::upsert_document(
         conn,
         doc_type,
@@ -195,10 +199,23 @@ where
     }
 }
 
-/// 扫描知识库与会议目录，将 Markdown 同步进 SQLite，返回本次新增的文档
+/// 扫描知识库与会议目录，将新增或修改的 Markdown 增量同步进 SQLite，返回本次新增的文档
 pub fn sync_documents(conn: &Connection, root: &Path) -> Result<Vec<Document>, String> {
+    sync_documents_inner(conn, root, false)
+}
+
+/// 强制全量重扫知识库与会议目录（用于用户手动点击「同步」时重建索引）
+pub fn sync_documents_force(conn: &Connection, root: &Path) -> Result<Vec<Document>, String> {
+    sync_documents_inner(conn, root, true)
+}
+
+fn sync_documents_inner(
+    conn: &Connection,
+    root: &Path,
+    force: bool,
+) -> Result<Vec<Document>, String> {
     with_savepoint(conn, "ws_sync_docs", || {
-        let existing: HashSet<String> = db::all_document_rel_paths(conn)?.into_iter().collect();
+        let existing_mtimes = db::all_document_mtimes(conn)?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut added: Vec<Document> = Vec::new();
 
@@ -224,11 +241,20 @@ pub fn sync_documents(conn: &Connection, root: &Path) -> Result<Vec<Document>, S
                 if !seen.insert(rel_path.clone()) {
                     continue;
                 }
+                let existed = existing_mtimes.get(&rel_path);
+                if !force {
+                    if let Some(prev_updated_at) = existed {
+                        if !prev_updated_at.is_empty() && file_updated_at(&path) == *prev_updated_at
+                        {
+                            continue;
+                        }
+                    }
+                }
                 let Ok(raw) = fs::read_to_string(&path) else {
                     continue;
                 };
                 upsert_document_raw(conn, doc_type, &rel_path, &path, &raw)?;
-                if !existing.contains(&rel_path) {
+                if existed.is_none() {
                     if let Some(doc) = db::get_document_by_rel(conn, &rel_path)? {
                         added.push(doc);
                     }
@@ -236,9 +262,9 @@ pub fn sync_documents(conn: &Connection, root: &Path) -> Result<Vec<Document>, S
             }
         }
 
-        for old in existing {
-            if !seen.contains(&old) {
-                db::delete_document_by_rel(conn, &old)?;
+        for old in existing_mtimes.keys() {
+            if !seen.contains(old) {
+                db::delete_document_by_rel(conn, old)?;
             }
         }
         Ok(added)

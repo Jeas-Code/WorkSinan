@@ -420,7 +420,7 @@ fn collect_watch_files(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if import::skip_dir_name(&name) {
+            if import::skip_dir_name(&name) || import::is_env_or_cache_dir(&path) {
                 continue;
             }
             collect_watch_files(&path, recursive, depth + 1, out);

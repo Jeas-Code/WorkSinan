@@ -35,140 +35,162 @@ pub fn open_document(
 
 // ------------------------------------------------------------------ 命令：知识库 / 会议
 
+fn doc_type_from_rel(rel_path: &str) -> &'static str {
+    if rel_path.trim().replace('\\', "/").starts_with("meetings/") {
+        "meeting"
+    } else {
+        "knowledge"
+    }
+}
+
 #[tauri::command]
-pub fn list_documents(
+pub async fn list_documents(
     state: State<'_, AppState>,
     doc_type: Option<String>,
 ) -> Result<Vec<Document>, String> {
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    db::list_documents(&conn, doc_type.as_deref())
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_documents(&conn, doc_type.as_deref())
+    })
+    .await
+    .map_err(|e| format!("读取文档列表失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn read_document_content(
+pub async fn read_document_content(
     state: State<'_, AppState>,
     rel_path: String,
 ) -> Result<String, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    workspace::read_document(&root, &rel_path)
+    let root = task_root(&state)?;
+    tokio::task::spawn_blocking(move || workspace::read_document(&root, &rel_path))
+        .await
+        .map_err(|e| format!("读取文档内容失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn create_document(
+pub async fn create_document(
     app: AppHandle,
     state: State<'_, AppState>,
     doc_type: String,
     title: String,
     tags: Option<Vec<String>>,
 ) -> Result<Document, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    let rel_path = workspace::create_document(&root, &doc_type, &title, &tags.unwrap_or_default())?;
-    let doc = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        workspace::sync_documents(&conn, &root)?;
-        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引创建失败".to_string())?
-    };
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let root_for_task = root.clone();
+    let tags_vec = tags.unwrap_or_default();
+    let doc = tokio::task::spawn_blocking(move || {
+        let rel_path = workspace::create_document(&root_for_task, &doc_type, &title, &tags_vec)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_specific_documents(&conn, &root_for_task, std::slice::from_ref(&rel_path))?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引创建失败".to_string())
+    })
+    .await
+    .map_err(|e| format!("创建文档失败: {e}"))??;
     crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
-    let _ = app.emit("documents-changed", json!({}));
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "created", "docType": doc.doc_type, "relPath": doc.rel_path }),
+    );
     Ok(doc)
 }
 
 #[tauri::command]
-pub fn save_document(
+pub async fn save_document(
     app: AppHandle,
     state: State<'_, AppState>,
     rel_path: String,
     content: String,
 ) -> Result<Document, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let root_for_task = root.clone();
+    let doc = tokio::task::spawn_blocking(move || {
         // 覆盖前把旧内容存成历史版本，列表页才能回滚到上一版
-        if let Some(doc) = db::get_document_by_rel(&conn, &rel_path)? {
-            if let Ok(previous) = workspace::read_document(&root, &rel_path) {
-                if previous != content {
-                    let _ = db::record_document_version(&conn, &doc.id, &rel_path, &previous);
+        if let Ok(previous) = workspace::read_document(&root_for_task, &rel_path) {
+            if previous != content {
+                let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+                if let Some(existing) = db::get_document_by_rel(&conn, &rel_path)? {
+                    let _ = db::record_document_version(&conn, &existing.id, &rel_path, &previous);
                 }
             }
         }
-    }
-    workspace::save_document(&root, &rel_path, &content)?;
-    let doc = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        workspace::sync_documents(&conn, &root)?;
-        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?
-    };
+        workspace::save_document(&root_for_task, &rel_path, &content)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_specific_documents(&conn, &root_for_task, std::slice::from_ref(&rel_path))?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())
+    })
+    .await
+    .map_err(|e| format!("保存文档失败: {e}"))??;
     crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
-    let _ = app.emit("documents-changed", json!({}));
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "saved", "docType": doc.doc_type, "relPath": doc.rel_path }),
+    );
     Ok(doc)
 }
 
 #[tauri::command]
-pub fn rename_document(
+pub async fn rename_document(
     app: AppHandle,
     state: State<'_, AppState>,
     rel_path: String,
     title: String,
 ) -> Result<Document, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    // 重命名会走「新建文件 + 重新索引」，文档 ID 会变化；先记下旧 ID，
-    // 索引完成后把任务里的引用替换成新 ID，避免知识库 / 会议纪要上下文丢失。
-    let old_id = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::get_document_by_rel(&conn, &rel_path)?.map(|doc| doc.id)
-    };
-    let new_rel = workspace::rename_document(&root, &rel_path, &title)?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let doc = db::get_document_by_rel(&conn, &new_rel)
-        .or_else(|_| db::get_document_by_rel(&conn, &rel_path))?
-        .ok_or_else(|| "重命名后文档索引更新失败".to_string())?;
-    if let Some(old_id) = old_id {
-        db::replace_context_doc_id(&conn, &old_id, &doc.id)?;
-    }
-    let _ = app.emit("documents-changed", json!({}));
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        // 重命名会走「新建文件 + 重新索引」，文档 ID 会变化；先记下旧 ID，
+        // 索引完成后把任务里的引用替换成新 ID，避免知识库 / 会议纪要上下文丢失。
+        let old_id = {
+            let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+            db::get_document_by_rel(&conn, &rel_path)?.map(|doc| doc.id)
+        };
+        let new_rel = workspace::rename_document(&root, &rel_path, &title)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if new_rel != rel_path {
+            db::delete_document_by_rel(&conn, &rel_path)?;
+        }
+        workspace::sync_specific_documents(&conn, &root, std::slice::from_ref(&new_rel))?;
+        let doc = db::get_document_by_rel(&conn, &new_rel)
+            .or_else(|_| db::get_document_by_rel(&conn, &rel_path))?
+            .ok_or_else(|| "重命名后文档索引更新失败".to_string())?;
+        if let Some(old_id) = old_id {
+            db::replace_context_doc_id(&conn, &old_id, &doc.id)?;
+        }
+        Ok::<Document, String>(doc)
+    })
+    .await
+    .map_err(|e| format!("重命名文档失败: {e}"))??;
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "renamed", "docType": doc.doc_type, "relPath": doc.rel_path }),
+    );
     Ok(doc)
 }
 
 #[tauri::command]
-pub fn update_document_tags(
+pub async fn update_document_tags(
     app: AppHandle,
     state: State<'_, AppState>,
     rel_path: String,
     tags: Vec<String>,
 ) -> Result<Document, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    workspace::update_document_tags(&root, &rel_path, &tags)?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let doc =
-        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?;
-    let _ = app.emit("documents-changed", json!({}));
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        workspace::update_document_tags(&root, &rel_path, &tags)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_specific_documents(&conn, &root, std::slice::from_ref(&rel_path))?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())
+    })
+    .await
+    .map_err(|e| format!("更新标签失败: {e}"))??;
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "tags-updated", "docType": doc.doc_type, "relPath": doc.rel_path }),
+    );
     Ok(doc)
 }
 
@@ -192,57 +214,62 @@ pub fn read_document_version(
 }
 
 #[tauri::command]
-pub fn restore_document_version(
+pub async fn restore_document_version(
     app: AppHandle,
     state: State<'_, AppState>,
     rel_path: String,
     version_id: i64,
 ) -> Result<Document, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    let content = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::read_document_version(&conn, version_id)?
-            .ok_or_else(|| "历史版本不存在（可能已被清理）".to_string())?
-    };
-    // 回滚前同样把当前内容存为历史，误点是可撤销的
-    {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        if let Some(doc) = db::get_document_by_rel(&conn, &rel_path)? {
-            if let Ok(current) = workspace::read_document(&root, &rel_path) {
-                let _ = db::record_document_version(&conn, &doc.id, &rel_path, &current);
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        let content = {
+            let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+            db::read_document_version(&conn, version_id)?
+                .ok_or_else(|| "历史版本不存在（可能已被清理）".to_string())?
+        };
+        // 回滚前同样把当前内容存为历史，误点是可撤销的
+        if let Ok(current) = workspace::read_document(&root, &rel_path) {
+            let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+            if let Some(existing) = db::get_document_by_rel(&conn, &rel_path)? {
+                let _ = db::record_document_version(&conn, &existing.id, &rel_path, &current);
             }
         }
-    }
-    workspace::save_document(&root, &rel_path, &content)?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let doc =
-        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())?;
-    let _ = app.emit("documents-changed", json!({}));
+        workspace::save_document(&root, &rel_path, &content)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_specific_documents(&conn, &root, std::slice::from_ref(&rel_path))?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())
+    })
+    .await
+    .map_err(|e| format!("恢复历史版本失败: {e}"))??;
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "restored", "docType": doc.doc_type, "relPath": doc.rel_path }),
+    );
     Ok(doc)
 }
 
 #[tauri::command]
-pub fn delete_document(
+pub async fn delete_document(
     app: AppHandle,
     state: State<'_, AppState>,
     rel_path: String,
 ) -> Result<(), String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    workspace::delete_document(&root, &rel_path)?;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    workspace::sync_documents(&conn, &root)?;
-    let _ = app.emit("documents-changed", json!({}));
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let doc_type = doc_type_from_rel(&rel_path);
+    let rel_for_event = rel_path.clone();
+    tokio::task::spawn_blocking(move || {
+        workspace::delete_document(&root, &rel_path)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::delete_document_by_rel(&conn, &rel_path)
+    })
+    .await
+    .map_err(|e| format!("删除文档失败: {e}"))??;
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "deleted", "docType": doc_type, "relPath": rel_for_event }),
+    );
     Ok(())
 }
 
@@ -255,34 +282,33 @@ pub async fn rescan_documents(
     let db = state.db.clone();
     let docs = tokio::task::spawn_blocking(move || {
         let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
-        workspace::sync_documents(&conn, &root)?;
+        workspace::sync_documents_force(&conn, &root)?;
         db::list_documents(&conn, None)
     })
     .await
     .map_err(|e| format!("后台扫描失败: {e}"))??;
-    let _ = app.emit("documents-changed", json!({}));
+    let _ = app.emit("documents-changed", json!({ "reason": "rescan" }));
     Ok(docs)
 }
 
 #[tauri::command]
-pub fn extract_todos(
+pub async fn extract_todos(
     state: State<'_, AppState>,
     rel_path: String,
     selected_text: Option<String>,
 ) -> Result<Vec<workspace::TodoItem>, String> {
-    let text = match selected_text {
-        Some(text) if !text.trim().is_empty() => text,
-        _ => {
-            let root = state
-                .config
-                .read()
-                .map_err(|_| "读取配置失败".to_string())?
-                .workspace_root
-                .clone();
-            workspace::read_document(&root, &rel_path)?
+    if let Some(text) = selected_text {
+        if !text.trim().is_empty() {
+            return Ok(workspace::extract_todos(&text));
         }
-    };
-    Ok(workspace::extract_todos(&text))
+    }
+    let root = task_root(&state)?;
+    tokio::task::spawn_blocking(move || {
+        let text = workspace::read_document(&root, &rel_path)?;
+        Ok(workspace::extract_todos(&text))
+    })
+    .await
+    .map_err(|e| format!("提取待办失败: {e}"))?
 }
 
 // ------------------------------------------------------------------ 命令：批量导入
@@ -336,11 +362,12 @@ pub async fn import_documents(
     let tags_vec = tags.unwrap_or_default();
     let app_for_task = app.clone();
     let job_for_task = resolved_job_id.clone();
+    let doc_type_for_task = doc_type.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let batch = import::run_import_files(
             &root_for_task,
-            &doc_type,
+            &doc_type_for_task,
             &paths,
             &tags_vec,
             &job_for_task,
@@ -356,6 +383,11 @@ pub async fn import_documents(
         let cancelled = batch.cancelled;
 
         if written_count > 0 {
+            let index_label = if doc_type_for_task == "meeting" {
+                "正在写入会议纪要索引…"
+            } else {
+                "正在写入知识库索引…"
+            };
             let _ = app_for_task.emit(
                 "import-progress",
                 import::ImportProgress {
@@ -366,7 +398,7 @@ pub async fn import_documents(
                     processed: total,
                     imported: written_count,
                     skipped: skipped_count,
-                    current_file: "正在写入知识库索引…".to_string(),
+                    current_file: index_label.to_string(),
                     cancelled,
                 },
             );
@@ -404,7 +436,7 @@ pub async fn import_documents(
         crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
         let _ = app.emit(
             "documents-changed",
-            json!({ "reason": "imported", "count": result.imported.len() }),
+            json!({ "reason": "imported", "docType": doc_type, "count": result.imported.len() }),
         );
     }
     Ok(result)
@@ -438,25 +470,36 @@ pub async fn search_documents(
     keyword: String,
     doc_type: Option<String>,
 ) -> Result<Vec<db::DocumentHit>, String> {
-    let trimmed = keyword.trim();
+    let trimmed = keyword.trim().to_string();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     let root = task_root(&state)?;
-    let query_embedding = crate::advisor::try_embed_query(&root, trimmed).await;
-    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    if let Some((ref model, ref vec)) = query_embedding {
-        let opts = db::DocumentSearchOptions {
-            doc_type: doc_type.as_deref(),
-            tag: None,
-            updated_after: None,
-            updated_before: None,
-            limit: Some(50),
-        };
-        db::hybrid_search_documents_with_options(&conn, trimmed, Some(vec.as_slice()), model, &opts)
-    } else {
-        db::search_documents(&conn, trimmed, doc_type.as_deref())
-    }
+    let query_embedding = crate::advisor::try_embed_query(&root, &trimmed).await;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if let Some((ref model, ref vec)) = query_embedding {
+            let opts = db::DocumentSearchOptions {
+                doc_type: doc_type.as_deref(),
+                tag: None,
+                updated_after: None,
+                updated_before: None,
+                limit: Some(50),
+            };
+            db::hybrid_search_documents_with_options(
+                &conn,
+                &trimmed,
+                Some(vec.as_slice()),
+                model,
+                &opts,
+            )
+        } else {
+            db::search_documents(&conn, &trimmed, doc_type.as_deref())
+        }
+    })
+    .await
+    .map_err(|e| format!("搜索文档失败: {e}"))?
 }
 
 #[tauri::command]
@@ -487,20 +530,52 @@ pub struct WorkspaceAssetInfo {
     pub data_url: Option<String>,
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 fn resolve_safe_asset_path(root: &Path, rel_path: &str) -> Result<(String, PathBuf), String> {
-    let normalized = rel_path
+    let raw = rel_path
         .trim()
         .trim_start_matches("worksinan-asset://")
         .trim_start_matches('/')
         .replace('\\', "/");
-    if normalized.is_empty() || normalized.contains("..") || !normalized.starts_with("assets/") {
-        return Err(format!("非法的资源路径: {rel_path}"));
+
+    let candidates = if raw.contains('%') {
+        let decoded = percent_decode_utf8(&raw).replace('\\', "/");
+        vec![raw, decoded]
+    } else {
+        vec![raw]
+    };
+
+    for normalized in candidates {
+        if normalized.is_empty() || normalized.contains("..") || !normalized.starts_with("assets/")
+        {
+            continue;
+        }
+        let abs = root.join("data").join(&normalized);
+        if abs.is_file() {
+            return Ok((normalized, abs));
+        }
     }
-    let abs = root.join("data").join(&normalized);
-    if !abs.is_file() {
-        return Err(format!("资源文件不存在: {normalized}"));
-    }
-    Ok((normalized, abs))
+
+    Err(format!("资源文件不存在或路径非法: {rel_path}"))
 }
 
 fn classify_asset(ext: &str) -> (&'static str, &'static str) {
@@ -513,6 +588,8 @@ fn classify_asset(ext: &str) -> (&'static str, &'static str) {
         "svg" => ("image", "image/svg+xml"),
         "avif" => ("image", "image/avif"),
         "ico" => ("image", "image/x-icon"),
+        "html" | "htm" => ("html", "text/html"),
+        "pdf" => ("pdf", "application/pdf"),
         "mp4" | "m4v" => ("video", "video/mp4"),
         "mov" => ("video", "video/quicktime"),
         "webm" => ("video", "video/webm"),
@@ -535,41 +612,45 @@ fn classify_asset(ext: &str) -> (&'static str, &'static str) {
 
 /// 读取工作区多模态资源元信息（图片 ≤ 12MB 自动返回 dataUrl，音视频返回绝对路径供播放器加载）
 #[tauri::command]
-pub fn read_workspace_asset(
+pub async fn read_workspace_asset(
     state: State<'_, AppState>,
     rel_path: String,
 ) -> Result<WorkspaceAssetInfo, String> {
     let root = task_root(&state)?;
-    let (normalized, abs) = resolve_safe_asset_path(&root, &rel_path)?;
-    let meta = fs::metadata(&abs).map_err(|e| format!("读取资源属性失败: {e}"))?;
-    let name = abs
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "asset".to_string());
-    let ext = abs
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let (kind, mime) = classify_asset(&ext);
-    let data_url = if kind == "image" && meta.len() <= attachments::MAX_IMAGE_PREVIEW_BYTES {
-        fs::read(&abs)
-            .ok()
-            .map(|bytes| format!("data:{mime};base64,{}", attachments::base64_encode(&bytes)))
-    } else {
-        None
-    };
-    Ok(WorkspaceAssetInfo {
-        rel_path: normalized,
-        abs_path: abs.to_string_lossy().to_string(),
-        name,
-        kind: kind.to_string(),
-        mime: mime.to_string(),
-        size: meta.len(),
-        data_url,
+    tokio::task::spawn_blocking(move || {
+        let (normalized, abs) = resolve_safe_asset_path(&root, &rel_path)?;
+        let meta = fs::metadata(&abs).map_err(|e| format!("读取资源属性失败: {e}"))?;
+        let name = abs
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "asset".to_string());
+        let ext = abs
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let (kind, mime) = classify_asset(&ext);
+        let data_url = if kind == "image" && meta.len() <= attachments::MAX_IMAGE_PREVIEW_BYTES {
+            fs::read(&abs)
+                .ok()
+                .map(|bytes| format!("data:{mime};base64,{}", attachments::base64_encode(&bytes)))
+        } else {
+            None
+        };
+        Ok(WorkspaceAssetInfo {
+            rel_path: normalized,
+            abs_path: abs.to_string_lossy().to_string(),
+            name,
+            kind: kind.to_string(),
+            mime: mime.to_string(),
+            size: meta.len(),
+            data_url,
+        })
     })
+    .await
+    .map_err(|e| format!("读取资源失败: {e}"))?
 }
 
-/// 使用系统默认应用打开工作区多模态资源（视频播放器、解压工具、图片查看器等）
+/// 使用系统默认应用打开工作区多模态资源（视频播放器、解压工具、图片查看器、浏览器等）
 #[tauri::command]
 pub fn open_workspace_asset(
     app: AppHandle,
@@ -671,9 +752,9 @@ pub fn save_doc_pasted_asset(
         .unwrap_or_default();
     let (kind, _) = classify_asset(&ext);
     let snippet = if kind == "image" {
-        format!("![{save_name}](worksinan-asset://{rel_path})")
+        format!("![{save_name}](<worksinan-asset://{rel_path}>)")
     } else {
-        format!("[{save_name}](worksinan-asset://{rel_path})")
+        format!("[{save_name}](<worksinan-asset://{rel_path}>)")
     };
     Ok(snippet)
 }

@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
@@ -7,6 +10,14 @@ use crate::AppState;
 
 use super::task_root;
 
+struct ActiveImportGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveImportGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub fn list_watch_folders(state: State<'_, AppState>) -> Result<Vec<WatchFolder>, String> {
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -14,7 +25,7 @@ pub fn list_watch_folders(state: State<'_, AppState>) -> Result<Vec<WatchFolder>
 }
 
 #[tauri::command]
-pub fn create_watch_folder(
+pub async fn create_watch_folder(
     app: AppHandle,
     state: State<'_, AppState>,
     input: WatchFolderInput,
@@ -31,9 +42,17 @@ pub fn create_watch_folder(
     };
 
     if folder.enabled && folder.import_existing {
-        if let Ok(conn) = state.db.lock() {
-            let _ = watch_folders::scan_watch_folder(&conn, &root, &folder.id);
-        }
+        let db = state.db.clone();
+        let root_for_scan = root.clone();
+        let folder_id = folder.id.clone();
+        state.active_imports.fetch_add(1, Ordering::SeqCst);
+        let _guard = ActiveImportGuard(state.active_imports.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = db.lock() {
+                let _ = watch_folders::scan_watch_folder(&conn, &root_for_scan, &folder_id);
+            }
+        })
+        .await;
         let _ = app.emit(
             "documents-changed",
             json!({ "reason": "watch-folder-init" }),
@@ -101,16 +120,22 @@ pub fn delete_watch_folder(
 }
 
 #[tauri::command]
-pub fn scan_watch_folder_now(
+pub async fn scan_watch_folder_now(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<WatchScanResult, String> {
     let root = task_root(&state)?;
-    let result = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        watch_folders::scan_watch_folder(&conn, &root, &id)?
-    };
+    let db = state.db.clone();
+    let folder_id = id.clone();
+    state.active_imports.fetch_add(1, Ordering::SeqCst);
+    let _guard = ActiveImportGuard(state.active_imports.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        watch_folders::scan_watch_folder(&conn, &root, &folder_id)
+    })
+    .await
+    .map_err(|e| format!("后台扫描外部目录失败: {e}"))??;
     if result.imported > 0 || result.updated > 0 {
         let _ = app.emit(
             "documents-changed",

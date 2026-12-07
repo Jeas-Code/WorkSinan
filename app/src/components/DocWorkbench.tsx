@@ -10,6 +10,15 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../lib/api";
+import {
+  getCachedDocContent,
+  getDocTabCache,
+  patchDocTabView,
+  removeDocFromCache,
+  setCachedDocContent,
+  setDocTabList,
+  upsertDocInCache,
+} from "../lib/docCache";
 import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
   Bootstrap,
@@ -60,17 +69,28 @@ export default function DocWorkbench({
   enableTodoExtract,
 }: DocWorkbenchProps) {
   const confirm = useConfirm();
-  const [docs, setDocs] = useState<DocumentItem[]>([]);
-  const [selected, setSelected] = useState<DocumentItem | null>(null);
-  const [content, setContent] = useState("");
-  const [original, setOriginal] = useState("");
-  const [loading, setLoading] = useState(true);
+  const initialCache = getDocTabCache(docType);
+  const initialSelected =
+    (initialCache.selectedRelPath
+      ? initialCache.docs.find((d) => d.relPath === initialCache.selectedRelPath)
+      : null) ??
+    initialCache.docs[0] ??
+    null;
+  const initialCachedText = initialSelected
+    ? (getCachedDocContent(initialSelected.relPath, initialSelected.updatedAt) ?? "")
+    : "";
+
+  const [docs, setDocs] = useState<DocumentItem[]>(() => initialCache.docs);
+  const [selected, setSelected] = useState<DocumentItem | null>(() => initialSelected);
+  const [content, setContent] = useState(() => initialCachedText);
+  const [original, setOriginal] = useState(() => initialCachedText);
+  const [loading, setLoading] = useState(() => !initialCache.loaded);
   const [saving, setSaving] = useState(false);
-  const [query, setQuery] = useState("");
-  const [tagFilter, setTagFilter] = useState("");
+  const [query, setQuery] = useState(() => initialCache.query);
+  const [tagFilter, setTagFilter] = useState(() => initialCache.tagFilter);
   const [hits, setHits] = useState<DocumentHit[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [mode, setMode] = useState<EditorMode>("split");
+  const [mode, setMode] = useState<EditorMode>(() => initialCache.mode);
   const [showNew, setShowNew] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newTags, setNewTags] = useState("");
@@ -100,18 +120,45 @@ export default function DocWorkbench({
 
   const dirty = content !== original;
 
+  // 持久化当前页签的视图状态（选中项、模式、检索词、标签筛选），切换页面回来零重建
+  useEffect(() => {
+    patchDocTabView(docType, {
+      selectedRelPath: selected?.relPath ?? null,
+      mode,
+      query,
+      tagFilter,
+    });
+  }, [docType, selected?.relPath, mode, query, tagFilter]);
+
   const refreshList = useCallback(async () => {
     const data = await api.listDocuments(docType);
+    setDocTabList(docType, data);
     setDocs(data);
     return data;
   }, [docType]);
 
   useEffect(() => {
+    const cache = getDocTabCache(docType);
+    if (cache.loaded && !cache.stale) {
+      setLoading(false);
+      return;
+    }
     let active = true;
     refreshList()
       .then((data) => {
         if (!active) return;
-        setSelected((prev) => prev ?? data[0] ?? null);
+        setSelected((prev) => {
+          if (prev) {
+            const matched = data.find((d) => d.relPath === prev.relPath);
+            if (matched) return matched;
+          }
+          const savedPath = getDocTabCache(docType).selectedRelPath;
+          if (savedPath) {
+            const matched = data.find((d) => d.relPath === savedPath);
+            if (matched) return matched;
+          }
+          return data[0] ?? null;
+        });
       })
       .catch((error) => notify(errText(error), "error"))
       .finally(() => {
@@ -120,11 +167,14 @@ export default function DocWorkbench({
     return () => {
       active = false;
     };
-  }, [refreshList, notify]);
+  }, [docType, refreshList, notify]);
 
-  useTauriEvent(
+  useTauriEvent<{ docType?: string }>(
     "documents-changed",
-    () => {
+    (payload) => {
+      if (payload?.docType && payload.docType !== docType) {
+        return;
+      }
       void refreshList().catch(() => undefined);
     },
     { debounceMs: 150 },
@@ -137,18 +187,26 @@ export default function DocWorkbench({
     setImportProgress(payload);
   });
 
-  // 只依赖路径：保存后 selected 对象会换新，但正文不需要重新拉取
+  // 只依赖路径：优先命中前端正文缓存，切换文档或切回页面瞬间呈现
   const selectedRelPath = selected?.relPath;
+  const selectedUpdatedAt = selected?.updatedAt;
   useEffect(() => {
     if (!selectedRelPath) {
       setContent("");
       setOriginal("");
       return;
     }
+    const cachedText = getCachedDocContent(selectedRelPath, selectedUpdatedAt);
+    if (cachedText !== null) {
+      setContent(cachedText);
+      setOriginal(cachedText);
+      return;
+    }
     let active = true;
     api
       .readDocumentContent(selectedRelPath)
       .then((text) => {
+        setCachedDocContent(selectedRelPath, text, selectedUpdatedAt ?? "");
         if (!active) return;
         setContent(text);
         setOriginal(text);
@@ -157,7 +215,7 @@ export default function DocWorkbench({
     return () => {
       active = false;
     };
-  }, [selectedRelPath, notify]);
+  }, [selectedRelPath, selectedUpdatedAt, notify]);
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
@@ -199,10 +257,8 @@ export default function DocWorkbench({
 
   const filtered = useMemo(() => {
     const source: Array<DocumentItem & { snippet?: string }> = hits ?? docs;
-    return source.filter((doc) => {
-      if (tagFilter && !parseTags(doc.tags).includes(tagFilter)) return false;
-      return true;
-    });
+    if (!tagFilter) return source;
+    return source.filter((doc) => parseTags(doc.tags).includes(tagFilter));
   }, [docs, hits, tagFilter]);
 
   const openDoc = async (doc: DocumentItem) => {
@@ -224,6 +280,7 @@ export default function DocWorkbench({
     setSaving(true);
     try {
       const updated = await api.saveDocument(selected.relPath, content);
+      upsertDocInCache(docType, updated, content);
       setOriginal(content);
       setSelected(updated);
       setDocs((prev) =>
@@ -246,7 +303,9 @@ export default function DocWorkbench({
     });
     if (!ok) return;
     try {
-      await api.deleteDocument(selected.relPath);
+      const deletedPath = selected.relPath;
+      await api.deleteDocument(deletedPath);
+      removeDocFromCache(docType, deletedPath);
       setSelected(null);
       const data = await refreshList();
       setSelected(data[0] ?? null);
@@ -268,6 +327,7 @@ export default function DocWorkbench({
         .map((tag) => tag.trim())
         .filter(Boolean);
       const doc = await api.createDocument(docType, newTitle.trim(), tags);
+      upsertDocInCache(docType, doc);
       await refreshList();
       setSelected(doc);
       setShowNew(false);
@@ -456,7 +516,9 @@ export default function DocWorkbench({
       setShowRename(false);
       return;
     }
-    const updated = await api.renameDocument(selected.relPath, clean);
+    const oldRel = selected.relPath;
+    const updated = await api.renameDocument(oldRel, clean);
+    removeDocFromCache(docType, oldRel);
     const list = await refreshList();
     setSelected(list.find((doc) => doc.relPath === updated.relPath) ?? updated);
     setShowRename(false);
@@ -469,6 +531,7 @@ export default function DocWorkbench({
       await save();
     }
     const updated = await api.updateDocumentTags(selected.relPath, tags);
+    upsertDocInCache(docType, updated);
     setSelected(updated);
     setDocs((prev) =>
       prev.map((doc) => (doc.relPath === updated.relPath ? updated : doc)),
@@ -490,6 +553,7 @@ export default function DocWorkbench({
     }
     const updated = await api.restoreDocumentVersion(selected.relPath, version.id);
     const text = await api.readDocumentContent(updated.relPath);
+    upsertDocInCache(docType, updated, text);
     setContent(text);
     setOriginal(text);
     setSelected(updated);
@@ -591,7 +655,7 @@ export default function DocWorkbench({
           <SecondaryButton
             onClick={() => void importFiles()}
             disabled={importing !== ""}
-            title="批量导入图片、视频、音频、ZIP 压缩包、PDF、Word、Excel、PPT、Markdown、TXT 等文件"
+            title="批量导入图片、视频、音频、ZIP 压缩包、PDF、Word、Excel、PPT、HTML、Markdown、TXT 等文件"
           >
             {importing === "files" ? (
               <Loader2 size={14} className="animate-spin" />
@@ -630,7 +694,9 @@ export default function DocWorkbench({
                 {importProgress.stage === "scanning"
                   ? `正在扫描目录（已扫描 ${importProgress.scannedEntries} 项，匹配 ${importProgress.total} 个受支持文件）`
                   : importProgress.stage === "indexing"
-                    ? "正在写入知识库全文索引…"
+                    ? docType === "meeting"
+                      ? "正在写入会议纪要全文索引…"
+                      : "正在写入知识库全文索引…"
                     : `正在导入（${importProgress.processed}/${Math.max(importProgress.total, 1)}）`}
               </span>
               {importProgress.currentFile ? (
@@ -689,6 +755,8 @@ export default function DocWorkbench({
           loading={loading}
           searching={searching}
           hasHits={hits !== null}
+          initialScrollTop={initialCache.scrollTop}
+          onScrollTopChange={(top) => patchDocTabView(docType, { scrollTop: top })}
           onSelect={(doc) => void openDoc(doc)}
         />
 

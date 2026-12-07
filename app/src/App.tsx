@@ -47,6 +47,7 @@ import {
   saveCustomWallpaper,
 } from "./lib/wallpaperDb";
 import { cn, errText } from "./lib/utils";
+import { clearAllDocCaches, invalidateDocCache } from "./lib/docCache";
 import { ConfirmProvider } from "./components/ConfirmProvider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ThemeQuickModal } from "./components/ThemeQuickModal";
@@ -192,9 +193,14 @@ export default function App() {
     setBootstrap((prev) => (prev ? { ...prev, mcpStatus: payload } : prev));
   });
   useTauriEvent("workspace-changed", () => {
+    clearAllDocCaches();
     void refreshBootstrap();
   });
+  useTauriEvent<{ docType?: string }>("documents-changed", (payload) => {
+    invalidateDocCache(payload?.docType);
+  });
   useTauriEvent<{ title: string }>("meeting-added", (payload) => {
+    invalidateDocCache("meeting");
     notify(`新会议文档已入库：${payload.title}`, "success");
   });
 

@@ -147,6 +147,25 @@ pub fn all_document_rel_paths(conn: &Connection) -> Result<Vec<String>, String> 
         .map_err(|e| e.to_string())
 }
 
+pub fn all_document_mtimes(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT rel_path, COALESCE(updated_at,'') FROM documents")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut map = std::collections::HashMap::new();
+    for item in rows {
+        let (rel, updated_at) = item.map_err(|e| e.to_string())?;
+        map.insert(rel, updated_at);
+    }
+    Ok(map)
+}
+
 /// 文档重命名后重新索引会生成新 ID，把任务里的旧引用替换成新 ID。
 ///
 /// 否则任务仍指向已删除的旧文档，派发时上下文里只剩「未找到关联文档」，

@@ -540,7 +540,7 @@ pub fn save_chat_to_knowledge(
 
     let doc = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        workspace::sync_documents(&conn, &root)?;
+        workspace::sync_specific_documents(&conn, &root, std::slice::from_ref(&rel_path))?;
         db::get_document_by_rel(&conn, &rel_path)?
             .ok_or_else(|| "知识库索引同步失败".to_string())?
     };

@@ -521,7 +521,7 @@ fn archive_task_result_to_knowledge(
 
     let full_content = format!("{existing_header}{body}\n");
     workspace::save_document(root, &rel_path, &full_content)?;
-    let _ = workspace::sync_documents(conn, root)?;
+    let _ = workspace::sync_specific_documents(conn, root, std::slice::from_ref(&rel_path))?;
     db::get_document_by_rel(conn, &rel_path)?
         .ok_or_else(|| "沉淀知识库文档后读取索引失败".to_string())
 }

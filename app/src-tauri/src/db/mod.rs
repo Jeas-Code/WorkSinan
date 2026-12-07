@@ -28,10 +28,11 @@ pub use chat::{
     ChatToolCallLog,
 };
 pub use documents::{
-    all_document_rel_paths, delete_document_by_rel, get_document_by_id, get_document_by_rel,
-    list_document_versions, list_documents, read_document_version, record_document_version,
-    replace_context_doc_id, search_documents, search_documents_with_options, tokenize_for_fts,
-    upsert_document, DocumentSearchOptions, DocumentVersion, DOC_VERSION_KEEP,
+    all_document_mtimes, all_document_rel_paths, delete_document_by_rel, get_document_by_id,
+    get_document_by_rel, list_document_versions, list_documents, read_document_version,
+    record_document_version, replace_context_doc_id, search_documents,
+    search_documents_with_options, tokenize_for_fts, upsert_document, DocumentSearchOptions,
+    DocumentVersion, DOC_VERSION_KEEP,
 };
 pub use employees::{
     default_employee_presets, delete_employee, get_employee, get_employee_by_handle,

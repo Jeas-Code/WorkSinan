@@ -9,6 +9,7 @@ use super::Task;
 
 pub const TOOL_UNASSIGNED: &str = "__unassigned__";
 pub const TAG_UNTAGGED: &str = "__untagged__";
+pub const EMPLOYEE_UNASSIGNED: &str = "__unassigned__";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +20,8 @@ pub struct TaskBoardFilter {
     pub tool_key: Option<String>,
     pub tag: Option<String>,
     pub work_dir: Option<String>,
+    pub employee_id: Option<String>,
+    pub source: Option<String>,
     pub priority: Option<i64>,
     pub keyword: Option<String>,
 }
@@ -112,6 +115,9 @@ pub struct TaskBoardTaskRow {
     pub created_at: String,
     pub updated_at: String,
     pub reviewed_at: Option<String>,
+    pub employee_id: Option<String>,
+    pub employee_name: Option<String>,
+    pub source_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,6 +134,7 @@ pub struct TaskBoardOptions {
     pub tools: Vec<FilterOption>,
     pub tags: Vec<FilterOption>,
     pub work_dirs: Vec<FilterOption>,
+    pub employees: Vec<FilterOption>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +145,7 @@ pub struct TaskBoardData {
     pub by_tool: Vec<ToolDimensionStat>,
     pub by_tag: Vec<DimensionStat>,
     pub by_work_dir: Vec<DimensionStat>,
+    pub by_employee: Vec<DimensionStat>,
     pub by_priority: Vec<DimensionStat>,
     pub daily_trend: Vec<DailyTrendPoint>,
     pub tasks: Vec<TaskBoardTaskRow>,
@@ -473,13 +481,31 @@ impl DimAcc {
     }
 }
 
+fn resolve_employee_meta(
+    employee_id: Option<&str>,
+    emp_meta: &HashMap<String, String>,
+) -> (String, String) {
+    match employee_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => (EMPLOYEE_UNASSIGNED.to_string(), "未指派员工".to_string()),
+        Some(id) => {
+            let label = emp_meta
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("员工({id})"));
+            (id.to_string(), label)
+        }
+    }
+}
+
 fn build_options(
     tasks: &[Task],
     tool_meta: &HashMap<String, (String, String)>,
+    emp_meta: &HashMap<String, String>,
 ) -> TaskBoardOptions {
     let mut tool_counts: HashMap<String, (String, i64)> = HashMap::new();
     let mut tag_counts: HashMap<String, (String, i64)> = HashMap::new();
     let mut dir_counts: HashMap<String, (String, i64)> = HashMap::new();
+    let mut emp_counts: HashMap<String, (String, i64)> = HashMap::new();
 
     for task in tasks {
         let (tkey, tlabel, _) = resolve_tool_meta(task.assigned_tool.as_deref(), tool_meta);
@@ -487,6 +513,12 @@ fn build_options(
             .entry(tkey)
             .and_modify(|(_, c)| *c += 1)
             .or_insert((tlabel, 1));
+
+        let (ekey, elabel) = resolve_employee_meta(task.employee_id.as_deref(), emp_meta);
+        emp_counts
+            .entry(ekey)
+            .and_modify(|(_, c)| *c += 1)
+            .or_insert((elabel, 1));
 
         if task.tags.is_empty() {
             tag_counts
@@ -536,6 +568,7 @@ fn build_options(
         tools: to_sorted(tool_counts),
         tags: to_sorted(tag_counts),
         work_dirs: to_sorted(dir_counts),
+        employees: to_sorted(emp_counts),
     }
 }
 
@@ -606,6 +639,32 @@ fn matches_filter(
             return false;
         }
     }
+    if let Some(eid) = active_filter(filter.employee_id.as_deref()) {
+        let current = task
+            .employee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if eid == EMPLOYEE_UNASSIGNED {
+            if current.is_some() {
+                return false;
+            }
+        } else if current != Some(eid) {
+            return false;
+        }
+    }
+    if let Some(src) = active_filter(filter.source.as_deref()) {
+        let from_chat = task
+            .source_group_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        match src {
+            "chat" if !from_chat => return false,
+            "workbench" if from_chat => return false,
+            _ => {}
+        }
+    }
     if let Some(prio) = filter.priority {
         if task.priority != prio {
             return false;
@@ -640,7 +699,12 @@ pub fn get_task_board(
 ) -> Result<TaskBoardData, String> {
     let now = Local::now().naive_local();
     let all_tasks = load_all_tasks(conn)?;
-    let options = build_options(&all_tasks, tool_meta);
+    let emp_meta: HashMap<String, String> = super::employees::list_employees(conn, false)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id, format!("{} (@{})", e.name, e.handle)))
+        .collect();
+    let options = build_options(&all_tasks, tool_meta, &emp_meta);
 
     let running_map: HashMap<String, bool> = all_tasks
         .iter()
@@ -657,6 +721,7 @@ pub fn get_task_board(
     let mut tool_map: HashMap<String, DimAcc> = HashMap::new();
     let mut tag_map: HashMap<String, DimAcc> = HashMap::new();
     let mut dir_map: HashMap<String, DimAcc> = HashMap::new();
+    let mut emp_map: HashMap<String, DimAcc> = HashMap::new();
     let mut prio_map: HashMap<i64, DimAcc> = HashMap::new();
 
     // Daily trend buckets
@@ -709,6 +774,7 @@ pub fn get_task_board(
             None
         };
 
+        let (ekey, elabel) = resolve_employee_meta(task.employee_id.as_deref(), &emp_meta);
         let row = TaskBoardTaskRow {
             id: task.id.clone(),
             title: task.title.clone(),
@@ -728,6 +794,9 @@ pub fn get_task_board(
             created_at: task.created_at.clone(),
             updated_at: task.updated_at.clone(),
             reviewed_at: task.reviewed_at.clone(),
+            employee_id: task.employee_id.clone(),
+            employee_name: task.employee_id.as_deref().map(|_| elabel.clone()),
+            source_group_id: task.source_group_id.clone(),
         };
 
         total_tasks += 1;
@@ -775,6 +844,15 @@ pub fn get_task_board(
             .or_insert_with(|| DimAcc {
                 label: tlabel,
                 mode: tmode,
+                ..Default::default()
+            })
+            .add_task(&row);
+
+        // Employee dimension
+        emp_map
+            .entry(ekey)
+            .or_insert_with(|| DimAcc {
+                label: elabel,
                 ..Default::default()
             })
             .add_task(&row);
@@ -914,6 +992,18 @@ pub fn get_task_board(
             .then(a.label.cmp(&b.label))
     });
 
+    // Build ordered employee list
+    let mut by_employee: Vec<DimensionStat> = emp_map
+        .into_iter()
+        .map(|(k, acc)| acc.into_dimension(k))
+        .collect();
+    by_employee.sort_by(|a, b| {
+        b.task_count
+            .cmp(&a.task_count)
+            .then(b.total_exec_seconds.cmp(&a.total_exec_seconds))
+            .then(a.label.cmp(&b.label))
+    });
+
     // Build ordered priority list (Urgent -> High -> Normal)
     let by_priority: Vec<DimensionStat> = [2i64, 1, 0]
         .into_iter()
@@ -1010,6 +1100,7 @@ pub fn get_task_board(
         by_tool,
         by_tag,
         by_work_dir,
+        by_employee,
         by_priority,
         daily_trend,
         tasks: rows,
@@ -1168,5 +1259,66 @@ mod tests {
         // Filter options still reflect all 4 tasks so dropdowns remain usable
         assert_eq!(board.options.tools.len(), 3);
         assert!(board.options.tags.iter().any(|t| t.key == TAG_UNTAGGED));
+    }
+
+    #[test]
+    fn aggregates_by_employee_and_filters_by_source_group() {
+        let (_dir, conn) = seed_board_db();
+        let emps = db::seed_default_employees(&conn, true).unwrap();
+        let jase = emps.iter().find(|e| e.handle == "Jase").unwrap();
+
+        conn.execute(
+            "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, tags, work_dir, priority, retry_count, employee_id, source_group_id, created_at, updated_at)
+             VALUES ('t_chat', '群聊派发任务', '', 'done', 'codex_cli', 0, '[]', '/proj/erp', 1, 0, ?1, 'group-1', '2026-12-05 10:00:00', '2026-12-05 10:10:00')",
+            params![jase.id],
+        )
+        .unwrap();
+
+        let meta = HashMap::new();
+        let all = get_task_board(&conn, &TaskBoardFilter::default(), &meta).unwrap();
+        assert_eq!(all.summary.total_tasks, 5);
+        assert!(all
+            .by_employee
+            .iter()
+            .any(|e| e.key == jase.id && e.task_count == 1));
+        assert!(all
+            .by_employee
+            .iter()
+            .any(|e| e.key == EMPLOYEE_UNASSIGNED && e.task_count == 4));
+
+        let chat_only = get_task_board(
+            &conn,
+            &TaskBoardFilter {
+                source: Some("chat".to_string()),
+                ..Default::default()
+            },
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(chat_only.summary.total_tasks, 1);
+        assert_eq!(chat_only.tasks[0].id, "t_chat");
+
+        let workbench_only = get_task_board(
+            &conn,
+            &TaskBoardFilter {
+                source: Some("workbench".to_string()),
+                ..Default::default()
+            },
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(workbench_only.summary.total_tasks, 4);
+
+        let by_emp = get_task_board(
+            &conn,
+            &TaskBoardFilter {
+                employee_id: Some(jase.id.clone()),
+                ..Default::default()
+            },
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(by_emp.summary.total_tasks, 1);
+        assert_eq!(by_emp.tasks[0].id, "t_chat");
     }
 }

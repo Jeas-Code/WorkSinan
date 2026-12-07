@@ -48,6 +48,8 @@ export default function BoardView({ notify }: Props) {
   const [toolKey, setToolKey] = useState("all");
   const [tag, setTag] = useState("all");
   const [workDir, setWorkDir] = useState("all");
+  const [employeeId, setEmployeeId] = useState("all");
+  const [source, setSource] = useState<"all" | "workbench" | "chat">("all");
   const [priority, setPriority] = useState<number | null>(null);
   const [keyword, setKeyword] = useState("");
 
@@ -70,10 +72,24 @@ export default function BoardView({ notify }: Props) {
       toolKey: toolKey !== "all" ? toolKey : null,
       tag: tag !== "all" ? tag : null,
       workDir: workDir !== "all" ? workDir : null,
+      employeeId: employeeId !== "all" ? employeeId : null,
+      source: source !== "all" ? source : null,
       priority,
       keyword: keyword.trim() || null,
     };
-  }, [datePreset, customFrom, customTo, status, toolKey, tag, workDir, priority, keyword]);
+  }, [
+    datePreset,
+    customFrom,
+    customTo,
+    status,
+    toolKey,
+    tag,
+    workDir,
+    employeeId,
+    source,
+    priority,
+    keyword,
+  ]);
 
   const loadBoard = useCallback(
     async (silent = false) => {
@@ -105,6 +121,8 @@ export default function BoardView({ notify }: Props) {
     toolKey !== "all" ||
     tag !== "all" ||
     workDir !== "all" ||
+    employeeId !== "all" ||
+    source !== "all" ||
     priority != null ||
     keyword.trim() !== "";
 
@@ -116,6 +134,8 @@ export default function BoardView({ notify }: Props) {
     setToolKey("all");
     setTag("all");
     setWorkDir("all");
+    setEmployeeId("all");
+    setSource("all");
     setPriority(null);
     setKeyword("");
   };
@@ -270,6 +290,33 @@ export default function BoardView({ notify }: Props) {
             </select>
 
             <select
+              value={employeeId}
+              onChange={(e) => setEmployeeId(e.target.value)}
+              className={selectClass}
+              title="按数字员工筛选"
+            >
+              <option value="all">全部数字员工</option>
+              {data?.options.employees.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {opt.label} ({opt.count})
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={source}
+              onChange={(e) =>
+                setSource(e.target.value as "all" | "workbench" | "chat")
+              }
+              className={selectClass}
+              title="按任务来源筛选"
+            >
+              <option value="all">全部来源</option>
+              <option value="workbench">工作台任务</option>
+              <option value="chat">群聊 @ 派发</option>
+            </select>
+
+            <select
               value={priority == null ? "all" : String(priority)}
               onChange={(e) =>
                 setPriority(e.target.value === "all" ? null : Number(e.target.value))
@@ -290,6 +337,8 @@ export default function BoardView({ notify }: Props) {
           toolKey !== "all" ||
           tag !== "all" ||
           workDir !== "all" ||
+          employeeId !== "all" ||
+          source !== "all" ||
           priority != null) && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="inline-flex items-center gap-1 text-slate-400">
@@ -336,6 +385,28 @@ export default function BoardView({ notify }: Props) {
                 <X size={10} />
               </button>
             ) : null}
+            {employeeId !== "all" ? (
+              <button
+                type="button"
+                onClick={() => setEmployeeId("all")}
+                className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-indigo-700 hover:bg-indigo-100"
+              >
+                数字员工:{" "}
+                {data?.options.employees.find((e) => e.key === employeeId)?.label ??
+                  employeeId}{" "}
+                <X size={10} />
+              </button>
+            ) : null}
+            {source !== "all" ? (
+              <button
+                type="button"
+                onClick={() => setSource("all")}
+                className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-indigo-700 hover:bg-indigo-100"
+              >
+                来源: {source === "chat" ? "群聊 @ 派发" : "工作台任务"}{" "}
+                <X size={10} />
+              </button>
+            ) : null}
             {priority != null ? (
               <button
                 type="button"
@@ -372,14 +443,17 @@ export default function BoardView({ notify }: Props) {
               byTool={data.byTool}
               byTag={data.byTag}
               byWorkDir={data.byWorkDir}
+              byEmployee={data.byEmployee}
               byPriority={data.byPriority}
               activeTool={toolKey}
               activeTag={tag}
               activeWorkDir={workDir}
+              activeEmployee={employeeId}
               activePriority={priority}
               onSelectTool={setToolKey}
               onSelectTag={setTag}
               onSelectWorkDir={setWorkDir}
+              onSelectEmployee={setEmployeeId}
               onSelectPriority={setPriority}
             />
             <TaskDetailTable tasks={data.tasks} />

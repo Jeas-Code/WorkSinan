@@ -1,21 +1,24 @@
 import { useState } from "react";
-import { Bot, FolderKanban, Flag, Tag } from "lucide-react";
+import { Bot, Flag, FolderKanban, Tag, Users } from "lucide-react";
 import type { DimensionStat, ToolDimensionStat } from "../../lib/types";
 import { cn, formatUsd } from "../../lib/utils";
 import { formatCompactTokens, formatDuration, formatPercent } from "./helpers";
 
-export type DimensionTab = "tool" | "tag" | "workDir" | "priority";
+export type DimensionTab = "tool" | "employee" | "tag" | "workDir" | "priority";
 
 interface Props {
   byTool: ToolDimensionStat[];
+  byEmployee: DimensionStat[];
   byTag: DimensionStat[];
   byWorkDir: DimensionStat[];
   byPriority: DimensionStat[];
   activeTool: string;
+  activeEmployee: string;
   activeTag: string;
   activeWorkDir: string;
   activePriority: number | null;
   onSelectTool: (key: string) => void;
+  onSelectEmployee: (key: string) => void;
   onSelectTag: (key: string) => void;
   onSelectWorkDir: (key: string) => void;
   onSelectPriority: (prio: number | null) => void;
@@ -23,6 +26,7 @@ interface Props {
 
 const TABS: Array<{ key: DimensionTab; label: string; icon: typeof Bot }> = [
   { key: "tool", label: "按 AI 工具", icon: Bot },
+  { key: "employee", label: "按数字员工", icon: Users },
   { key: "tag", label: "按分类标签", icon: Tag },
   { key: "workDir", label: "按工作目录", icon: FolderKanban },
   { key: "priority", label: "按优先级", icon: Flag },
@@ -59,14 +63,17 @@ function StatusMiniBar({ item }: { item: DimensionStat }) {
 
 export function DimensionMatrixSection({
   byTool,
+  byEmployee,
   byTag,
   byWorkDir,
   byPriority,
   activeTool,
+  activeEmployee,
   activeTag,
   activeWorkDir,
   activePriority,
   onSelectTool,
+  onSelectEmployee,
   onSelectTag,
   onSelectWorkDir,
   onSelectPriority,
@@ -76,16 +83,19 @@ export function DimensionMatrixSection({
   const items: DimensionStat[] =
     tab === "tool"
       ? byTool
-      : tab === "tag"
-        ? byTag
-        : tab === "workDir"
-          ? byWorkDir
-          : byPriority;
+      : tab === "employee"
+        ? byEmployee
+        : tab === "tag"
+          ? byTag
+          : tab === "workDir"
+            ? byWorkDir
+            : byPriority;
 
   const maxExec = Math.max(1, ...items.map((item) => item.totalExecSeconds));
 
   const isRowSelected = (key: string): boolean => {
     if (tab === "tool") return activeTool === key;
+    if (tab === "employee") return activeEmployee === key;
     if (tab === "tag") return activeTag === key;
     if (tab === "workDir") return activeWorkDir === key;
     return activePriority === Number(key);
@@ -94,6 +104,8 @@ export function DimensionMatrixSection({
   const handleRowClick = (key: string) => {
     if (tab === "tool") {
       onSelectTool(activeTool === key ? "all" : key);
+    } else if (tab === "employee") {
+      onSelectEmployee(activeEmployee === key ? "all" : key);
     } else if (tab === "tag") {
       onSelectTag(activeTag === key ? "all" : key);
     } else if (tab === "workDir") {

@@ -585,6 +585,8 @@ export interface TaskBoardFilter {
   toolKey?: string | null;
   tag?: string | null;
   workDir?: string | null;
+  employeeId?: string | null;
+  source?: "all" | "workbench" | "chat" | string | null;
   priority?: number | null;
   keyword?: string | null;
 }
@@ -656,6 +658,9 @@ export interface TaskBoardTaskRow {
   createdAt: string;
   updatedAt: string;
   reviewedAt?: string | null;
+  employeeId?: string | null;
+  employeeName?: string | null;
+  sourceGroupId?: string | null;
 }
 
 export interface FilterOption {
@@ -668,6 +673,7 @@ export interface TaskBoardOptions {
   tools: FilterOption[];
   tags: FilterOption[];
   workDirs: FilterOption[];
+  employees: FilterOption[];
 }
 
 export interface TaskBoardData {
@@ -676,6 +682,7 @@ export interface TaskBoardData {
   byTool: ToolDimensionStat[];
   byTag: DimensionStat[];
   byWorkDir: DimensionStat[];
+  byEmployee: DimensionStat[];
   byPriority: DimensionStat[];
   dailyTrend: DailyTrendPoint[];
   tasks: TaskBoardTaskRow[];

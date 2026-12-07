@@ -215,11 +215,23 @@ export function TaskDetailTable({ tasks }: Props) {
                       <div className="max-w-[240px] truncate font-medium text-slate-800" title={task.title}>
                         {task.title}
                       </div>
-                      {task.retryCount > 0 ? (
-                        <span className="text-[10px] text-amber-600">
-                          重试 {task.retryCount} 次
-                        </span>
-                      ) : null}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                        {task.sourceGroupId ? (
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                            群聊
+                          </span>
+                        ) : null}
+                        {task.employeeName ? (
+                          <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10px] text-violet-700">
+                            {task.employeeName}
+                          </span>
+                        ) : null}
+                        {task.retryCount > 0 ? (
+                          <span className="text-[10px] text-amber-600">
+                            重试 {task.retryCount} 次
+                          </span>
+                        ) : null}
+                      </div>
                     </td>
                     <td className="py-2.5 pr-3">
                       <span

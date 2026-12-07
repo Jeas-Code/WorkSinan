@@ -282,10 +282,19 @@ fn enhanced_unix_path() -> String {
         .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string())
 }
 
+fn is_agy_print_flag(arg: &str) -> bool {
+    arg == "-p"
+        || arg == "--print"
+        || arg == "--prompt"
+        || arg.starts_with("-p=")
+        || arg.starts_with("--print=")
+        || arg.starts_with("--prompt=")
+}
+
 /// 运行期兼容修正：
 /// 1. Claude Code CLI 使用 `-p`/`--print` 搭配 `--output-format stream-json` 时强制要求 `--verbose`；
-/// 2. 非交互模式（`-p`）若未显式声明权限策略，自动补齐 `--dangerously-skip-permissions`，
-///    避免后台无终端审批时所有写文件与命令调用被静默拒绝。
+/// 2. 非交互模式（`-p`/`--print`/`--prompt`）若未显式声明权限策略，为 Claude Code 与 Antigravity CLI
+///    (`agy` / `jetski`) 自动补齐 `--dangerously-skip-permissions`，避免后台无终端审批时 MCP/写文件/终端工具被静默拒绝。
 pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<String> {
     let mut out = args.to_vec();
     let exe_stem = Path::new(tool_executable)
@@ -293,7 +302,10 @@ pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let is_claude = exe_stem == "claude";
-    let has_print = out.iter().any(|a| a == "-p" || a == "--print");
+    let is_agy = matches!(exe_stem.as_str(), "agy" | "jetski");
+    let has_print = out
+        .iter()
+        .any(|a| a == "-p" || a == "--print" || a.starts_with("-p=") || a.starts_with("--print="));
     let has_stream_json = out.iter().enumerate().any(|(i, a)| {
         a == "--output-format=stream-json"
             || (a == "--output-format" && out.get(i + 1).map(String::as_str) == Some("stream-json"))
@@ -319,6 +331,27 @@ pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<
         });
         if !has_perm_policy {
             out.push("--dangerously-skip-permissions".to_string());
+        }
+    }
+    if is_agy {
+        if let Some(print_pos) = out.iter().position(|a| is_agy_print_flag(a)) {
+            let has_perm_policy = out.iter().enumerate().any(|(i, a)| {
+                a == "--dangerously-skip-permissions"
+                    || a == "--sandbox"
+                    || a.eq_ignore_ascii_case("--mode=plan")
+                    || (a == "--mode"
+                        && out
+                            .get(i + 1)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("plan")))
+                    || (a.starts_with("--settings=") && a.contains("\"permissions\""))
+                    || (a == "--settings"
+                        && out
+                            .get(i + 1)
+                            .is_some_and(|v| v.contains("\"permissions\"")))
+            });
+            if !has_perm_policy {
+                out.insert(print_pos, "--dangerously-skip-permissions".to_string());
+            }
         }
     }
     out
@@ -583,6 +616,77 @@ mod tests {
         assert_eq!(
             super::normalize_cli_args("/Users/dev/.antigravity/bin/agy", &agy_args),
             agy_args
+        );
+    }
+
+    /// Antigravity CLI (agy / jetski) 在非交互打印模式缺少权限策略时应自动补齐 --dangerously-skip-permissions
+    #[test]
+    fn injects_permissions_for_agy_headless_print_mode() {
+        let to_vec =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            super::normalize_cli_args(
+                r"C:\Users\dev\AppData\Local\agy\bin\agy.exe",
+                &to_vec(&["--print", "hello"])
+            ),
+            to_vec(&["--dangerously-skip-permissions", "--print", "hello"])
+        );
+
+        assert_eq!(
+            super::normalize_cli_args(
+                "agy",
+                &to_vec(&[
+                    "--model",
+                    "gemini-pro-orchestrator",
+                    "--output-format",
+                    "stream-json",
+                    "-p",
+                    "hello",
+                ])
+            ),
+            to_vec(&[
+                "--model",
+                "gemini-pro-orchestrator",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+                "-p",
+                "hello",
+            ])
+        );
+
+        assert_eq!(
+            super::normalize_cli_args("agy", &to_vec(&["--prompt", "hello"])),
+            to_vec(&["--dangerously-skip-permissions", "--prompt", "hello"])
+        );
+
+        // 显式指定了 --sandbox / --mode plan / --settings permissions 时不覆盖
+        let sandboxed = to_vec(&["--sandbox", "--print", "hello"]);
+        assert_eq!(super::normalize_cli_args("agy", &sandboxed), sandboxed);
+
+        let plan_mode = to_vec(&["--mode", "plan", "-p", "hello"]);
+        assert_eq!(super::normalize_cli_args("agy", &plan_mode), plan_mode);
+
+        let plan_eq = to_vec(&["--mode=plan", "-p", "hello"]);
+        assert_eq!(super::normalize_cli_args("agy", &plan_eq), plan_eq);
+
+        let with_settings = to_vec(&[
+            "--settings",
+            r#"{"permissions":{"allow":["mcp(*)"]}}"#,
+            "-p",
+            "hello",
+        ]);
+        assert_eq!(
+            super::normalize_cli_args("agy", &with_settings),
+            with_settings
+        );
+
+        // Antigravity IDE 桌面端（antigravity）不应被注入 CLI 标志
+        let ide_args = to_vec(&["-p", "work_dir"]);
+        assert_eq!(
+            super::normalize_cli_args("antigravity", &ide_args),
+            ide_args
         );
     }
 

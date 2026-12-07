@@ -194,7 +194,7 @@ WorkSinan/
 | `trae_cn_desktop` | TRAE CN | `desktop` | 以本地工作目录唤起 |
 | `cursor_desktop` | Cursor | `desktop` | 以本地工作目录唤起 |
 
-> 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`，当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐避免直接失败。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
+> 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`：当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐 `--verbose`；当 Claude Code 或 Antigravity CLI（`agy`）处于非交互打印模式（`-p`/`--print`/`--prompt`）且未显式声明权限/沙箱策略时，运行期也会自动补齐 `--dangerously-skip-permissions`，避免无头模式下 MCP、写文件与终端工具被静默自动拒绝。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
 
 ### 用量与额度
 

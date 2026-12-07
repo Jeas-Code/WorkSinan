@@ -428,11 +428,11 @@ fn resolve_cli_tool(
     Err("当前没有可用的 CLI 模式 AI 工具，请先检查 tools.yaml 配置与额度".to_string())
 }
 
-fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
+fn extract_cli_reply_opt(reply_path: &Path, raw_stdout_lines: &[String]) -> Option<String> {
     if let Ok(text) = fs::read_to_string(reply_path) {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return Some(trimmed.to_string());
         }
     }
     let mut json_chunks: Vec<String> = Vec::new();
@@ -476,17 +476,83 @@ fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
         plain_lines.push(line.clone());
     }
     if !json_chunks.is_empty() {
-        return json_chunks.join("\n\n");
+        return Some(json_chunks.join("\n\n"));
     }
     let trimmed_deltas = stream_deltas.trim();
     if !trimmed_deltas.is_empty() {
-        return trimmed_deltas.to_string();
+        return Some(trimmed_deltas.to_string());
     }
     let joined = plain_lines.join("\n").trim().to_string();
     if joined.is_empty() {
-        "（执行完成，未输出正文内容，可查看运行日志。）".to_string()
+        None
     } else {
-        joined
+        Some(joined)
+    }
+}
+
+#[allow(dead_code)]
+fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
+    extract_cli_reply_opt(reply_path, raw_stdout_lines)
+        .unwrap_or_else(|| "（执行完成，未输出正文内容，可查看运行日志。）".to_string())
+}
+
+fn finalize_cli_chat_reply(
+    reply_path: &Path,
+    stdout_lines: &[String],
+    stderr_lines: &[String],
+    exit_code: i32,
+) -> (String, &'static str) {
+    if let Some(reply_text) = extract_cli_reply_opt(reply_path, stdout_lines) {
+        if exit_code == 0 {
+            return (reply_text, "done");
+        }
+        return (
+            format!("{reply_text}\n\n> CLI 退出码异常（{exit_code}），可查看运行日志排查。"),
+            "failed",
+        );
+    }
+
+    let non_empty_stderr: Vec<&str> = stderr_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail_start = non_empty_stderr.len().saturating_sub(6);
+    let raw_excerpt = non_empty_stderr[tail_start..].join("\n");
+    let stderr_excerpt = if raw_excerpt.chars().count() > 800 {
+        let head: String = raw_excerpt.chars().take(800).collect();
+        format!("{head}…")
+    } else {
+        raw_excerpt
+    };
+
+    if !stderr_excerpt.is_empty() {
+        let footer = if exit_code == 0 {
+            "> 执行未产生正文输出（常见原因：无头模式工具/MCP 权限受限），请检查工具配置或查看运行日志排查。"
+                .to_string()
+        } else {
+            format!("> CLI 退出码异常（{exit_code}），请查看运行日志排查。")
+        };
+        return (
+            format!(
+                "执行未输出正文内容，CLI 错误输出：\n\n```text\n{stderr_excerpt}\n```\n\n{footer}"
+            ),
+            "failed",
+        );
+    }
+
+    if exit_code == 0 {
+        (
+            "（执行完成，未输出正文内容，可查看运行日志。）".to_string(),
+            "done",
+        )
+    } else {
+        (
+            format!(
+                "（执行完成，未输出正文内容，可查看运行日志。）\n\n> CLI 退出码异常（{exit_code}），可查看运行日志排查。"
+            ),
+            "failed",
+        )
     }
 }
 
@@ -3042,6 +3108,7 @@ async fn run_cli_agent_reply(
     let mut timed_out = false;
     let mut aborted_in_loop = is_cancelled();
     let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
 
     if !aborted_in_loop {
         loop {
@@ -3049,6 +3116,7 @@ async fn run_cli_agent_reply(
                 item = rx.recv() => {
                     let Some((is_err, line)) = item else { break };
                     let log_line = if is_err {
+                        stderr_lines.push(line.clone());
                         format!("[stderr] {line}")
                     } else {
                         stdout_lines.push(line.clone());
@@ -3146,16 +3214,11 @@ async fn run_cli_agent_reply(
         return Err(format!("执行超过 {timeout_seconds} 秒触发超时熔断"));
     }
 
-    let reply_text = extract_cli_reply(&reply_path, &stdout_lines);
+    let (final_text, status) =
+        finalize_cli_chat_reply(&reply_path, &stdout_lines, &stderr_lines, exit_code);
     let linked_tasks = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        extract_existing_task_ids(&reply_text, &conn)
-    };
-    let status = if exit_code == 0 { "done" } else { "failed" };
-    let final_text = if exit_code == 0 {
-        reply_text
-    } else {
-        format!("{reply_text}\n\n> CLI 退出码异常（{exit_code}），可查看运行日志排查。")
+        extract_existing_task_ids(&final_text, &conn)
     };
 
     let logs = vec![ChatToolCallLog {
@@ -3165,7 +3228,7 @@ async fn run_cli_agent_reply(
             started.elapsed().as_secs(),
             linked_tasks.len()
         ),
-        status: if exit_code == 0 { "ok" } else { "error" }.to_string(),
+        status: if status == "done" { "ok" } else { "error" }.to_string(),
     }];
 
     Ok((final_text, linked_tasks, logs, status.to_string()))
@@ -3730,5 +3793,32 @@ mod tests {
 
         let unknown_json = format_cli_stream_chunk(r#"{"foo":"bar","raw":123}"#, false);
         assert!(unknown_json.is_none());
+    }
+
+    #[test]
+    fn finalize_cli_chat_reply_surfaces_stderr_and_fails_on_empty_output() {
+        let missing = Path::new("/nonexistent/REPLY.md");
+        let stderr = vec![
+            "jetski: no output produced — a tool required the \"mcp\" permission that headless mode cannot prompt for, so it was auto-denied.".to_string(),
+        ];
+
+        // 即使 exit_code == 0，只要无正文且存在 stderr，就应标记为 failed 并透出错误输出
+        let (text, status) = finalize_cli_chat_reply(missing, &[], &stderr, 0);
+        assert_eq!(status, "failed");
+        assert!(text.contains("jetski: no output produced"));
+        assert!(text.contains("无头模式工具/MCP 权限受限"));
+
+        // 有正常正文且 exit_code == 0 时，即使有 stderr 警告也仍为 done 并返回正文
+        let stdout = vec![r#"{"event":"result","response":"已整理完成。"}"#.to_string()];
+        let warnings = vec!["warning: experimental feature".to_string()];
+        let (ok_text, ok_status) = finalize_cli_chat_reply(missing, &stdout, &warnings, 0);
+        assert_eq!(ok_status, "done");
+        assert_eq!(ok_text, "已整理完成。");
+
+        // 非零退出码且无正文时应保留 stderr 摘录并提示退出码
+        let (err_text, err_status) = finalize_cli_chat_reply(missing, &[], &stderr, 2);
+        assert_eq!(err_status, "failed");
+        assert!(err_text.contains("jetski: no output produced"));
+        assert!(err_text.contains("CLI 退出码异常（2）"));
     }
 }

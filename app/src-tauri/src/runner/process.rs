@@ -291,6 +291,11 @@ fn is_agy_print_flag(arg: &str) -> bool {
         || arg.starts_with("--prompt=")
 }
 
+/// Claude Code 未显式指定 `--model` 时回落到该模型名。
+/// 不指定的后果：CLI 会按自身默认档位（当前版本为 Opus 档）取模型，
+/// 经 CC Switch 之类的本地代理映射后可能指向未被上游网关托管的模型，直接 400。
+pub(crate) const CLAUDE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+
 fn executable_stem(tool_executable: &str) -> String {
     let file_name = tool_executable
         .trim()
@@ -306,7 +311,9 @@ fn executable_stem(tool_executable: &str) -> String {
 /// 运行期兼容修正：
 /// 1. Claude Code CLI 使用 `-p`/`--print` 搭配 `--output-format stream-json` 时强制要求 `--verbose`；
 /// 2. 非交互模式（`-p`/`--print`/`--prompt`）若未显式声明权限策略，为 Claude Code 与 Antigravity CLI
-///    (`agy` / `jetski`) 自动补齐 `--dangerously-skip-permissions`，避免后台无终端审批时 MCP/写文件/终端工具被静默拒绝。
+///    (`agy` / `jetski`) 自动补齐 `--dangerously-skip-permissions`，避免后台无终端审批时 MCP/写文件/终端工具被静默拒绝；
+/// 3. Claude Code 非交互模式若未显式声明 `--model`，补上 `CLAUDE_DEFAULT_MODEL`。否则 CLI 会使用自身默认档位，
+///    在接第三方网关（如 CC Switch 代理）时可能被映射到上游并不支持的模型而返回 400。
 pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<String> {
     let mut out = args.to_vec();
     let exe_stem = executable_stem(tool_executable);
@@ -331,6 +338,13 @@ pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<
         }
     }
     if is_claude && has_print {
+        let has_model = out
+            .iter()
+            .any(|a| a == "--model" || a.starts_with("--model="));
+        if !has_model {
+            out.push("--model".to_string());
+            out.push(CLAUDE_DEFAULT_MODEL.to_string());
+        }
         let has_perm_policy = out.iter().any(|a| {
             a == "--dangerously-skip-permissions"
                 || a == "--permission-mode"
@@ -572,7 +586,7 @@ mod tests {
         }
     }
 
-    /// Claude Code 使用 -p + stream-json 时必须自动补齐 --verbose 与非交互免审批开关
+    /// Claude Code 使用 -p + stream-json 时必须自动补齐 --verbose、显式模型与非交互免审批开关
     #[test]
     fn injects_verbose_and_permissions_for_claude_print_stream_json() {
         let args: Vec<String> = ["-p", "hello", "--output-format", "stream-json"]
@@ -588,6 +602,8 @@ mod tests {
                 "--verbose",
                 "--output-format",
                 "stream-json",
+                "--model",
+                super::CLAUDE_DEFAULT_MODEL,
                 "--dangerously-skip-permissions"
             ]
         );
@@ -599,6 +615,8 @@ mod tests {
         let scoped: Vec<String> = [
             "-p",
             "hello",
+            "--model",
+            "deepseek-v4.1-flash",
             "--verbose",
             "--output-format",
             "stream-json",
@@ -609,6 +627,21 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(super::normalize_cli_args("claude", &scoped), scoped);
+
+        // 用户显式指定模型（含 --model=xxx 形式）时不得覆盖
+        let explicit_eq: Vec<String> = ["-p", "hello", "--model=qwen3.8-flash"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let normalized_eq = super::normalize_cli_args("claude", &explicit_eq);
+        assert!(normalized_eq.iter().any(|a| a == "--model=qwen3.8-flash"));
+        assert!(!normalized_eq
+            .iter()
+            .any(|a| a == super::CLAUDE_DEFAULT_MODEL));
+
+        // 非打印模式（如 mcp serve）不属于后台派发路径，不注入模型
+        let mcp_mode: Vec<String> = ["mcp", "serve"].into_iter().map(String::from).collect();
+        assert_eq!(super::normalize_cli_args("claude", &mcp_mode), mcp_mode);
 
         // Antigravity CLI (agy) 不支持 --verbose，不应被误注入 Claude 专属参数
         let agy_args: Vec<String> = [

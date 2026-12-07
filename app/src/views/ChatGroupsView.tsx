@@ -26,7 +26,6 @@ import {
   Pin,
   Plus,
   Send,
-  Square,
   Terminal,
   Trash2,
   Users,
@@ -55,6 +54,12 @@ import { cn, errText } from "../lib/utils";
 import { formatUnreadBadge, getGroupUnreadCount } from "../lib/chatUnread";
 import type { ChatUnreadMap } from "../lib/chatUnread";
 import { orderChatMessages } from "./chatOrder";
+import {
+  applyChunkToExecutionState,
+  createInitialExecutionState,
+} from "./chatProgress";
+import type { ChatChunkEvent, ExecutionProgressState } from "./chatProgress";
+import { ChatExecutionProgress } from "./ChatExecutionProgress";
 import { MarkdownView } from "../components/Markdown";
 import {
   EmptyState,
@@ -87,11 +92,7 @@ interface MentionOption {
   color: string;
 }
 
-interface ChunkEvent {
-  groupId: string;
-  messageId: string;
-  line: string;
-}
+
 
 export default function ChatGroupsView({
   notify,
@@ -131,7 +132,7 @@ export default function ChatGroupsView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [msgLimit, setMsgLimit] = useState(50);
   const [loadingMoreMsgs, setLoadingMoreMsgs] = useState(false);
-  const [liveLogs, setLiveLogs] = useState<Record<string, string[]>>({});
+  const [liveProgress, setLiveProgress] = useState<Record<string, ExecutionProgressState>>({});
   const [queuedMessageIds, setQueuedMessageIds] = useState<Set<string>>(() => new Set());
   const [abortingIds, setAbortingIds] = useState<Set<string>>(() => new Set());
   const [draft, setDraft] = useState("");
@@ -334,12 +335,17 @@ export default function ChatGroupsView({
     setMessages((prev) =>
       prev.some((item) => item.id === msg.id) ? prev : [...prev, msg],
     );
+    if (msg.status === "running" || msg.status === "streaming") {
+      setLiveProgress((prev) =>
+        msg.id in prev ? prev : { ...prev, [msg.id]: createInitialExecutionState() },
+      );
+    }
   });
   useTauriEvent<ChatMessage>("chat-message-updated", (msg) => {
     if (msg.groupId !== activeGroupId) return;
     setMessages((prev) => prev.map((item) => (item.id === msg.id ? msg : item)));
     if (msg.status !== "running" && msg.status !== "streaming") {
-      setLiveLogs((prev) => {
+      setLiveProgress((prev) => {
         if (!(msg.id in prev)) return prev;
         const next = { ...prev };
         delete next[msg.id];
@@ -347,18 +353,17 @@ export default function ChatGroupsView({
       });
     }
   });
-  useTauriEvent<ChunkEvent>("chat-message-chunk", (chunk) => {
+  useTauriEvent<ChatChunkEvent>("chat-message-chunk", (chunk) => {
     if (chunk.groupId !== activeGroupId) return;
-    setLiveLogs((prev) => {
-      const lines = prev[chunk.messageId] ?? [];
-      const nextLines = [...lines.slice(-5), chunk.line];
-      return { ...prev, [chunk.messageId]: nextLines };
-    });
+    setLiveProgress((prev) => ({
+      ...prev,
+      [chunk.messageId]: applyChunkToExecutionState(prev[chunk.messageId], chunk),
+    }));
   });
   useTauriEvent<{ groupId: string }>("chat-messages-cleared", (payload) => {
     if (payload.groupId === activeGroupId) {
       setMessages([]);
-      setLiveLogs({});
+      setLiveProgress({});
       setQueuedMessageIds(new Set());
       setAbortingIds(new Set());
     }
@@ -387,7 +392,7 @@ export default function ChatGroupsView({
         next.delete(payload.messageId);
         return next;
       });
-      setLiveLogs((prev) => {
+      setLiveProgress((prev) => {
         if (!(payload.messageId in prev)) return prev;
         const next = { ...prev };
         delete next[payload.messageId];
@@ -1177,7 +1182,7 @@ export default function ChatGroupsView({
                   const isSystem = msg.senderType === "system";
                   const emp = !isUser && !isSystem ? employeeMap.get(msg.senderId) : undefined;
                   const isRunning = msg.status === "running" || msg.status === "streaming";
-                  const chunks = liveLogs[msg.id] ?? [];
+                  const progressState = liveProgress[msg.id];
 
                   if (isUser) {
                     const msgAtts = msg.attachments ?? [];
@@ -1284,37 +1289,11 @@ export default function ChatGroupsView({
 
                         <div className="min-w-0 rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-4 py-3 shadow-card">
                           {isRunning ? (
-                            <div className="space-y-2">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="min-w-0 truncate text-xs text-slate-600">
-                                  {chunks.length > 0
-                                    ? chunks[chunks.length - 1]
-                                    : "正在处理你的请求…"}
-                                </span>
-                                <button
-                                  type="button"
-                                  disabled={abortingIds.has(msg.id)}
-                                  onClick={() => void handleAbort(msg.id)}
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
-                                >
-                                  {abortingIds.has(msg.id) ? (
-                                    <Loader2 size={10} className="animate-spin" />
-                                  ) : (
-                                    <Square size={10} />
-                                  )}
-                                  {abortingIds.has(msg.id) ? "中止中…" : "中止"}
-                                </button>
-                              </div>
-                              {chunks.length > 1 ? (
-                                <div className="space-y-0.5 rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-2 text-[11px] leading-5 text-slate-500">
-                                  {chunks.slice(-4).map((line, idx) => (
-                                    <div key={idx} className="truncate">
-                                      {line}
-                                    </div>
-                                  ))}
-                                </div>
-                              ) : null}
-                            </div>
+                            <ChatExecutionProgress
+                              state={progressState}
+                              aborting={abortingIds.has(msg.id)}
+                              onAbort={() => void handleAbort(msg.id)}
+                            />
                           ) : (
                             <MarkdownView
                               content={msg.content || "（无正文）"}

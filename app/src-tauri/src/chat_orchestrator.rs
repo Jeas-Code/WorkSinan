@@ -953,6 +953,686 @@ fn clip_single_line(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatProgressChunk {
+    pub line: String,
+    pub phase: &'static str,
+    pub kind: &'static str,
+    pub status: &'static str,
+    pub step_id: Option<String>,
+    pub detail: Option<String>,
+    pub progress: Option<u8>,
+}
+
+fn emit_progress_chunk(app: &AppHandle, group_id: &str, reply_id: &str, chunk: &ChatProgressChunk) {
+    let mut payload = json!({
+        "groupId": group_id,
+        "messageId": reply_id,
+        "line": chunk.line,
+        "phase": chunk.phase,
+        "kind": chunk.kind,
+        "status": chunk.status,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ref sid) = chunk.step_id {
+            obj.insert("stepId".to_string(), json!(sid));
+        }
+        if let Some(detail) = chunk.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+            obj.insert("detail".to_string(), json!(detail));
+        }
+        if let Some(pct) = chunk.progress {
+            obj.insert("progress".to_string(), json!(pct.min(100)));
+        }
+    }
+    let _ = app.emit("chat-message-chunk", payload);
+}
+
+/// 清理终端命令中的 Shell 外壳包装（如 Windows PowerShell / cmd / bash -lc），提炼可读的中文意图与精简命令
+pub(crate) fn simplify_shell_command(raw: &str) -> (String, String) {
+    let mut cmd = raw.trim().to_string();
+    // 去掉首尾包裹引号
+    if cmd.len() >= 2
+        && ((cmd.starts_with('"') && cmd.ends_with('"'))
+            || (cmd.starts_with('\'') && cmd.ends_with('\'')))
+    {
+        cmd = cmd[1..cmd.len() - 1].to_string();
+    }
+    cmd = cmd.replace("\\\"", "\"").replace("\\\\", "\\");
+
+    let lower = cmd.to_ascii_lowercase();
+    for marker in [
+        " -command ",
+        " -c ",
+        " -lc ",
+        " /c ",
+        " /k ",
+        " -encodedcommand ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let inner = cmd[idx + marker.len()..].trim();
+            let unwrapped = inner.trim_matches(|c| c == '\'' || c == '"').trim();
+            if !unwrapped.is_empty() {
+                cmd = unwrapped.to_string();
+                break;
+            }
+        }
+    }
+
+    let clean_detail = clip_single_line(&cmd, 140);
+    let lower_clean = clean_detail.to_ascii_lowercase();
+
+    let intent = if lower_clean.contains("chat_context.md") {
+        "读取群聊上下文".to_string()
+    } else if lower_clean.contains("reply.md") {
+        "写入最终回复文件".to_string()
+    } else if lower_clean.contains("memory.md") {
+        "读取或更新项目记忆".to_string()
+    } else if lower_clean.contains("curl ")
+        || lower_clean.contains("invoke-restmethod")
+        || lower_clean.contains("invoke-webrequest")
+        || lower_clean.contains("wget ")
+        || lower_clean.contains("wttr.in")
+        || lower_clean.contains("http://")
+        || lower_clean.contains("https://")
+    {
+        "发起网络请求获取信息".to_string()
+    } else if lower_clean.starts_with("git ") || lower_clean.contains(" git ") {
+        "执行 Git 仓库操作".to_string()
+    } else if lower_clean.contains("cargo test")
+        || lower_clean.contains("npm test")
+        || lower_clean.contains("vitest")
+        || lower_clean.contains("pytest")
+        || lower_clean.contains("jest")
+    {
+        "运行自动化测试".to_string()
+    } else if lower_clean.contains("cargo build")
+        || lower_clean.contains("cargo check")
+        || lower_clean.contains("npm run build")
+        || lower_clean.contains("tsc")
+        || lower_clean.contains("vite build")
+    {
+        "执行编译与类型检查".to_string()
+    } else if lower_clean.starts_with("get-content")
+        || lower_clean.starts_with("cat ")
+        || lower_clean.starts_with("head ")
+        || lower_clean.starts_with("tail ")
+        || lower_clean.starts_with("sed ")
+    {
+        "读取本地文件内容".to_string()
+    } else if lower_clean.starts_with("get-childitem")
+        || lower_clean.starts_with("ls ")
+        || lower_clean == "ls"
+        || lower_clean.starts_with("dir ")
+        || lower_clean.starts_with("rg ")
+        || lower_clean.starts_with("grep ")
+        || lower_clean.starts_with("find ")
+    {
+        "检索目录与文件内容".to_string()
+    } else {
+        format!("执行命令：{}", clip_single_line(&clean_detail, 46))
+    };
+
+    (intent, clean_detail)
+}
+
+/// 将 Cloud LLM 发起的 MCP 工具调用格式化为易读的中文进度描述（隐藏原始 JSON 参数）
+pub(crate) fn friendly_mcp_tool_call(tool_name: &str, args: &Value) -> (String, Option<String>) {
+    match tool_name {
+        "search_workspace_docs" => {
+            let q = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|s| clip_single_line(s, 30))
+                .unwrap_or_default();
+            if q.is_empty() {
+                ("检索工作区知识库文档".to_string(), None)
+            } else {
+                (format!("检索知识库：「{q}」"), None)
+            }
+        }
+        "list_workspace_docs" => ("列出工作区知识库文档".to_string(), None),
+        "read_workspace_doc" => {
+            let target = args
+                .get("rel_path")
+                .or_else(|| args.get("doc_id"))
+                .and_then(Value::as_str)
+                .map(|s| clip_single_line(s, 40));
+            ("读取知识库文档".to_string(), target)
+        }
+        "write_workspace_doc" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| clip_single_line(s, 32))
+                .unwrap_or_default();
+            if title.is_empty() {
+                ("写入知识库文档".to_string(), None)
+            } else {
+                (format!("写入文档：「{title}」"), None)
+            }
+        }
+        "create_subtask" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| clip_single_line(s, 36))
+                .unwrap_or_default();
+            let wd = args
+                .get("work_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!("工作目录：{s}"));
+            if title.is_empty() {
+                ("创建子任务".to_string(), wd)
+            } else {
+                (format!("创建子任务：「{title}」"), wd)
+            }
+        }
+        "dispatch_task" => {
+            let tid = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(short_id)
+                .unwrap_or_default();
+            let tool = args
+                .get("tool_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let title = if tid.is_empty() {
+                "派发后台任务执行".to_string()
+            } else {
+                format!("派发任务 ({tid}) 执行")
+            };
+            (title, tool.map(|t| format!("执行工具：{t}")))
+        }
+        "get_task_result" => {
+            let tid = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(short_id)
+                .unwrap_or_default();
+            if tid.is_empty() {
+                ("获取任务执行结果".to_string(), None)
+            } else {
+                (format!("读取任务 ({tid}) 执行结果"), None)
+            }
+        }
+        "list_tasks" | "list_pending_tasks" => ("查询任务列表".to_string(), None),
+        "import_workspace_docs" => ("批量导入文档至知识库".to_string(), None),
+        "post_task_review_note" => ("提交任务代码审查意见".to_string(), None),
+        "update_project_memory" => ("更新项目长期记忆（MEMORY.md）".to_string(), None),
+        _ => (format!("调用工具：{tool_name}"), None),
+    }
+}
+
+/// 将 CLI（Codex / Claude Code / Antigravity / 纯文本）的实时 stdout/stderr 行解析为人类可读的结构化进度事件。
+/// 返回 `None` 表示属于无需在气泡中刷屏的噪声行（但完整内容仍写入 `run.log`）。
+pub(crate) fn format_cli_stream_chunk(
+    raw_line: &str,
+    is_stderr: bool,
+) -> Option<ChatProgressChunk> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if !is_stderr && trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            // 1. Codex CLI (`--json`) 事件流
+            if let Some(ev_type) = v.get("type").and_then(Value::as_str) {
+                match ev_type {
+                    "thread.started" => {
+                        return Some(ChatProgressChunk {
+                            line: "已建立会话环境，准备读取上下文".to_string(),
+                            phase: "init",
+                            kind: "status",
+                            status: "done",
+                            step_id: Some("codex:thread".to_string()),
+                            detail: None,
+                            progress: Some(15),
+                        });
+                    }
+                    "turn.started" => {
+                        return Some(ChatProgressChunk {
+                            line: "正在理解需求并规划执行步骤…".to_string(),
+                            phase: "thinking",
+                            kind: "thinking",
+                            status: "running",
+                            step_id: Some("codex:turn".to_string()),
+                            detail: None,
+                            progress: Some(25),
+                        });
+                    }
+                    "turn.completed" => {
+                        return Some(ChatProgressChunk {
+                            line: "执行步骤已完成，正在整理最终回复…".to_string(),
+                            phase: "finishing",
+                            kind: "status",
+                            status: "done",
+                            step_id: Some("codex:turn".to_string()),
+                            detail: None,
+                            progress: Some(92),
+                        });
+                    }
+                    "turn.failed" | "error" => {
+                        let msg = v
+                            .pointer("/error/message")
+                            .or_else(|| v.get("message"))
+                            .and_then(Value::as_str)
+                            .map(|s| clip_single_line(s, 90))
+                            .unwrap_or_else(|| "执行过程发生错误".to_string());
+                        return Some(ChatProgressChunk {
+                            line: format!("执行异常：{msg}"),
+                            phase: "executing",
+                            kind: "error",
+                            status: "error",
+                            step_id: Some("codex:error".to_string()),
+                            detail: None,
+                            progress: None,
+                        });
+                    }
+                    "item.started" | "item.updated" | "item.completed" => {
+                        let item = v.get("item")?;
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| format!("codex:{id}"));
+                        let is_completed = ev_type == "item.completed";
+                        match item_type {
+                            "agent_message" => {
+                                let text = item
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .map(|s| clip_single_line(s, 96))
+                                    .unwrap_or_default();
+                                if text.is_empty() {
+                                    return None;
+                                }
+                                return Some(ChatProgressChunk {
+                                    line: text,
+                                    phase: "thinking",
+                                    kind: "message",
+                                    status: if is_completed { "done" } else { "running" },
+                                    step_id: item_id,
+                                    detail: None,
+                                    progress: None,
+                                });
+                            }
+                            "reasoning" => {
+                                let text = item
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .map(|s| clip_single_line(s, 86))
+                                    .unwrap_or_default();
+                                let label = if text.is_empty() {
+                                    "正在深度推理分析…".to_string()
+                                } else {
+                                    text
+                                };
+                                return Some(ChatProgressChunk {
+                                    line: label,
+                                    phase: "thinking",
+                                    kind: "thinking",
+                                    status: if is_completed { "done" } else { "running" },
+                                    step_id: item_id,
+                                    detail: None,
+                                    progress: None,
+                                });
+                            }
+                            "command_execution" => {
+                                let raw_cmd =
+                                    item.get("command").and_then(Value::as_str).unwrap_or("");
+                                let (intent, clean_detail) = simplify_shell_command(raw_cmd);
+                                let exit_code = item.get("exit_code").and_then(Value::as_i64);
+                                let failed =
+                                    is_completed && exit_code.is_some_and(|code| code != 0);
+                                let status = if !is_completed {
+                                    "running"
+                                } else if failed {
+                                    "error"
+                                } else {
+                                    "done"
+                                };
+                                let line = if !is_completed {
+                                    format!("正在{intent}…")
+                                } else if failed {
+                                    format!("{intent}失败（退出码 {}）", exit_code.unwrap_or(-1))
+                                } else {
+                                    format!("已完成：{intent}")
+                                };
+                                return Some(ChatProgressChunk {
+                                    line,
+                                    phase: "executing",
+                                    kind: "command",
+                                    status,
+                                    step_id: item_id,
+                                    detail: if clean_detail.is_empty() {
+                                        None
+                                    } else {
+                                        Some(clean_detail)
+                                    },
+                                    progress: None,
+                                });
+                            }
+                            "mcp_tool_call" => {
+                                let tool = item
+                                    .get("tool")
+                                    .or_else(|| item.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("MCP 工具");
+                                let failed = is_completed
+                                    && item.get("status").and_then(Value::as_str) == Some("failed");
+                                let status = if !is_completed {
+                                    "running"
+                                } else if failed {
+                                    "error"
+                                } else {
+                                    "done"
+                                };
+                                let line = if !is_completed {
+                                    format!("正在调用工具：{tool}…")
+                                } else if failed {
+                                    format!("工具调用失败：{tool}")
+                                } else {
+                                    format!("已完成工具调用：{tool}")
+                                };
+                                return Some(ChatProgressChunk {
+                                    line,
+                                    phase: "executing",
+                                    kind: "tool",
+                                    status,
+                                    step_id: item_id,
+                                    detail: None,
+                                    progress: None,
+                                });
+                            }
+                            "web_search" => {
+                                let q = item
+                                    .get("query")
+                                    .and_then(Value::as_str)
+                                    .map(|s| clip_single_line(s, 48))
+                                    .unwrap_or_default();
+                                let line = if q.is_empty() {
+                                    if is_completed {
+                                        "已完成联网检索".to_string()
+                                    } else {
+                                        "正在联网检索信息…".to_string()
+                                    }
+                                } else if is_completed {
+                                    format!("已完成联网检索：「{q}」")
+                                } else {
+                                    format!("正在联网检索：「{q}」")
+                                };
+                                return Some(ChatProgressChunk {
+                                    line,
+                                    phase: "executing",
+                                    kind: "search",
+                                    status: if is_completed { "done" } else { "running" },
+                                    step_id: item_id,
+                                    detail: None,
+                                    progress: None,
+                                });
+                            }
+                            "file_change" => {
+                                let count = item
+                                    .get("changes")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| arr.len())
+                                    .unwrap_or(0);
+                                let line = if count > 0 {
+                                    format!("已更新 {count} 个本地文件")
+                                } else if is_completed {
+                                    "已完成本地文件修改".to_string()
+                                } else {
+                                    "正在修改本地文件…".to_string()
+                                };
+                                return Some(ChatProgressChunk {
+                                    line,
+                                    phase: "executing",
+                                    kind: "file",
+                                    status: if is_completed { "done" } else { "running" },
+                                    step_id: item_id,
+                                    detail: None,
+                                    progress: None,
+                                });
+                            }
+                            "todo_list" => {
+                                return Some(ChatProgressChunk {
+                                    line: "已更新任务执行计划".to_string(),
+                                    phase: "thinking",
+                                    kind: "status",
+                                    status: "done",
+                                    step_id: item_id,
+                                    detail: None,
+                                    progress: None,
+                                });
+                            }
+                            _ => return None,
+                        }
+                    }
+                    // 2. Claude Code (`--output-format stream-json`) 事件流
+                    "system" => {
+                        if v.get("subtype").and_then(Value::as_str) == Some("init") {
+                            return Some(ChatProgressChunk {
+                                line: "已初始化运行环境".to_string(),
+                                phase: "init",
+                                kind: "status",
+                                status: "done",
+                                step_id: Some("claude:init".to_string()),
+                                detail: None,
+                                progress: Some(15),
+                            });
+                        }
+                        return None;
+                    }
+                    "assistant" => {
+                        if let Some(parts) = v.pointer("/message/content").and_then(Value::as_array)
+                        {
+                            for part in parts {
+                                let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                                match ptype {
+                                    "tool_use" => {
+                                        let name = part
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("工具");
+                                        let tid = part
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .map(|id| format!("claude:{id}"));
+                                        let detail = part
+                                            .pointer("/input/command")
+                                            .or_else(|| part.pointer("/input/file_path"))
+                                            .or_else(|| part.pointer("/input/pattern"))
+                                            .or_else(|| part.pointer("/input/query"))
+                                            .and_then(Value::as_str)
+                                            .map(|s| clip_single_line(s, 100));
+                                        return Some(ChatProgressChunk {
+                                            line: format!("正在调用工具：{name}…"),
+                                            phase: "executing",
+                                            kind: if name.eq_ignore_ascii_case("bash") {
+                                                "command"
+                                            } else {
+                                                "tool"
+                                            },
+                                            status: "running",
+                                            step_id: tid,
+                                            detail,
+                                            progress: None,
+                                        });
+                                    }
+                                    "thinking" => {
+                                        let text = part
+                                            .get("thinking")
+                                            .and_then(Value::as_str)
+                                            .map(|s| clip_single_line(s, 84))
+                                            .unwrap_or_else(|| "正在分析思考…".to_string());
+                                        return Some(ChatProgressChunk {
+                                            line: text,
+                                            phase: "thinking",
+                                            kind: "thinking",
+                                            status: "done",
+                                            step_id: None,
+                                            detail: None,
+                                            progress: None,
+                                        });
+                                    }
+                                    "text" => {
+                                        let text = part
+                                            .get("text")
+                                            .and_then(Value::as_str)
+                                            .map(|s| clip_single_line(s, 96))
+                                            .unwrap_or_default();
+                                        if !text.is_empty() {
+                                            return Some(ChatProgressChunk {
+                                                line: text,
+                                                phase: "finishing",
+                                                kind: "message",
+                                                status: "done",
+                                                step_id: None,
+                                                detail: None,
+                                                progress: None,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    "user" => {
+                        if let Some(parts) = v.pointer("/message/content").and_then(Value::as_array)
+                        {
+                            for part in parts {
+                                if part.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                    let is_err = part
+                                        .get("is_error")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let tid = part
+                                        .get("tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .map(|id| format!("claude:{id}"));
+                                    return Some(ChatProgressChunk {
+                                        line: if is_err {
+                                            "工具执行返回异常".to_string()
+                                        } else {
+                                            "工具执行完成".to_string()
+                                        },
+                                        phase: "executing",
+                                        kind: "tool",
+                                        status: if is_err { "error" } else { "done" },
+                                        step_id: tid,
+                                        detail: None,
+                                        progress: None,
+                                    });
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    "result" => {
+                        return Some(ChatProgressChunk {
+                            line: "执行完成，正在整理最终回复…".to_string(),
+                            phase: "finishing",
+                            kind: "status",
+                            status: "done",
+                            step_id: Some("claude:result".to_string()),
+                            detail: None,
+                            progress: Some(94),
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+
+            // 3. Antigravity (`agy` stream-json) 事件流
+            if let Some(ev) = v.get("event").and_then(Value::as_str) {
+                match ev {
+                    "step_update" => {
+                        if v.pointer("/step_update/text_delta")
+                            .and_then(Value::as_str)
+                            .is_some()
+                        {
+                            return Some(ChatProgressChunk {
+                                line: "正在生成回复内容…".to_string(),
+                                phase: "finishing",
+                                kind: "message",
+                                status: "running",
+                                step_id: Some("agy:stream".to_string()),
+                                detail: None,
+                                progress: Some(85),
+                            });
+                        }
+                        if let Some(tool_name) = v
+                            .pointer("/step_update/tool_name")
+                            .or_else(|| v.pointer("/step_update/tool"))
+                            .and_then(Value::as_str)
+                        {
+                            return Some(ChatProgressChunk {
+                                line: format!("正在调用工具：{tool_name}…"),
+                                phase: "executing",
+                                kind: "tool",
+                                status: "running",
+                                step_id: Some(format!("agy:tool:{tool_name}")),
+                                detail: None,
+                                progress: None,
+                            });
+                        }
+                        return None;
+                    }
+                    "result" => {
+                        return Some(ChatProgressChunk {
+                            line: "执行完成，正在整理最终回复…".to_string(),
+                            phase: "finishing",
+                            kind: "status",
+                            status: "done",
+                            step_id: Some("agy:stream".to_string()),
+                            detail: None,
+                            progress: Some(94),
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+
+            // 未识别的 JSON 结构直接忽略，避免把原始 JSON 暴露到群聊界面
+            return None;
+        }
+    }
+
+    // 4. 普通文本或 stderr 输出
+    let cleaned = clip_single_line(trimmed, 100);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if is_stderr {
+        let lower = cleaned.to_ascii_lowercase();
+        let is_err = lower.contains("error") || lower.contains("failed") || lower.contains("panic");
+        return Some(ChatProgressChunk {
+            line: cleaned,
+            phase: "executing",
+            kind: if is_err { "error" } else { "status" },
+            status: if is_err { "error" } else { "done" },
+            step_id: None,
+            detail: None,
+            progress: None,
+        });
+    }
+
+    Some(ChatProgressChunk {
+        line: cleaned,
+        phase: "executing",
+        kind: "status",
+        status: "done",
+        step_id: None,
+        detail: None,
+        progress: None,
+    })
+}
+
 /// 将原始 MCP 工具输出提炼为人类可读的简短中文摘要，避免原始 JSON 直接展示在群聊气泡中
 pub(crate) fn summarize_tool_call_output(
     tool_name: &str,
@@ -1187,30 +1867,64 @@ async fn wait_single_task_completion(
             .unwrap_or(false);
         if !is_still_active {
             let done_line = format!(
-                "[后台任务 {short}] 执行已结束（耗时 {}s），正在整理结果…",
+                "后台任务 {short} 执行已结束（耗时 {}s），正在整理结果…",
                 started.elapsed().as_secs()
             );
             runner::append_log(&log_path, &done_line);
-            let _ = app.emit(
-                "chat-message-chunk",
-                json!({ "groupId": group_id, "messageId": reply_id, "line": done_line }),
+            emit_progress_chunk(
+                &app,
+                &group_id,
+                &reply_id,
+                &ChatProgressChunk {
+                    line: done_line,
+                    phase: "finishing",
+                    kind: "task",
+                    status: "done",
+                    step_id: Some(format!("task:{task_id}")),
+                    detail: None,
+                    progress: Some(88),
+                },
             );
             return Ok(true);
         }
 
         if elapsed == 1 || elapsed.is_multiple_of(3) {
-            let (status_zh, progress) = task_snapshot
+            let (status_zh, progress, title) = task_snapshot
                 .as_ref()
-                .map(|t| (task_status_label(&t.status), t.progress))
-                .unwrap_or(("执行中", 0));
-            let line = format!(
-                "[后台任务 {short}] {status_zh} · 进度 {progress}% · 已耗时 {}s",
-                started.elapsed().as_secs()
-            );
+                .map(|t| {
+                    (
+                        task_status_label(&t.status),
+                        t.progress,
+                        clip_single_line(&t.title, 32),
+                    )
+                })
+                .unwrap_or(("执行中", 0, String::new()));
+            let line = if title.is_empty() {
+                format!(
+                    "后台任务 {short} {status_zh} · {progress}%（{}s）",
+                    started.elapsed().as_secs()
+                )
+            } else {
+                format!(
+                    "后台任务「{title}」{status_zh} · {progress}%（{}s）",
+                    started.elapsed().as_secs()
+                )
+            };
             runner::append_log(&log_path, &line);
-            let _ = app.emit(
-                "chat-message-chunk",
-                json!({ "groupId": group_id, "messageId": reply_id, "line": line }),
+            let mapped_pct = (35u16 + (progress.clamp(0, 100) as u16) * 50 / 100).min(88) as u8;
+            emit_progress_chunk(
+                &app,
+                &group_id,
+                &reply_id,
+                &ChatProgressChunk {
+                    line,
+                    phase: "executing",
+                    kind: "task",
+                    status: "running",
+                    step_id: Some(format!("task:{task_id}")),
+                    detail: Some(format!("任务 ID：{short} · 当前进度 {progress}%")),
+                    progress: Some(mapped_pct),
+                },
             );
         }
 
@@ -1319,37 +2033,66 @@ async fn wait_for_dispatch_slot(
         if slot_ready {
             if tick > 0 {
                 let ready_line = format!(
-                    "[跨群排队] 目录或并发槽位已释放（等待 {}s），正在自动补发任务…",
+                    "目录或并发槽位已释放（等待 {}s），正在自动补发任务…",
                     started.elapsed().as_secs()
                 );
                 runner::append_log(log_path, &ready_line);
-                let _ = ctx.app.emit(
-                    "chat-message-chunk",
-                    json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": ready_line }),
+                emit_progress_chunk(
+                    &ctx.app,
+                    &ctx.group.id,
+                    reply_id,
+                    &ChatProgressChunk {
+                        line: ready_line,
+                        phase: "executing",
+                        kind: "status",
+                        status: "done",
+                        step_id: Some("cloud:slot-wait".to_string()),
+                        detail: None,
+                        progress: None,
+                    },
                 );
             }
             return Ok(true);
         }
         if Instant::now() >= deadline {
             let timeout_line =
-                "[跨群排队] 等待其他任务释放目录或并发位超时，将向模型反馈当前冲突状态。"
-                    .to_string();
+                "等待其他任务释放目录或并发位超时，将向模型反馈当前冲突状态。".to_string();
             runner::append_log(log_path, &timeout_line);
-            let _ = ctx.app.emit(
-                "chat-message-chunk",
-                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": timeout_line }),
+            emit_progress_chunk(
+                &ctx.app,
+                &ctx.group.id,
+                reply_id,
+                &ChatProgressChunk {
+                    line: timeout_line,
+                    phase: "waiting",
+                    kind: "error",
+                    status: "error",
+                    step_id: Some("cloud:slot-wait".to_string()),
+                    detail: None,
+                    progress: None,
+                },
             );
             return Ok(false);
         }
         if tick.is_multiple_of(5) {
             let wait_line = format!(
-                "[跨群排队] 工作目录或并发槽位正被其他任务占用，排队等待释放（已等待 {}s）…",
+                "工作目录或并发槽位正被其他任务占用，排队等待释放（已等待 {}s）…",
                 started.elapsed().as_secs()
             );
             runner::append_log(log_path, &wait_line);
-            let _ = ctx.app.emit(
-                "chat-message-chunk",
-                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": wait_line }),
+            emit_progress_chunk(
+                &ctx.app,
+                &ctx.group.id,
+                reply_id,
+                &ChatProgressChunk {
+                    line: wait_line,
+                    phase: "waiting",
+                    kind: "status",
+                    status: "running",
+                    step_id: Some("cloud:slot-wait".to_string()),
+                    detail: None,
+                    progress: None,
+                },
             );
         }
         tick += 1;
@@ -1547,14 +2290,28 @@ async fn run_cloud_llm_reply(
         }
 
         let status_line = if round == 1 {
-            format!("[Cloud LLM · {}] 正在思考与规划…", llm_cfg.model)
+            format!("正在分析需求并规划执行步骤（{}）…", llm_cfg.model)
         } else {
-            format!("[Cloud LLM · 第 {round} 轮] 正在汇总工具结果…")
+            format!("第 {round} 轮思考：正在汇总工具结果…")
         };
         runner::append_log(&log_path, &status_line);
-        let _ = ctx.app.emit(
-            "chat-message-chunk",
-            json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": status_line }),
+        emit_progress_chunk(
+            &ctx.app,
+            &ctx.group.id,
+            reply_id,
+            &ChatProgressChunk {
+                line: status_line,
+                phase: if round == 1 { "thinking" } else { "finishing" },
+                kind: "thinking",
+                status: "running",
+                step_id: Some(format!("cloud:round:{round}")),
+                detail: None,
+                progress: Some(if round == 1 {
+                    22
+                } else {
+                    (45 + round * 8).min(86) as u8
+                }),
+            },
         );
 
         if round > 1 {
@@ -1656,9 +2413,20 @@ async fn run_cloud_llm_reply(
             }
             let call_line = format!("[工具调用] {}({})", tc.name, tc.arguments);
             runner::append_log(&log_path, &call_line);
-            let _ = ctx.app.emit(
-                "chat-message-chunk",
-                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": call_line }),
+            let (friendly_title, friendly_detail) = friendly_mcp_tool_call(&tc.name, &args);
+            emit_progress_chunk(
+                &ctx.app,
+                &ctx.group.id,
+                reply_id,
+                &ChatProgressChunk {
+                    line: format!("正在{friendly_title}…"),
+                    phase: "executing",
+                    kind: "tool",
+                    status: "running",
+                    step_id: Some(format!("cloud:tc:{}", tc.id)),
+                    detail: friendly_detail,
+                    progress: None,
+                },
             );
 
             let (mut raw_output, is_err) = tokio::select! {
@@ -1915,9 +2683,23 @@ async fn run_cloud_llm_reply(
                 human_summary
             );
             runner::append_log(&log_path, &result_line);
-            let _ = ctx.app.emit(
-                "chat-message-chunk",
-                json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": result_line }),
+            emit_progress_chunk(
+                &ctx.app,
+                &ctx.group.id,
+                reply_id,
+                &ChatProgressChunk {
+                    line: if entry.is_err {
+                        format!("{}：{human_summary}", entry.name)
+                    } else {
+                        human_summary.clone()
+                    },
+                    phase: "executing",
+                    kind: "tool",
+                    status: if entry.is_err { "error" } else { "done" },
+                    step_id: Some(format!("cloud:tc:{}", entry.id)),
+                    detail: Some(format!("工具：{} · {human_summary}", entry.name)),
+                    progress: None,
+                },
             );
 
             tool_logs.push(ChatToolCallLog {
@@ -1940,11 +2722,21 @@ async fn run_cloud_llm_reply(
 
     // 若多轮工具调用结束后模型仍未输出正文，追加一轮不带 tools 的强制总结请求
     if !cancelled && !is_cancelled() && final_reply.trim().is_empty() {
-        let synth_line = "[Cloud LLM · 汇总] 正在整理最终执行结果…".to_string();
+        let synth_line = "正在汇总全部执行结果并生成最终回复…".to_string();
         runner::append_log(&log_path, &synth_line);
-        let _ = ctx.app.emit(
-            "chat-message-chunk",
-            json!({ "groupId": ctx.group.id, "messageId": reply_id, "line": synth_line }),
+        emit_progress_chunk(
+            &ctx.app,
+            &ctx.group.id,
+            reply_id,
+            &ChatProgressChunk {
+                line: synth_line,
+                phase: "finishing",
+                kind: "status",
+                status: "running",
+                step_id: Some("cloud:synth".to_string()),
+                detail: None,
+                progress: Some(90),
+            },
         );
         messages.push(json!({
             "role": "user",
@@ -2175,13 +2967,19 @@ async fn run_cli_agent_reply(
             tool_key
         ),
     );
-    let _ = ctx.app.emit(
-        "chat-message-chunk",
-        json!({
-            "groupId": ctx.group.id,
-            "messageId": reply_id,
-            "line": format!("[{}] 已调度 {} 开始执行…", employee.name, tool.name)
-        }),
+    emit_progress_chunk(
+        &ctx.app,
+        &ctx.group.id,
+        reply_id,
+        &ChatProgressChunk {
+            line: format!("已启动 {}，准备读取群聊上下文…", tool.name),
+            phase: "init",
+            kind: "status",
+            status: "done",
+            step_id: Some("cli:init".to_string()),
+            detail: Some(format!("执行引擎：{}", tool.name)),
+            progress: Some(12),
+        },
     );
 
     let mut cmd = runner::build_cli_command(&tool, &args);
@@ -2254,7 +3052,7 @@ async fn run_cli_agent_reply(
                         format!("[stderr] {line}")
                     } else {
                         stdout_lines.push(line.clone());
-                        line
+                        line.clone()
                     };
                     runner::append_log(&log_path, &log_line);
                     if let Some(parsed) = usage_parser.parse_line(&log_line) {
@@ -2266,14 +3064,9 @@ async fn run_cli_agent_reply(
                         }
                         usage_source = parsed.source;
                     }
-                    let _ = ctx.app.emit(
-                        "chat-message-chunk",
-                        json!({
-                            "groupId": ctx.group.id,
-                            "messageId": reply_id,
-                            "line": log_line
-                        }),
-                    );
+                    if let Some(chunk) = format_cli_stream_chunk(&line, is_err) {
+                        emit_progress_chunk(&ctx.app, &ctx.group.id, reply_id, &chunk);
+                    }
                 }
                 _ = runner::wait_cancel(&cancel) => {
                     aborted_in_loop = true;
@@ -2876,5 +3669,66 @@ mod tests {
             r#"{"event":"step_update","step_update":{"text_delta":"，第二段"}}"#.to_string(),
         ];
         assert_eq!(extract_cli_reply(missing, &deltas_only), "第一段，第二段");
+    }
+
+    #[test]
+    fn simplify_shell_command_unwraps_shell_wrapper_and_detects_intent() {
+        let raw = r#""pwsh" -Command "Get-Content outputs/chat/g1/m1/CHAT_CONTEXT.md""#;
+        let (intent, detail) = simplify_shell_command(raw);
+        assert_eq!(intent, "读取群聊上下文");
+        assert!(detail.contains("CHAT_CONTEXT.md"));
+        assert!(!detail.contains("pwsh"));
+
+        let net_cmd = r#"/bin/zsh -lc "curl -s https://example.com/weather""#;
+        let (net_intent, net_detail) = simplify_shell_command(net_cmd);
+        assert_eq!(net_intent, "发起网络请求获取信息");
+        assert!(net_detail.starts_with("curl -s"));
+    }
+
+    #[test]
+    fn format_cli_stream_chunk_parses_codex_claude_and_hides_raw_json() {
+        let turn_started = format_cli_stream_chunk(r#"{"type":"turn.started"}"#, false).unwrap();
+        assert_eq!(turn_started.phase, "thinking");
+        assert_eq!(turn_started.status, "running");
+
+        let agent_msg = format_cli_stream_chunk(
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"我先读取群聊上下文，确认天气查询需求"}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(agent_msg.kind, "message");
+        assert_eq!(agent_msg.status, "done");
+        assert_eq!(agent_msg.step_id.as_deref(), Some("codex:item_0"));
+        assert!(agent_msg.line.contains("我先读取群聊上下文"));
+
+        let cmd_start = format_cli_stream_chunk(
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"git status"}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cmd_start.kind, "command");
+        assert_eq!(cmd_start.status, "running");
+        assert_eq!(cmd_start.step_id.as_deref(), Some("codex:item_1"));
+        assert!(cmd_start.line.contains("Git"));
+
+        let cmd_done = format_cli_stream_chunk(
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"git status","exit_code":0}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cmd_done.status, "done");
+        assert_eq!(cmd_done.step_id.as_deref(), Some("codex:item_1"));
+
+        let claude_tool = format_cli_stream_chunk(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"git status"}}]}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(claude_tool.kind, "command");
+        assert_eq!(claude_tool.step_id.as_deref(), Some("claude:tu_1"));
+        assert_eq!(claude_tool.detail.as_deref(), Some("git status"));
+
+        let unknown_json = format_cli_stream_chunk(r#"{"foo":"bar","raw":123}"#, false);
+        assert!(unknown_json.is_none());
     }
 }

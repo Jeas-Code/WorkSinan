@@ -232,31 +232,65 @@ pub fn start_scheduler(
                         }
                     }
 
+                    let cloud_ready = cfg
+                        .read()
+                        .map(|b| crate::cloud_llm::load_config(&b.workspace_root).is_chat_ready())
+                        .unwrap_or(false);
                     match task.assigned_tool.clone() {
                         None => {
-                            // 数据驱动智能路由：优先按同目录/同标签/全局历史通过率与耗时挑选最优可用 CLI 工具
-                            let auto_key = db.lock().ok().and_then(|conn| {
-                                crate::advisor::recommend_tool_for_task(
-                                    &conn,
-                                    &ordered_cli_tools,
-                                    task.work_dir.as_deref(),
-                                    &task.tags,
-                                )
-                                .map(|rec| rec.tool_key)
+                            let emp_cloud = task.employee_id.as_deref().is_some_and(|eid| {
+                                db.lock()
+                                    .ok()
+                                    .and_then(|conn| db::get_employee(&conn, eid).ok().flatten())
+                                    .is_some_and(|e| e.runtime_mode == "cloud_llm")
                             });
-                            match auto_key {
-                                Some(key) => candidates.push((task, Some(key))),
-                                None => skipped.push(SchedulerSkip {
+                            if emp_cloud && cloud_ready {
+                                candidates.push((
+                                    task,
+                                    Some(crate::config::CLOUD_LLM_TOOL_KEY.to_string()),
+                                ));
+                            } else {
+                                // 数据驱动智能路由：优先按同目录/同标签/全局历史通过率与耗时挑选最优可用 CLI 工具
+                                let auto_key = db.lock().ok().and_then(|conn| {
+                                    crate::advisor::recommend_tool_for_task(
+                                        &conn,
+                                        &ordered_cli_tools,
+                                        task.work_dir.as_deref(),
+                                        &task.tags,
+                                    )
+                                    .map(|rec| rec.tool_key)
+                                });
+                                match auto_key {
+                                    Some(key) => candidates.push((task, Some(key))),
+                                    None if cloud_ready => candidates.push((
+                                        task,
+                                        Some(crate::config::CLOUD_LLM_TOOL_KEY.to_string()),
+                                    )),
+                                    None => skipped.push(SchedulerSkip {
+                                        task_id: task.id.clone(),
+                                        title: task.title.clone(),
+                                        reason: "未分配 AI 工具，且当前无可用 CLI 或云端模型"
+                                            .to_string(),
+                                    }),
+                                }
+                            }
+                        }
+                        Some(ref key) if key == crate::config::CLOUD_LLM_TOOL_KEY => {
+                            if cloud_ready {
+                                candidates.push((task, Some(key.clone())));
+                            } else {
+                                skipped.push(SchedulerSkip {
                                     task_id: task.id.clone(),
                                     title: task.title.clone(),
-                                    reason: "未分配 AI 工具，且当前无可用 CLI 工具".to_string(),
-                                }),
+                                    reason: "任务指定云端大模型直跑，但尚未完成云端模型配置"
+                                        .to_string(),
+                                });
                             }
                         }
                         Some(key) if !cli_tools.contains(&key) => skipped.push(SchedulerSkip {
                             task_id: task.id.clone(),
                             title: task.title.clone(),
-                            reason: format!("工具 {key} 不是 CLI 模式或未在配置中启用"),
+                            reason: format!("工具 {key} 不是 CLI/云端模式或未在配置中启用"),
                         }),
                         Some(key) => candidates.push((task, Some(key))),
                     }

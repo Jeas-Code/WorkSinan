@@ -171,53 +171,88 @@ pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
             ),
         );
     }
-    // 桌面客户端里 Prompt 落在输入框后，附件还需要用户自己找文件；这里把 Prompt
-    // 与附件路径合并成一次剪贴板写入。分开写会让后写的附件路径覆盖 Prompt，
-    // macOS 上曾因此只剩一行图片路径，AI 客户端完全拿不到任务上下文。
+    // 桌面客户端（Electron / Chromium / WebView2）在剪贴板同时包含 CF_HDROP（文件本体）与
+    // CF_UNICODETEXT（纯文本）时，onPaste 会优先消费文件对象并 preventDefault()，导致标题、
+    // 描述与完整 Prompt 全部丢失（图片、PDF、Word 等所有格式附件均会触发）。
+    // 因此派发时剪贴板只写入完整纯文本（Prompt + 附件绝对路径清单），确保首次 Ctrl+V 完整带入；
+    // 如目标客户端无法按路径读取图片/文件，可再点任务卡片「复制附件」单独粘贴文件本体。
     let attachment_paths: Vec<PathBuf> = task
         .attachments
         .iter()
         .map(|item| crate::attachments::absolute_path(workspace_root, item))
         .filter(|path| path.exists())
         .collect();
-    let clipboard_text = clipboard_payload(&vars.prompt, &attachment_paths);
-    let mut attachment_note = String::new();
-    match sink.clipboard_task(&clipboard_text, &attachment_paths) {
-        Ok(()) => {
-            if !attachment_paths.is_empty() {
-                attachment_note = format!(
-                    "，Prompt 与 {} 个附件路径已复制到剪贴板（可直接 Ctrl+V 粘进对话框）",
-                    attachment_paths.len()
-                );
-            }
+    let effective_prompt = if tool.mcp_enabled && tool.mcp_short_prompt {
+        if let Some(run_id) = desktop_run_id {
+            format!(
+                "请使用 WorkSinan MCP 处理任务「{}」（task_id: `{}`，claimToken: `{run_id}`）。\n\
+完整上下文与要求位于：`{}`\n\
+请将最终交付产物与 RESULT.md 写入：`{}`，过程中调用 report_progress 回传进度，完成后调用 complete_task。",
+                task.title, task.id, vars.context_file, vars.output_dir
+            )
+        } else {
+            vars.prompt.clone()
         }
-        Err(_) => {
-            sink.clipboard(&clipboard_text);
-            attachment_note = "，核心 Prompt 与附件路径已复制到剪贴板".to_string();
+    } else {
+        vars.prompt.clone()
+    };
+    let clipboard_text = clipboard_payload(&effective_prompt, &attachment_paths);
+    sink.clipboard(&clipboard_text);
+    let attachment_note = if attachment_paths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "（含 {} 个附件路径；如需直接粘贴图片/文件本体，请点任务卡片「复制附件」）",
+            attachment_paths.len()
+        )
+    };
+    let paste_hint = if tool.auto_paste {
+        if tool.auto_submit {
+            "，将自动激活窗口并粘贴发送"
+        } else {
+            "，将自动激活窗口并粘贴到输入框"
         }
-    }
+    } else {
+        "（可在应用内直接 Ctrl+V / Cmd+V）"
+    };
     append_log(
         log_path,
         &format!(
-            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板{}，后台监听产物目录",
-            tool.name, attachment_note
+            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板{}{}，后台监听产物目录",
+            tool.name, attachment_note, paste_hint
         ),
     );
     sink.log(
         &task.id,
         &format!(
-            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板{}，等待你在应用内生成产物",
-            tool.name, attachment_note
+            "[WorkSinan] 已唤起 {}，核心 Prompt 已复制到剪贴板{}{}，等待应用生成产物",
+            tool.name, attachment_note, paste_hint
         ),
     );
     sink.status(&task.id, "running", DESKTOP_PROGRESS_QUEUED);
     sink.notify(
         "已唤起桌面 AI 工具",
         &format!(
-            "{} 已启动，Prompt 已复制到剪贴板，产物目录 {}",
-            tool.name, vars.output_dir
+            "{} 已启动{}，产物目录 {}",
+            tool.name, paste_hint, vars.output_dir
         ),
     );
+
+    if tool.auto_paste {
+        let delay_ms = tool
+            .auto_paste_delay_ms
+            .unwrap_or(crate::config::DEFAULT_AUTO_PASTE_DELAY_MS)
+            .clamp(300, 15_000);
+        spawn_auto_paste(
+            tool.clone(),
+            pid,
+            delay_ms,
+            tool.auto_submit,
+            task.id.clone(),
+            log_path.to_path_buf(),
+            sink.clone(),
+        );
+    }
 
     spawn_desktop_watcher(
         out_dir.to_path_buf(),
@@ -229,6 +264,195 @@ pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
     );
 
     Ok(())
+}
+
+/// 后台线程等待桌面应用就绪后自动激活窗口并模拟粘贴（可选补回车发送）
+fn spawn_auto_paste(
+    tool: ToolDef,
+    pid: u32,
+    delay_ms: u64,
+    auto_submit: bool,
+    task_id: String,
+    log_path: PathBuf,
+    sink: Arc<dyn EventSink>,
+) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        match perform_auto_paste(&tool, pid, auto_submit) {
+            Ok(()) => {
+                let msg = if auto_submit {
+                    format!("[WorkSinan] 已自动粘贴并发送至 {}", tool.name)
+                } else {
+                    format!(
+                        "[WorkSinan] 已自动粘贴到 {}（请检查后按回车发送）",
+                        tool.name
+                    )
+                };
+                append_log(&log_path, &msg);
+                sink.log(&task_id, &msg);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "[WorkSinan] 自动粘贴未生效（Prompt 仍在剪贴板，可手动 Cmd/Ctrl+V）：{err}"
+                );
+                append_log(&log_path, &msg);
+                sink.log(&task_id, &msg);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn perform_auto_paste(tool: &ToolDef, _pid: u32, auto_submit: bool) -> Result<(), String> {
+    let app_name = find_macos_app(&tool.executable)
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_else(|| tool.name.clone());
+    let escaped_app = app_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let submit_line = if auto_submit {
+        "delay 0.2\nkey code 36"
+    } else {
+        ""
+    };
+    let script = format!(
+        "tell application \"{escaped_app}\" to activate\n\
+         delay 0.3\n\
+         tell application \"System Events\"\n\
+           keystroke \"v\" using command down\n\
+           {submit_line}\n\
+         end tell"
+    );
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("执行 osascript 失败: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.contains("1002") || stderr.contains("assistive") || stderr.contains("辅助功能")
+        {
+            Err("未授予 macOS 辅助功能权限，请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 WorkSinan".to_string())
+        } else if stderr.is_empty() {
+            Err(format!("osascript 返回状态 {}", output.status))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn perform_auto_paste(_tool: &ToolDef, pid: u32, auto_submit: bool) -> Result<(), String> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+    #[repr(C)]
+    union InputUnion {
+        ki: KeybdInput,
+        _pad: [u8; 32],
+    }
+    #[repr(C)]
+    struct Input {
+        r#type: u32,
+        u: InputUnion,
+    }
+
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_V: u16 = 0x56;
+    const VK_RETURN: u16 = 0x0D;
+
+    extern "system" {
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    struct FindCtx {
+        target_pid: u32,
+        found_hwnd: isize,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut FindCtx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == ctx.target_pid {
+            ctx.found_hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let make_key = |vk: u16, up: bool| Input {
+        r#type: INPUT_KEYBOARD,
+        u: InputUnion {
+            ki: KeybdInput {
+                w_vk: vk,
+                w_scan: 0,
+                dw_flags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dw_extra_info: 0,
+            },
+        },
+    };
+
+    unsafe {
+        if pid > 0 {
+            let mut ctx = FindCtx {
+                target_pid: pid,
+                found_hwnd: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut FindCtx) as isize);
+            if ctx.found_hwnd != 0 {
+                SetForegroundWindow(ctx.found_hwnd);
+                std::thread::sleep(Duration::from_millis(180));
+            }
+        }
+        let paste_inputs = [
+            make_key(VK_CONTROL, false),
+            make_key(VK_V, false),
+            make_key(VK_V, true),
+            make_key(VK_CONTROL, true),
+        ];
+        let sent = SendInput(
+            paste_inputs.len() as u32,
+            paste_inputs.as_ptr(),
+            std::mem::size_of::<Input>() as i32,
+        );
+        if sent == 0 {
+            return Err("Windows SendInput 注入按键失败（可能受 UIPI 权限限制）".to_string());
+        }
+        if auto_submit {
+            std::thread::sleep(Duration::from_millis(220));
+            let enter_inputs = [make_key(VK_RETURN, false), make_key(VK_RETURN, true)];
+            let _ = SendInput(
+                enter_inputs.len() as u32,
+                enter_inputs.as_ptr(),
+                std::mem::size_of::<Input>() as i32,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn perform_auto_paste(_tool: &ToolDef, _pid: u32, _auto_submit: bool) -> Result<(), String> {
+    Err("当前操作系统暂不支持自动模拟粘贴".to_string())
 }
 
 /// 监听桌面产物目录：检测到产物即推进进度；超时只退出监听，不释放占位。

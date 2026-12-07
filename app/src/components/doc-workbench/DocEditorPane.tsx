@@ -12,6 +12,7 @@ import {
   Loader2,
   Pencil,
   Save,
+  ScanText,
   Sparkles,
   SquareArrowOutUpRight,
   Tag,
@@ -41,6 +42,8 @@ interface DocEditorPaneProps {
   onExtractTodos: () => void;
   distilling?: boolean;
   onDistillMeeting?: () => void;
+  ocring?: boolean;
+  onOcrDoc?: () => void;
   onSave: () => void;
   onRename: () => void;
   onEditTags: () => void;
@@ -65,6 +68,8 @@ export function DocEditorPane({
   onExtractTodos,
   distilling,
   onDistillMeeting,
+  ocring,
+  onOcrDoc,
   onSave,
   onRename,
   onEditTags,
@@ -174,6 +179,20 @@ export function DocEditorPane({
                 <ListChecks size={13} />
               )}
               提取待办
+            </SecondaryButton>
+          ) : null}
+          {onOcrDoc && content.includes("worksinan-asset://") ? (
+            <SecondaryButton
+              onClick={onOcrDoc}
+              disabled={ocring}
+              title="使用本地 Tesseract 或云端视觉模型识别图片/扫描件中的文字并写入全文检索"
+            >
+              {ocring ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <ScanText size={13} className="text-emerald-600" />
+              )}
+              OCR 识字
             </SecondaryButton>
           ) : null}
           <div className="flex items-center rounded-lg border border-slate-200 p-0.5">

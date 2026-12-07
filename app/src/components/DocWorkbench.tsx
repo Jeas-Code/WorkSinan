@@ -107,6 +107,7 @@ export default function DocWorkbench({
   const [todoSubmitting, setTodoSubmitting] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [distilling, setDistilling] = useState(false);
+  const [ocring, setOcring] = useState(false);
   const [distillResult, setDistillResult] = useState<MeetingDistillResult | null>(null);
   const [showDistill, setShowDistill] = useState(false);
   const [importing, setImporting] = useState<"" | "files" | "dir">("");
@@ -602,6 +603,30 @@ export default function DocWorkbench({
     }
   };
 
+  const handleOcrDoc = async () => {
+    if (!selected) return;
+    setOcring(true);
+    try {
+      if (dirty) {
+        await save();
+      }
+      const updated = await api.ocrWorkspaceDoc(selected.relPath);
+      const text = await api.readDocumentContent(updated.relPath);
+      upsertDocInCache(docType, updated, text);
+      setContent(text);
+      setOriginal(text);
+      setSelected(updated);
+      setDocs((prev) =>
+        prev.map((doc) => (doc.relPath === updated.relPath ? updated : doc)),
+      );
+      notify("OCR 识别完成，正文已写入并同步全文检索", "success");
+    } catch (error) {
+      notify(`OCR 识别失败：${errText(error)}`, "error");
+    } finally {
+      setOcring(false);
+    }
+  };
+
   const handleInsertDistillSummary = (markdownBlock: string) => {
     const trimmed = content.trimStart();
     if (trimmed.startsWith("---\n")) {
@@ -776,6 +801,8 @@ export default function DocWorkbench({
             onExtractTodos={() => void extractTodos()}
             distilling={distilling}
             onDistillMeeting={enableTodoExtract ? () => void handleDistillMeeting() : undefined}
+            ocring={ocring}
+            onOcrDoc={() => void handleOcrDoc()}
             onSave={() => void save()}
             notify={notify}
             onRename={() => setShowRename(true)}

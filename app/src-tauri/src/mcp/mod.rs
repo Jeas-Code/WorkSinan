@@ -110,6 +110,10 @@ pub async fn serve_with_ready<F>(
             "/webhook/task",
             post(handle_webhook_task).options(handle_options),
         )
+        .route(
+            "/webhook/task/reply",
+            post(handle_webhook_task_reply).options(handle_options),
+        )
         .route("/health", get(handle_health))
         .with_state(shared);
 
@@ -516,6 +520,147 @@ async fn handle_webhook_task(
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
     }
     resp
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebhookTaskReplyPayload {
+    #[serde(alias = "task_id")]
+    task_id: String,
+    action: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+async fn handle_webhook_task_reply(
+    State(state): State<Arc<McpShared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin = match origin_guard(&headers) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let origin_ref = origin.as_deref();
+
+    let expected_token = state
+        .cfg
+        .read()
+        .ok()
+        .and_then(|b| b.tools.mcp_server.webhook_token.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(expected) = expected_token else {
+        return json_response(
+            json!({ "error": "Webhook 尚未启用，请先在设置页生成 webhook_token" }),
+            origin_ref,
+        );
+    };
+
+    let provided = extract_webhook_token(&headers).unwrap_or_default();
+    if !constant_time_eq(&expected, provided) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Webhook Token 鉴权失败" })),
+        )
+            .into_response();
+    }
+
+    let payload: WebhookTaskReplyPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("JSON 请求体解析失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let task_id = payload.task_id.trim().to_string();
+    if task_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "taskId 不能为空" })),
+        )
+            .into_response();
+    }
+    let action = payload.action.trim().to_ascii_lowercase();
+    let note = payload.message.unwrap_or_default().trim().to_string();
+
+    let (title, new_status) = {
+        let Ok(conn) = state.db.lock() else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "数据库不可用" })),
+            )
+                .into_response();
+        };
+        let Ok(Some(task)) = db::get_task(&conn, &task_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("任务不存在: {task_id}") })),
+            )
+                .into_response();
+        };
+        let res = match action.as_str() {
+            "clarify" => {
+                if note.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "clarify 动作必须提供 message" })),
+                    )
+                        .into_response();
+                }
+                db::answer_task_clarification(&conn, &task_id, &note).map(|()| "todo")
+            }
+            "approve" => {
+                let text = if note.is_empty() {
+                    "远程审核通过"
+                } else {
+                    &note
+                };
+                db::apply_review(&conn, &task_id, true, text).map(|()| "done")
+            }
+            "reject" => {
+                let text = if note.is_empty() {
+                    "远程打回重做"
+                } else {
+                    &note
+                };
+                db::apply_review(&conn, &task_id, false, text).map(|()| "todo")
+            }
+            other => {
+                let msg = format!("不支持的 action: {other}（可选 clarify / approve / reject）");
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+        };
+        if let Err(e) = res {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+        (task.title, res.unwrap_or("todo"))
+    };
+
+    let progress = if new_status == "done" { 100 } else { 0 };
+    state.sink.status(&task_id, new_status, progress);
+    state.sink.notify(
+        "收到远程回复",
+        &format!("任务「{title}」已执行远程操作：{action}"),
+    );
+
+    json_response(
+        json!({
+            "ok": true,
+            "taskId": task_id,
+            "action": action,
+            "status": new_status
+        }),
+        origin_ref,
+    )
 }
 
 #[cfg(test)]

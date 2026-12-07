@@ -5,6 +5,7 @@ pub mod cloud_llm;
 pub mod commands;
 pub mod config;
 pub mod db;
+pub mod im_push;
 pub mod import;
 pub mod logging;
 pub mod mcp;
@@ -14,9 +15,9 @@ pub mod scheduler;
 pub mod task_io;
 pub mod watch_folders;
 pub mod workspace;
+pub mod workspace_sync;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -61,6 +62,19 @@ impl EventSink for AppSink {
             .title(title)
             .body(body)
             .show();
+        let im_cfg_opt = self
+            .app
+            .try_state::<AppState>()
+            .and_then(|st| st.config.read().ok().map(|b| b.tools.im_push.clone()));
+        if let Some(im_cfg) = im_cfg_opt {
+            if im_push::should_push_notification(&im_cfg, title) {
+                let t = title.to_string();
+                let b = body.to_string();
+                tauri::async_runtime::spawn(async move {
+                    let _ = im_push::send_im_push(&im_cfg, &t, &b).await;
+                });
+            }
+        }
     }
 
     fn output_changed(&self, task_id: &str) {
@@ -78,25 +92,6 @@ impl EventSink for AppSink {
     fn clipboard(&self, text: &str) {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         let _ = self.app.clipboard().write_text(text);
-    }
-
-    fn clipboard_task(&self, text: &str, files: &[PathBuf]) -> Result<(), String> {
-        if files.is_empty() {
-            self.clipboard(text);
-            return Ok(());
-        }
-        // Windows 下同一次写入 CF_HDROP（文件本体）与 CF_UNICODETEXT（Prompt + 路径）；
-        // 其它系统不支持文件对象，退化为写入合并后的文本，保证 Prompt 不被覆盖。
-        match attachments::copy_files_to_clipboard(files, Some(text)) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                use tauri_plugin_clipboard_manager::ClipboardExt;
-                self.app
-                    .clipboard()
-                    .write_text(text)
-                    .map_err(|e| format!("{err}；写入文本也失败: {e}"))
-            }
-        }
     }
 }
 
@@ -413,6 +408,14 @@ pub fn run() {
             commands::system::get_tools_yaml,
             commands::system::save_tools_yaml_text,
             commands::system::update_scheduler_settings,
+            commands::system::update_desktop_tool_automation,
+            commands::system::save_im_push_config,
+            commands::system::test_im_push,
+            commands::system::get_workspace_sync_status,
+            commands::system::run_workspace_git_sync,
+            commands::system::export_workspace_snapshot,
+            commands::system::import_workspace_snapshot,
+            commands::docs::ocr_workspace_doc,
             commands::system::set_workspace,
             commands::system::get_autostart_enabled,
             commands::system::set_autostart_enabled,

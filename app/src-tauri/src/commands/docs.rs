@@ -758,3 +758,121 @@ pub fn save_doc_pasted_asset(
     };
     Ok(snippet)
 }
+
+fn extract_first_asset_rel(markdown: &str) -> Option<String> {
+    let marker = "worksinan-asset://";
+    let start = markdown.find(marker)? + marker.len();
+    let rest = &markdown[start..];
+    let end = rest
+        .find(['>', ')', '"', '\'', '\n', '\r'])
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim();
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
+fn upsert_ocr_section(markdown: &str, ocr_text: &str) -> String {
+    let heading = "## OCR 识别正文";
+    let section = format!("{heading}\n\n{}\n", ocr_text.trim());
+    for marker in [heading, "## 图片文字识别（OCR）", "## 扫描件 OCR 识别正文"] {
+        if let Some(pos) = markdown.find(marker) {
+            let prefix = markdown[..pos].trim_end();
+            return format!("{prefix}\n\n{section}");
+        }
+    }
+    format!("{}\n\n{section}", markdown.trim_end())
+}
+
+/// 对知识库 / 会议文档内挂载的图片或扫描件 PDF 执行 OCR 文字识别并回写进 Markdown 与 FTS5 索引
+#[tauri::command]
+pub async fn ocr_workspace_doc(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<Document, String> {
+    let root = task_root(&state)?;
+    let (raw_md, title) = {
+        let root_read = root.clone();
+        let rel_read = rel_path.clone();
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let md = workspace::read_document(&root_read, &rel_read)?;
+            let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+            let title = db::get_document_by_rel(&conn, &rel_read)?
+                .map(|d| d.title)
+                .unwrap_or_else(|| rel_read.clone());
+            Ok::<(String, String), String>((md, title))
+        })
+        .await
+        .map_err(|e| format!("读取文档失败: {e}"))??
+    };
+
+    let asset_rel = extract_first_asset_rel(&raw_md)
+        .ok_or_else(|| "当前文档未关联图片或扫描件 PDF 资源（worksinan-asset://）".to_string())?;
+    let (_, abs) = resolve_safe_asset_path(&root, &asset_rel)?;
+    let ext = abs
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let (kind, mime) = classify_asset(&ext);
+
+    let ocr_text = if kind == "image" {
+        let abs_clone = abs.clone();
+        let local = tokio::task::spawn_blocking(move || import::ocr::ocr_image_local(&abs_clone))
+            .await
+            .ok()
+            .flatten();
+        if let Some(text) = local {
+            text
+        } else {
+            let bytes = fs::read(&abs).map_err(|e| format!("读取图片失败: {e}"))?;
+            if bytes.len() > attachments::MAX_IMAGE_PREVIEW_BYTES as usize {
+                return Err("图片超过 12 MB，暂不支持直接发送至云端视觉模型".to_string());
+            }
+            let data_url = format!("data:{mime};base64,{}", attachments::base64_encode(&bytes));
+            let cloud_cfg = crate::cloud_llm::load_config(&root);
+            import::ocr::ocr_image_with_cloud(&cloud_cfg, &data_url, &title).await?
+        }
+    } else if kind == "pdf" {
+        let abs_clone = abs.clone();
+        let local = tokio::task::spawn_blocking(move || import::ocr::ocr_pdf_local(&abs_clone))
+            .await
+            .ok()
+            .flatten();
+        local.ok_or_else(|| {
+            "未检测到本地 pdftoppm / tesseract，无法直接对 PDF 离线 OCR；可将关键页截图后粘贴到文档再用云端视觉识字".to_string()
+        })?
+    } else {
+        return Err(format!("暂不支持对 .{ext} 类型资源执行 OCR"));
+    };
+
+    let updated_md = upsert_ocr_section(&raw_md, &ocr_text);
+    let db = state.db.clone();
+    let root_save = root.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        if let Ok(previous) = workspace::read_document(&root_save, &rel_path) {
+            if previous != updated_md {
+                let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+                if let Some(existing) = db::get_document_by_rel(&conn, &rel_path)? {
+                    let _ = db::record_document_version(&conn, &existing.id, &rel_path, &previous);
+                }
+            }
+        }
+        workspace::save_document(&root_save, &rel_path, &updated_md)?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        workspace::sync_specific_documents(&conn, &root_save, std::slice::from_ref(&rel_path))?;
+        db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "文档索引更新失败".to_string())
+    })
+    .await
+    .map_err(|e| format!("保存 OCR 结果失败: {e}"))??;
+
+    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
+    let _ = app.emit(
+        "documents-changed",
+        json!({ "reason": "ocr", "docType": doc.doc_type, "relPath": doc.rel_path }),
+    );
+    Ok(doc)
+}

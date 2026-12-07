@@ -30,7 +30,10 @@ import { SchedulerSection } from "./settings/SchedulerSection";
 import { TriggersSection } from "./settings/TriggersSection";
 import { McpSection } from "./settings/McpSection";
 import { CloudLlmSection } from "./settings/CloudLlmSection";
+import { DesktopAutomationSection } from "./settings/DesktopAutomationSection";
+import { ImPushSection } from "./settings/ImPushSection";
 import { WatchFoldersSection } from "./settings/WatchFoldersSection";
+import { WorkspaceSyncSection } from "./settings/WorkspaceSyncSection";
 
 interface Props {
   bootstrap: Bootstrap;
@@ -194,6 +197,11 @@ export default function SettingsView({
 
           <WatchFoldersSection notify={notify} />
 
+          <WorkspaceSyncSection
+            refreshBootstrap={refreshBootstrap}
+            notify={notify}
+          />
+
           <TrashSection notify={notify} />
 
           <SectionCard
@@ -221,6 +229,18 @@ export default function SettingsView({
           </SectionCard>
 
           <CloudLlmSection notify={notify} />
+
+          <DesktopAutomationSection
+            bootstrap={bootstrap}
+            refreshBootstrap={refreshBootstrap}
+            notify={notify}
+          />
+
+          <ImPushSection
+            bootstrap={bootstrap}
+            refreshBootstrap={refreshBootstrap}
+            notify={notify}
+          />
 
           <SchedulerSection
             bootstrap={bootstrap}

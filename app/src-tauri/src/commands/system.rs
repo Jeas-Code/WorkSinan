@@ -197,6 +197,36 @@ pub fn update_scheduler_settings(
 }
 
 #[tauri::command]
+pub fn update_desktop_tool_automation(
+    state: State<'_, AppState>,
+    tool_key: String,
+    auto_paste: bool,
+    auto_submit: bool,
+    auto_paste_delay_ms: u64,
+    mcp_short_prompt: bool,
+) -> Result<BootstrapDto, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let bundle = config::update_desktop_tool_automation(
+        &root,
+        &tool_key,
+        auto_paste,
+        auto_submit,
+        auto_paste_delay_ms,
+        mcp_short_prompt,
+    )?;
+    {
+        let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
+        *guard = bundle;
+    }
+    build_bootstrap(&state)
+}
+
+#[tauri::command]
 pub async fn set_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -499,4 +529,165 @@ pub fn write_mcp_config_file(state: State<'_, AppState>, path: String) -> Result
     let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     fs::write(&target, text).map_err(|e| format!("写入配置失败: {e}"))?;
     Ok(target.to_string_lossy().to_string())
+}
+
+// ------------------------------------------------------------------ 命令：外部 IM 推送
+
+#[tauri::command]
+pub fn save_im_push_config(
+    state: State<'_, AppState>,
+    im_push: config::ImPushConfig,
+) -> Result<BootstrapDto, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let bundle = config::update_im_push(&root, &im_push)?;
+    {
+        let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
+        *guard = bundle;
+    }
+    build_bootstrap(&state)
+}
+
+#[tauri::command]
+pub async fn test_im_push(
+    state: State<'_, AppState>,
+    im_push: Option<config::ImPushConfig>,
+) -> Result<(), String> {
+    let cfg = match im_push {
+        Some(c) => c,
+        None => state
+            .config
+            .read()
+            .map_err(|_| "读取配置失败".to_string())?
+            .tools
+            .im_push
+            .clone(),
+    };
+    crate::im_push::send_im_push(
+        &cfg,
+        "连通性测试",
+        "这是一条来自 WorkSinan 司南的测试推送，说明外部 IM 机器人已配置成功。",
+    )
+    .await
+}
+
+// ------------------------------------------------------------------ 命令：双机同步与快照
+
+#[tauri::command]
+pub async fn get_workspace_sync_status(
+    state: State<'_, AppState>,
+) -> Result<crate::workspace_sync::GitSyncStatus, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    tokio::task::spawn_blocking(move || crate::workspace_sync::get_git_sync_status(&root))
+        .await
+        .map_err(|e| format!("读取同步状态失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn run_workspace_git_sync(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remote_url: Option<String>,
+    commit_message: Option<String>,
+) -> Result<crate::workspace_sync::GitSyncResult, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let root_clone = root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::workspace_sync::run_git_sync(
+            &root_clone,
+            remote_url.as_deref(),
+            commit_message.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("执行 Git 同步失败: {e}"))??;
+
+    if res.pulled {
+        let db = state.db.clone();
+        let root_sync = root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = db.lock() {
+                let _ = workspace::sync_documents_force(&conn, &root_sync);
+            }
+        })
+        .await;
+        let _ = app.emit("documents-changed", json!({ "reason": "git-sync" }));
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn export_workspace_snapshot(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<crate::workspace_sync::SnapshotExportResult, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let dest = PathBuf::from(dest_path.trim());
+    if dest.as_os_str().is_empty() {
+        return Err("导出文件路径不能为空".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        crate::workspace_sync::export_workspace_snapshot(&root, &dest)
+    })
+    .await
+    .map_err(|e| format!("导出工作区快照失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn import_workspace_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    src_path: String,
+) -> Result<crate::workspace_sync::SnapshotImportResult, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let src = PathBuf::from(src_path.trim());
+    if src.as_os_str().is_empty() {
+        return Err("快照文件路径不能为空".to_string());
+    }
+    let root_imp = root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::workspace_sync::import_workspace_snapshot(&root_imp, &src)
+    })
+    .await
+    .map_err(|e| format!("导入工作区快照失败: {e}"))??;
+
+    if let Ok(bundle) = config::load_config(&root) {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = bundle;
+        }
+    }
+    let db = state.db.clone();
+    let root_sync = root.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(conn) = db.lock() {
+            let _ = workspace::sync_documents_force(&conn, &root_sync);
+        }
+    })
+    .await;
+    let _ = app.emit("documents-changed", json!({ "reason": "snapshot-import" }));
+    Ok(res)
 }

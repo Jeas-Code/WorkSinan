@@ -22,6 +22,11 @@ pub struct QuotaRule {
     pub warn_threshold: f64,
 }
 
+/// 内置云端大模型直跑虚拟工具标识（无需在 tools.yaml 中手写）
+pub const CLOUD_LLM_TOOL_KEY: &str = "cloud_llm";
+/// 桌面端自动粘贴默认等待时长（毫秒）
+pub const DEFAULT_AUTO_PASTE_DELAY_MS: u64 = 1800;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
     pub name: String,
@@ -35,6 +40,18 @@ pub struct ToolDef {
     pub quota: Option<QuotaRule>,
     #[serde(default)]
     pub mcp_enabled: bool,
+    /// 桌面客户端唤起后是否自动激活窗口并模拟粘贴（Cmd+V / Ctrl+V）
+    #[serde(default)]
+    pub auto_paste: bool,
+    /// 自动粘贴后是否自动按回车发送（默认关闭，需显式开启）
+    #[serde(default)]
+    pub auto_submit: bool,
+    /// 唤起桌面客户端后等待窗口就绪再粘贴的延迟（毫秒，默认 1800）
+    #[serde(default)]
+    pub auto_paste_delay_ms: Option<u64>,
+    /// 对支持 MCP 的桌面工具，剪贴板仅写入精简 MCP 领取口令而非完整长 Prompt
+    #[serde(default)]
+    pub mcp_short_prompt: bool,
     /// 用量输出格式：json（仅结构化 JSON）/ text（仅文本正则）；留空表示自动识别
     #[serde(default)]
     pub usage_format: Option<String>,
@@ -125,6 +142,43 @@ impl Default for McpServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImPushConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_im_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub notify_on_clarification: bool,
+    #[serde(default = "default_enabled")]
+    pub notify_on_waiting_review: bool,
+    #[serde(default)]
+    pub notify_on_failed: bool,
+}
+
+fn default_im_provider() -> String {
+    "feishu".to_string()
+}
+
+impl Default for ImPushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_im_provider(),
+            webhook_url: String::new(),
+            secret: None,
+            notify_on_clarification: true,
+            notify_on_waiting_review: true,
+            notify_on_failed: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsConfig {
     #[serde(default)]
@@ -133,6 +187,8 @@ pub struct ToolsConfig {
     pub scheduler: SchedulerConfig,
     #[serde(default)]
     pub mcp_server: McpServerConfig,
+    #[serde(default)]
+    pub im_push: ImPushConfig,
     #[serde(default)]
     pub tools: HashMap<String, ToolDef>,
 }
@@ -291,6 +347,7 @@ tools:
     args_template: ["app", "{{work_dir}}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
+    auto_paste: true
   antigravity_desktop:
     name: "Antigravity IDE"
     mode: "desktop"
@@ -298,6 +355,7 @@ tools:
     args_template: ["{{work_dir}}"]
     context_file: "GEMINI.md"
     mcp_enabled: true
+    auto_paste: true
   claude_desktop:
     name: "Claude Desktop"
     mode: "desktop"
@@ -305,6 +363,7 @@ tools:
     args_template: []
     context_file: "CLAUDE.md"
     mcp_enabled: true
+    auto_paste: true
   gemini_desktop:
     name: "Gemini Desktop"
     mode: "desktop"
@@ -312,6 +371,7 @@ tools:
     args_template: []
     context_file: "GEMINI.md"
     mcp_enabled: true
+    auto_paste: true
   workbuddy_desktop:
     name: "WorkBuddy"
     mode: "desktop"
@@ -319,6 +379,7 @@ tools:
     args_template: []
     context_file: "AGENTS.md"
     mcp_enabled: true
+    auto_paste: true
   trae_cn_desktop:
     name: "TRAE CN"
     mode: "desktop"
@@ -326,6 +387,7 @@ tools:
     args_template: ["{{work_dir}}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
+    auto_paste: true
   cursor_desktop:
     name: "Cursor"
     mode: "desktop"
@@ -333,6 +395,7 @@ tools:
     args_template: ["{{work_dir}}"]
     context_file: "AGENTS.md"
     mcp_enabled: true
+    auto_paste: true
 "#
     )
 }
@@ -462,6 +525,13 @@ pub fn validate_tools_config(cfg: &ToolsConfig) -> Result<(), String> {
             if (1..30).contains(&timeout) {
                 errors.push(format!(
                     "{path}.timeout_seconds: 超时时间不能小于 30 秒（0 表示不限）"
+                ));
+            }
+        }
+        if let Some(delay) = tool.auto_paste_delay_ms {
+            if !(300..=15_000).contains(&delay) {
+                errors.push(format!(
+                    "{path}.auto_paste_delay_ms: 自动粘贴延迟必须在 300 到 15000 毫秒之间"
                 ));
             }
         }
@@ -604,6 +674,59 @@ pub fn update_scheduler(
     load_config(root)
 }
 
+/// 更新指定桌面 AI 工具的自动粘贴与 MCP 精简口令配置并写回 tools.yaml
+pub fn update_desktop_tool_automation(
+    root: &Path,
+    tool_key: &str,
+    auto_paste: bool,
+    auto_submit: bool,
+    auto_paste_delay_ms: u64,
+    mcp_short_prompt: bool,
+) -> Result<ConfigBundle, String> {
+    let delay = auto_paste_delay_ms.clamp(300, 15_000);
+    let path = root.join("config").join("tools.yaml");
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取 tools.yaml 失败: {e}"))?;
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&raw).map_err(|e| format!("解析 tools.yaml 失败: {e}"))?;
+    let tools_key = serde_yaml::Value::String("tools".into());
+    let target_key = serde_yaml::Value::String(tool_key.trim().into());
+    let updated = if let serde_yaml::Value::Mapping(map) = &mut value {
+        if let Some(serde_yaml::Value::Mapping(tools_map)) = map.get_mut(&tools_key) {
+            if let Some(serde_yaml::Value::Mapping(tool_map)) = tools_map.get_mut(&target_key) {
+                tool_map.insert(
+                    serde_yaml::Value::String("auto_paste".into()),
+                    serde_yaml::Value::Bool(auto_paste),
+                );
+                tool_map.insert(
+                    serde_yaml::Value::String("auto_submit".into()),
+                    serde_yaml::Value::Bool(auto_submit),
+                );
+                tool_map.insert(
+                    serde_yaml::Value::String("auto_paste_delay_ms".into()),
+                    serde_yaml::Value::Number(serde_yaml::Number::from(delay)),
+                );
+                tool_map.insert(
+                    serde_yaml::Value::String("mcp_short_prompt".into()),
+                    serde_yaml::Value::Bool(mcp_short_prompt),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !updated {
+        return Err(format!("工具配置不存在: {tool_key}"));
+    }
+    let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;
+    load_config(root)
+}
+
 /// 更新或清空 mcp_server.webhook_token 并写回 tools.yaml
 pub fn update_webhook_token(root: &Path, token: Option<&str>) -> Result<ConfigBundle, String> {
     let path = root.join("config").join("tools.yaml");
@@ -626,6 +749,22 @@ pub fn update_webhook_token(root: &Path, token: Option<&str>) -> Result<ConfigBu
             }
         }
         map.insert(key, serde_yaml::Value::Mapping(mcp));
+    }
+    let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;
+    load_config(root)
+}
+
+/// 更新外部 IM 双向触达配置（飞书 / 企微 / 钉钉）并写回 tools.yaml
+pub fn update_im_push(root: &Path, im: &ImPushConfig) -> Result<ConfigBundle, String> {
+    let path = root.join("config").join("tools.yaml");
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取 tools.yaml 失败: {e}"))?;
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&raw).map_err(|e| format!("解析 tools.yaml 失败: {e}"))?;
+    if let serde_yaml::Value::Mapping(map) = &mut value {
+        let key = serde_yaml::Value::String("im_push".into());
+        let serialized = serde_yaml::to_value(im).map_err(|e| e.to_string())?;
+        map.insert(key, serialized);
     }
     let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;

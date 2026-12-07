@@ -1,4 +1,5 @@
 mod artifacts;
+mod cloud;
 mod context;
 mod desktop;
 mod process;
@@ -50,12 +51,6 @@ pub trait EventSink: Send + Sync {
     fn chat_message_created(&self, _message: &db::ChatMessage) {}
     fn chat_message_updated(&self, _message: &db::ChatMessage) {}
     fn clipboard(&self, _text: &str) {}
-    /// 一次性把 Prompt 文本与附件真实文件写入剪贴板。
-    ///
-    /// 必须原子写入：先写 Prompt、再写附件会把 Prompt 覆盖成只剩路径。
-    fn clipboard_task(&self, _text: &str, _files: &[PathBuf]) -> Result<(), String> {
-        Err("当前环境不支持复制文件".to_string())
-    }
 }
 
 /// 统计当前运行中的真实任务数量（排除 `chat:` 前缀的群聊回复占位），
@@ -119,6 +114,7 @@ pub fn work_dir_busy_by(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
     Cli,
+    Cloud,
     Desktop,
     Mcp,
 }
@@ -260,57 +256,101 @@ pub async fn dispatch(
         }
     }
 
-    let (task, tool_key, tool, fallback_notice) = {
+    let (task, employee, tool_key, tool, fallback_notice, cloud_cfg_opt) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
         let task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        let employee = task
+            .employee_id
+            .as_deref()
+            .and_then(|eid| db::get_employee(&conn, eid).ok().flatten());
+        let emp_cloud = employee
+            .as_ref()
+            .is_some_and(|e| e.runtime_mode == "cloud_llm");
         let key = tool_key_override
             .or_else(|| task.assigned_tool.clone())
+            .or_else(|| emp_cloud.then(|| crate::config::CLOUD_LLM_TOOL_KEY.to_string()))
             .ok_or_else(|| "请先为任务选择 AI 工具".to_string())?;
-        let mut selected_key = key;
-        let mut selected_tool = bundle
-            .tools
-            .tools
-            .get(&selected_key)
-            .cloned()
-            .ok_or_else(|| format!("工具配置不存在: {selected_key}"))?;
-        let mut fallback_notice: Option<String> = None;
-        let check = db::evaluate_quota(&conn, &selected_key, &selected_tool)?;
-        if check.level == "exceeded" {
-            let mut switched = false;
-            for fb_key in &selected_tool.fallback_tools {
-                let Some(fb_tool) = bundle.tools.tools.get(fb_key) else {
-                    continue;
-                };
-                if fb_tool.mode != "cli" {
-                    continue;
-                }
-                if let Ok(fb_check) = db::evaluate_quota(&conn, fb_key, fb_tool) {
-                    if fb_check.level != "exceeded" {
-                        fallback_notice = Some(format!(
-                            "{} 额度已超限（{}），已自动降级切换为 {}",
-                            selected_tool.name, check.message, fb_tool.name
-                        ));
-                        selected_key = fb_key.clone();
-                        selected_tool = fb_tool.clone();
-                        switched = true;
-                        break;
+
+        if key == crate::config::CLOUD_LLM_TOOL_KEY {
+            let cloud_cfg = crate::cloud_llm::load_config(&workspace_root);
+            if !cloud_cfg.is_chat_ready() {
+                return Err(
+                    "尚未配置云端大模型，请先前往「系统设置 → 云端大模型」配置服务地址、模型与密钥"
+                        .to_string(),
+                );
+            }
+            let virtual_tool = ToolDef {
+                name: format!("云端大模型 ({})", cloud_cfg.model),
+                mode: "cloud".to_string(),
+                executable: cloud_cfg.model.clone(),
+                args_template: Vec::new(),
+                context_file: Some("AGENTS.md".to_string()),
+                quota: None,
+                mcp_enabled: false,
+                auto_paste: false,
+                auto_submit: false,
+                auto_paste_delay_ms: None,
+                mcp_short_prompt: false,
+                usage_format: None,
+                usage_aggregate: None,
+                fallback_tools: Vec::new(),
+                timeout_seconds: None,
+            };
+            (task, employee, key, virtual_tool, None, Some(cloud_cfg))
+        } else {
+            let mut selected_key = key;
+            let mut selected_tool = bundle
+                .tools
+                .tools
+                .get(&selected_key)
+                .cloned()
+                .ok_or_else(|| format!("工具配置不存在: {selected_key}"))?;
+            let mut fallback_notice: Option<String> = None;
+            let check = db::evaluate_quota(&conn, &selected_key, &selected_tool)?;
+            if check.level == "exceeded" {
+                let mut switched = false;
+                for fb_key in &selected_tool.fallback_tools {
+                    let Some(fb_tool) = bundle.tools.tools.get(fb_key) else {
+                        continue;
+                    };
+                    if fb_tool.mode != "cli" {
+                        continue;
+                    }
+                    if let Ok(fb_check) = db::evaluate_quota(&conn, fb_key, fb_tool) {
+                        if fb_check.level != "exceeded" {
+                            fallback_notice = Some(format!(
+                                "{} 额度已超限（{}），已自动降级切换为 {}",
+                                selected_tool.name, check.message, fb_tool.name
+                            ));
+                            selected_key = fb_key.clone();
+                            selected_tool = fb_tool.clone();
+                            switched = true;
+                            break;
+                        }
                     }
                 }
+                if !switched {
+                    return Err(format!(
+                        "{} 额度已超限（{}），且无可用降级工具，请更换工具或重置统计",
+                        selected_tool.name, check.message
+                    ));
+                }
             }
-            if !switched {
+            if selected_tool.mode != "cli" && selected_tool.mode != "desktop" {
                 return Err(format!(
-                    "{} 额度已超限（{}），且无可用降级工具，请更换工具或重置统计",
-                    selected_tool.name, check.message
+                    "工具 {} 的 mode 配置无效: {}",
+                    selected_tool.name, selected_tool.mode
                 ));
             }
+            (
+                task,
+                employee,
+                selected_key,
+                selected_tool,
+                fallback_notice,
+                None,
+            )
         }
-        if selected_tool.mode != "cli" && selected_tool.mode != "desktop" {
-            return Err(format!(
-                "工具 {} 的 mode 配置无效: {}",
-                selected_tool.name, selected_tool.mode
-            ));
-        }
-        (task, selected_key, selected_tool, fallback_notice)
     };
 
     if tool.mode == "cli" {
@@ -410,6 +450,23 @@ pub async fn dispatch(
         sink.notify("工具额度自动降级", &notice);
     }
     sink.status(&task_id, "running", 5);
+
+    if let Some(cloud_cfg) = cloud_cfg_opt {
+        return cloud::launch_cloud(cloud::CloudLaunchCtx {
+            task,
+            employee,
+            cloud_cfg,
+            workspace_root,
+            out_dir,
+            run_dir,
+            context_path,
+            log_path,
+            db_handle,
+            cfg_handle: cfg_handle.clone(),
+            running,
+            sink,
+        });
+    }
 
     if tool.mode == "desktop" {
         return launch_desktop(DesktopLaunchCtx {
@@ -1093,6 +1150,18 @@ pub fn abort_task(
     };
 
     cancel.send_replace(true);
+
+    if kind == RunKind::Cloud {
+        if let Ok(conn) = db_handle.lock() {
+            let progress = db::get_task(&conn, task_id)
+                .ok()
+                .flatten()
+                .map(|t| t.progress)
+                .unwrap_or(0);
+            let _ = db::set_task_status(&conn, task_id, "failed", Some(progress));
+        }
+        return Ok(());
+    }
 
     if kind != RunKind::Cli {
         release_desktop_slot(db_handle, task_id, running, None);

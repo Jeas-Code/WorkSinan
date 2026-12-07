@@ -67,7 +67,8 @@ export function TaskFormModal({
   onSaved,
 }: TaskFormModalProps) {
   const confirm = useConfirm();
-  const defaultTool = bootstrap.tools.find((tool) => tool.mode === "cli")?.key ?? "";
+  const defaultTool =
+    bootstrap.tools.find((tool) => tool.mode === "cli" || tool.mode === "cloud")?.key ?? "";
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [workDir, setWorkDir] = useState("");
@@ -214,11 +215,14 @@ export function TaskFormModal({
     }
   };
 
-  /** 直接在描述框里 Ctrl+V：截图、复制的图片、复制的文件都会落到附件里 */
+  /** 直接在描述框里 Ctrl+V：截图、复制的图片、复制的文件都会落到附件里；若同时带有纯文本则保留文本粘贴 */
   const handleDescriptionPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
     const files = Array.from(event.clipboardData?.files ?? []);
     if (files.length === 0) return;
-    event.preventDefault();
+    const plainText = event.clipboardData?.getData("text/plain") ?? "";
+    if (!plainText.trim()) {
+      event.preventDefault();
+    }
     void addBrowserFiles(files);
   };
 
@@ -538,7 +542,12 @@ export function TaskFormModal({
                 setEmployeeId(nextId);
                 const chosen = employees.find((e) => e.id === nextId);
                 if (chosen) {
-                  if (chosen.toolKey) setTool(chosen.toolKey);
+                  if (chosen.runtimeMode === "cloud_llm") {
+                    const hasCloud = bootstrap.tools.some((item) => item.key === "cloud_llm");
+                    if (hasCloud) setTool("cloud_llm");
+                  } else if (chosen.toolKey) {
+                    setTool(chosen.toolKey);
+                  }
                   if (!workDir.trim() && chosen.defaultWorkDir) {
                     setWorkDir(chosen.defaultWorkDir);
                   }
@@ -564,6 +573,17 @@ export function TaskFormModal({
               className={inputClass}
             >
               <option value="">暂不分配</option>
+              {bootstrap.tools.some((item) => item.mode === "cloud") ? (
+                <optgroup label="云端大模型（后台直跑 · 无需本地 CLI）">
+                  {bootstrap.tools
+                    .filter((item) => item.mode === "cloud")
+                    .map((item) => (
+                      <option key={item.key} value={item.key}>
+                        {item.name}
+                      </option>
+                    ))}
+                </optgroup>
+              ) : null}
               <optgroup label="CLI（后台自动执行）">
                 {bootstrap.tools
                   .filter((item) => item.mode === "cli")
@@ -573,12 +593,17 @@ export function TaskFormModal({
                     </option>
                   ))}
               </optgroup>
-              <optgroup label="桌面客户端（一键唤起）">
+              <optgroup label="桌面客户端（一键唤起 / 自动粘贴）">
                 {bootstrap.tools
                   .filter((item) => item.mode === "desktop")
                   .map((item) => (
                     <option key={item.key} value={item.key}>
                       {item.name}
+                      {item.autoPaste
+                        ? item.autoSubmit
+                          ? "（自动粘贴+发送）"
+                          : "（自动粘贴）"
+                        : ""}
                     </option>
                   ))}
               </optgroup>

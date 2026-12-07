@@ -65,17 +65,23 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
         .assigned_tool
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            assigned_employee
-                .as_ref()
-                .and_then(|emp| emp.tool_key.clone())
+            assigned_employee.as_ref().and_then(|emp| {
+                if emp.runtime_mode == "cloud_llm" {
+                    Some(crate::config::CLOUD_LLM_TOOL_KEY.to_string())
+                } else {
+                    emp.tool_key.clone()
+                }
+            })
         });
     if let Some(key) = &assigned_tool {
-        let bundle = state
-            .config
-            .read()
-            .map_err(|_| "读取配置失败".to_string())?;
-        if !bundle.tools.tools.contains_key(key) {
-            return Err(format!("工具配置不存在: {key}"));
+        if key != crate::config::CLOUD_LLM_TOOL_KEY {
+            let bundle = state
+                .config
+                .read()
+                .map_err(|_| "读取配置失败".to_string())?;
+            if !bundle.tools.tools.contains_key(key) {
+                return Err(format!("工具配置不存在: {key}"));
+            }
         }
     }
     let mut doc_ids = input.context_doc_ids.unwrap_or_default();

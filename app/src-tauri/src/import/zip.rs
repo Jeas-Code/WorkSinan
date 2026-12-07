@@ -5,8 +5,8 @@ use flate2::read::DeflateDecoder;
 /// 单个 ZIP/DOCX/XLSX/PPTX 条目默认最大解压体积（16 MB），防止高压缩比文档炸毁内存
 pub(super) const DEFAULT_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) struct ZipEntry {
-    pub(super) name: String,
+pub(crate) struct ZipEntry {
+    pub(crate) name: String,
     pub(super) method: u16,
     pub(super) compressed_size: usize,
     pub(super) local_offset: usize,
@@ -41,7 +41,7 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-pub(super) fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
+pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let eocd = find_eocd(bytes).ok_or_else(|| "不是有效的 zip/docx/xlsx 文件".to_string())?;
     let count = read_u16(bytes, eocd + 10).ok_or_else(|| "zip 目录损坏".to_string())? as usize;
     let mut offset = read_u32(bytes, eocd + 16).ok_or_else(|| "zip 目录损坏".to_string())? as usize;
@@ -103,7 +103,7 @@ fn entry_compressed_slice<'a>(bytes: &'a [u8], entry: &ZipEntry) -> Result<&'a [
         .ok_or_else(|| format!("zip 条目越界: {}", entry.name))
 }
 
-pub(super) fn read_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
+pub(crate) fn read_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
     read_zip_entry_limited(bytes, entry, DEFAULT_MAX_ENTRY_BYTES)
 }
 

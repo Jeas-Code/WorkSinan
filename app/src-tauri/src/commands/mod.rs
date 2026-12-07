@@ -48,6 +48,10 @@ pub struct ToolInfoDto {
     pub executable: String,
     pub context_file: String,
     pub mcp_enabled: bool,
+    pub auto_paste: bool,
+    pub auto_submit: bool,
+    pub auto_paste_delay_ms: u64,
+    pub mcp_short_prompt: bool,
     pub quota_type: Option<String>,
 }
 
@@ -59,6 +63,7 @@ pub struct BootstrapDto {
     pub tools_yaml: String,
     pub scheduler: SchedulerDto,
     pub mcp: McpConfigDto,
+    pub im_push: config::ImPushConfig,
     pub tools: Vec<ToolInfoDto>,
     pub mcp_status: McpStatus,
     pub app_version: String,
@@ -143,6 +148,22 @@ pub(crate) fn build_bootstrap(state: &AppState) -> Result<BootstrapDto, String> 
         .read()
         .map_err(|_| "读取配置失败".to_string())?;
     let mut tools = Vec::new();
+    let cloud_cfg = crate::cloud_llm::load_config(&bundle.workspace_root);
+    if cloud_cfg.is_chat_ready() {
+        tools.push(ToolInfoDto {
+            key: config::CLOUD_LLM_TOOL_KEY.to_string(),
+            name: format!("云端大模型 ({})", cloud_cfg.model),
+            mode: "cloud".to_string(),
+            executable: cloud_cfg.model.clone(),
+            context_file: "AGENTS.md".to_string(),
+            mcp_enabled: false,
+            auto_paste: false,
+            auto_submit: false,
+            auto_paste_delay_ms: config::DEFAULT_AUTO_PASTE_DELAY_MS,
+            mcp_short_prompt: false,
+            quota_type: None,
+        });
+    }
     for key in config::ordered_tool_keys(&bundle.tools.tools) {
         if let Some(tool) = bundle.tools.tools.get(&key) {
             tools.push(ToolInfoDto {
@@ -155,6 +176,12 @@ pub(crate) fn build_bootstrap(state: &AppState) -> Result<BootstrapDto, String> 
                     .clone()
                     .unwrap_or_else(|| "AGENTS.md".to_string()),
                 mcp_enabled: tool.mcp_enabled,
+                auto_paste: tool.auto_paste,
+                auto_submit: tool.auto_submit,
+                auto_paste_delay_ms: tool
+                    .auto_paste_delay_ms
+                    .unwrap_or(config::DEFAULT_AUTO_PASTE_DELAY_MS),
+                mcp_short_prompt: tool.mcp_short_prompt,
                 quota_type: tool.quota.as_ref().map(|q| q.quota_type.clone()),
             });
         }
@@ -185,6 +212,7 @@ pub(crate) fn build_bootstrap(state: &AppState) -> Result<BootstrapDto, String> 
             port: bundle.tools.mcp_server.port,
             webhook_token: bundle.tools.mcp_server.webhook_token.clone(),
         },
+        im_push: bundle.tools.im_push.clone(),
         tools,
         mcp_status,
         app_version: env!("CARGO_PKG_VERSION").to_string(),

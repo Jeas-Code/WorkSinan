@@ -330,11 +330,13 @@ pub fn read_attachment(root: &Path, attachment: &Attachment) -> Result<String, S
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// 把附件真实路径写进系统剪贴板，用户可直接在 CLI / AI 客户端里 Ctrl+V。
+/// 把附件真实文件写进系统剪贴板（供任务卡片/详情「复制附件」按钮单独粘贴文件本体）。
 ///
-/// 同时写入两份数据：CF_HDROP（文件本体，AI 客户端会当成附件）与
-/// CF_UNICODETEXT（`text`，通常包含 Prompt 和附件路径；未传时退化为路径清单）。
-/// 文字必须在同一次写入里落盘，避免后续写附件时把 Prompt 覆盖掉。
+/// Windows 下同时写入 `CF_HDROP`（文件本体，AI 客户端会当成附件）与 `CF_UNICODETEXT`
+/// （未传 `text` 时退化为路径清单，便于纯文本终端粘贴）。
+/// 注意：桌面任务派发时禁止把 Prompt 文本通过本函数与 `CF_HDROP` 同时写入，否则 Electron /
+/// Chromium / WebView2 客户端在 `Ctrl+V` 时会优先消费 `CF_HDROP` 并拦截默认文本粘贴，导致
+/// Prompt 全部丢失。
 #[cfg(target_os = "windows")]
 pub fn copy_files_to_clipboard(paths: &[PathBuf], text: Option<&str>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;

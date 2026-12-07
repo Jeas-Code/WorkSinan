@@ -163,6 +163,11 @@ export function progressStage(task: Pick<TaskItem, "status" | "progress">, toolM
   if (task.status === "waiting_review") {
     return "等待审核";
   }
+  if (toolMode === "cloud") {
+    if (task.progress < 15) return "准备云端上下文";
+    if (task.progress < 90) return "云端推理与工具调用中";
+    return "写入产物中";
+  }
   // 桌面任务在外部应用里执行：刚派发时处于「等待接手」，之后由 AI 的 MCP 上报
   // 或产物落盘兜底推进真实进度，不再固定停在 50%
   if (toolMode === "desktop") {

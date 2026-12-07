@@ -1,0 +1,674 @@
+//! 云端大模型（`cloud_llm`）后台直跑执行器：
+//! 复用「数字员工」的权限边界（`permission_level` / `allowed_mcp_tools`）、
+//! 进程内 MCP 工具调用、多模态图片附件与上下文压缩，让任务工作台与主动巡检无需唤起本地 CLI
+//! 或桌面 AI 客户端，即可在后台完成资料调研、文档撰写、纪要提炼与子任务拆解，并写入 `RESULT.md`。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use crate::cloud_llm::{self, CloudLlmConfig};
+use crate::config::{ConfigBundle, CLOUD_LLM_TOOL_KEY};
+use crate::db::{self, DigitalEmployee, Task};
+use crate::mcp::{self, McpShared};
+
+use super::context::append_log;
+use super::usage::publish_progress;
+use super::{
+    is_aborted, register_child_task, run_verify_command, wait_cancel, EventSink, RunKind,
+    RunningProc,
+};
+
+const MAX_CLOUD_TOOL_ROUNDS: usize = 8;
+const CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
+
+pub(crate) struct CloudLaunchCtx {
+    pub(crate) task: Task,
+    pub(crate) employee: Option<DigitalEmployee>,
+    pub(crate) cloud_cfg: CloudLlmConfig,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) out_dir: PathBuf,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) context_path: PathBuf,
+    pub(crate) log_path: PathBuf,
+    pub(crate) db_handle: Arc<Mutex<Connection>>,
+    pub(crate) cfg_handle: Arc<RwLock<ConfigBundle>>,
+    pub(crate) running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    pub(crate) sink: Arc<dyn EventSink>,
+}
+
+/// 复用 `mcp::openai_tool_definitions` 按数字员工权限导出 MCP 工具，
+/// 并补充任务工作台专属的 `write_artifact` 与 `request_clarification`。
+fn build_task_tools(employee: Option<&DigitalEmployee>) -> Vec<Value> {
+    let (perm_level, allowed_tools): (&str, Vec<String>) = match employee {
+        Some(emp) => (emp.permission_level.as_str(), emp.allowed_mcp_tools.clone()),
+        None => ("full_local", vec!["*".to_string()]),
+    };
+    let mut tools = mcp::openai_tool_definitions(perm_level, &allowed_tools);
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "write_artifact",
+            "description": "在当前任务产物目录写入交付文件（如 RESULT.md、report.md、checklist.csv）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "产物相对文件名，不能包含 .. 或绝对路径"
+                    },
+                    "content": { "type": "string", "description": "完整文本内容" }
+                },
+                "required": ["filename", "content"]
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "request_clarification",
+            "description": "当任务目标存在关键歧义或缺少必要决策信息时，挂起任务并向用户提出明确问题",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "需要用户拍板或补充的问题"
+                    }
+                },
+                "required": ["question"]
+            }
+        }
+    }));
+    tools
+}
+
+fn safe_artifact_path(out_dir: &Path, raw_name: &str) -> Result<PathBuf, String> {
+    let cleaned = raw_name.trim().replace('\\', "/");
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains("..")
+        || cleaned.contains(':')
+    {
+        return Err(format!("非法产物文件名: {raw_name}"));
+    }
+    let rel = Path::new(&cleaned);
+    let mut target = out_dir.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => target.push(seg),
+            _ => return Err(format!("非法产物路径片段: {raw_name}")),
+        }
+    }
+    Ok(target)
+}
+
+fn execute_write_artifact(out_dir: &Path, args: &Value) -> Result<String, String> {
+    let filename = args.get("filename").and_then(Value::as_str).unwrap_or("");
+    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+    let target = safe_artifact_path(out_dir, filename)?;
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&target, content).map_err(|e| format!("写入产物失败: {e}"))?;
+    Ok(format!("已写入产物文件：{filename}"))
+}
+
+fn build_system_prompt(employee: Option<&DigitalEmployee>) -> String {
+    let base_persona = match employee {
+        Some(emp) if !emp.persona_prompt.trim().is_empty() => emp.persona_prompt.trim().to_string(),
+        Some(emp) => format!("你是数字员工「{}」（{}）。", emp.name, emp.role),
+        None => "你是 WorkSinan（司南）任务工作台的后台云端执行助手。".to_string(),
+    };
+    format!(
+        "{base_persona}\n\n\
+        请认真阅读完整任务上下文并直接完成交付。\n\
+        1. 你可以使用已授权的 WorkSinan 工具检索或沉淀知识库文档、查询/创建/派发下游任务、\
+        更新项目记忆，以及调用 `write_artifact` 向当前任务产物目录写入交付文件。\n\
+        2. 如果需求存在关键歧义或高风险决策必须由用户拍板，请调用 `request_clarification`。\n\
+        3. 任务完成时，请输出结构清晰、可直接审阅的中文 Markdown 交付结论（包含核心结论、详细产出与后续建议）。"
+    )
+}
+
+pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
+    let CloudLaunchCtx {
+        task,
+        employee,
+        cloud_cfg,
+        workspace_root,
+        out_dir,
+        run_dir,
+        context_path,
+        log_path,
+        db_handle,
+        cfg_handle,
+        running,
+        sink,
+    } = ctx;
+
+    let task_id = task.id.clone();
+    let run_id = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::insert_run(
+            &conn,
+            &task_id,
+            CLOUD_LLM_TOOL_KEY,
+            "cloud",
+            &log_path.to_string_lossy(),
+        )?
+    };
+
+    let proc_entry = RunningProc::new(0, CLOUD_LLM_TOOL_KEY.to_string(), RunKind::Cloud)
+        .with_work_dir(task.work_dir.clone());
+    let cancel = proc_entry.cancel.clone();
+    if let Ok(mut map) = running.lock() {
+        map.insert(task_id.clone(), proc_entry);
+    }
+
+    let tools = build_task_tools(employee.as_ref());
+    let emp_label = employee
+        .as_ref()
+        .map(|e| format!("，数字员工：{} (@{})", e.name, e.handle))
+        .unwrap_or_default();
+    let start_msg = format!(
+        "[WorkSinan] 启动云端大模型直跑（模型：{}{}），已挂载 {} 个工具",
+        cloud_cfg.model,
+        emp_label,
+        tools.len()
+    );
+    append_log(&log_path, &start_msg);
+    sink.log(&task_id, &start_msg);
+    publish_progress(&db_handle, &sink, &task_id, 15);
+
+    tokio::spawn(async move {
+        let context_text = fs::read_to_string(&context_path).unwrap_or_default();
+        let clipped_context: String = context_text.chars().take(28_000).collect();
+
+        let system_prompt = build_system_prompt(employee.as_ref());
+        let user_prompt = format!(
+            "请完成以下任务并输出最终交付结果：\n\n- 任务标题：{}\n- 产物目录：{}\n\n---\n\n{}",
+            task.title,
+            out_dir.display(),
+            clipped_context
+        );
+
+        let mut image_urls: Vec<String> = Vec::new();
+        for att in task
+            .attachments
+            .iter()
+            .filter(|a| a.kind == "image")
+            .take(6)
+        {
+            if let Ok(data_url) = crate::attachments::read_attachment(&workspace_root, att) {
+                if data_url.starts_with("data:image/") {
+                    image_urls.push(data_url);
+                }
+            }
+        }
+        let has_multimodal_images = !image_urls.is_empty();
+        let user_msg_json = if has_multimodal_images {
+            let mut parts = vec![json!({ "type": "text", "text": user_prompt.clone() })];
+            for url in image_urls {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            json!({ "role": "user", "content": parts })
+        } else {
+            json!({ "role": "user", "content": user_prompt.clone() })
+        };
+
+        let mut messages: Vec<Value> = vec![
+            json!({ "role": "system", "content": system_prompt }),
+            user_msg_json,
+        ];
+
+        let mcp_shared = Arc::new(McpShared {
+            db: db_handle.clone(),
+            cfg: cfg_handle.clone(),
+            running: running.clone(),
+            sink: sink.clone(),
+        });
+
+        let mut total_tokens: i64 = 0;
+        let mut final_reply = String::new();
+        let mut failure_reason: Option<String> = None;
+        let mut clarification_question: Option<String> = None;
+        let mut last_progress: i64 = 15;
+
+        for round in 1..=MAX_CLOUD_TOOL_ROUNDS {
+            if is_aborted(&running, &task_id) {
+                break;
+            }
+            let round_msg = format!("[WorkSinan] 云端推理第 {round}/{MAX_CLOUD_TOOL_ROUNDS} 轮…");
+            append_log(&log_path, &round_msg);
+            sink.log(&task_id, &round_msg);
+
+            if round > 1 {
+                crate::chat_orchestrator::compact_old_tool_messages(&mut messages, 4);
+            }
+
+            let step_result = tokio::select! {
+                _ = wait_cancel(&cancel) => {
+                    let msg = "[WorkSinan] 收到中止指令，已停止云端模型执行";
+                    append_log(&log_path, msg);
+                    sink.log(&task_id, msg);
+                    break;
+                }
+                res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &tools) => res,
+            };
+
+            let step = match step_result {
+                Ok(s) => s,
+                Err(err)
+                    if round == 1
+                        && has_multimodal_images
+                        && (err.contains("HTTP 400") || err.contains("HTTP 422")) =>
+                {
+                    let note = "[WorkSinan] 当前云端模型不支持图片多模态输入，已自动降级为纯文本上下文重试…";
+                    append_log(&log_path, note);
+                    sink.log(&task_id, note);
+                    messages[1] = json!({
+                        "role": "user",
+                        "content": format!(
+                            "{user_prompt}\n\n> 注：当前云端模型不支持直接识图，图片附件已保存为本地路径。"
+                        )
+                    });
+                    let retry_res = tokio::select! {
+                        _ = wait_cancel(&cancel) => {
+                            let msg = "[WorkSinan] 收到中止指令，已停止云端模型执行";
+                            append_log(&log_path, msg);
+                            sink.log(&task_id, msg);
+                            break;
+                        }
+                        res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &tools) => res,
+                    };
+                    match retry_res {
+                        Ok(s) => s,
+                        Err(retry_err) => {
+                            failure_reason = Some(retry_err);
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    failure_reason = Some(err);
+                    break;
+                }
+            };
+            total_tokens += step.total_tokens;
+
+            let next_prog = (15 + round as i64 * 9).min(88);
+            if next_prog > last_progress {
+                last_progress = next_prog;
+                publish_progress(&db_handle, &sink, &task_id, next_prog);
+            }
+
+            if step.tool_calls.is_empty() {
+                final_reply = step.content;
+                break;
+            }
+
+            messages.push(step.assistant_message);
+            for tc in step.tool_calls {
+                if is_aborted(&running, &task_id) {
+                    break;
+                }
+                let mut args: Value =
+                    serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                if tc.name == "create_subtask" {
+                    if let Some(obj) = args.as_object_mut() {
+                        if let Some(ref eid) = task.employee_id {
+                            obj.entry("employee_id".to_string())
+                                .or_insert_with(|| json!(eid));
+                        }
+                        if let Some(ref wd) = task.work_dir {
+                            obj.entry("work_dir".to_string())
+                                .or_insert_with(|| json!(wd));
+                        }
+                    }
+                }
+
+                let call_log = format!("[tool] 调用 {}({})", tc.name, tc.arguments);
+                append_log(&log_path, &call_log);
+                sink.log(&task_id, &call_log);
+
+                if tc.name == "request_clarification" {
+                    let question = args
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if question.is_empty() {
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": "澄清问题不能为空"
+                        }));
+                        continue;
+                    }
+                    clarification_question = Some(question.to_string());
+                    break;
+                }
+
+                let output = if tc.name == "write_artifact" {
+                    match execute_write_artifact(&out_dir, &args) {
+                        Ok(msg) => {
+                            sink.output_changed(&task_id);
+                            msg
+                        }
+                        Err(e) => e,
+                    }
+                } else {
+                    let (raw_output, _is_err) = tokio::select! {
+                        _ = wait_cancel(&cancel) => {
+                            let msg = "[WorkSinan] 收到中止指令，已停止工具调用";
+                            append_log(&log_path, msg);
+                            sink.log(&task_id, msg);
+                            break;
+                        }
+                        res = mcp::execute_tool_in_process(&mcp_shared, &tc.name, &args) => res,
+                    };
+                    if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
+                        if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {
+                            if !tid.is_empty() {
+                                register_child_task(&running, &task_id, tid);
+                            }
+                        }
+                    }
+                    raw_output
+                };
+
+                let clipped_output: String =
+                    output.chars().take(CLOUD_TOOL_RESULT_MAX_CHARS).collect();
+                let preview: String = clipped_output.chars().take(180).collect();
+                let res_log = format!("[tool] {} -> {}", tc.name, preview.replace('\n', " "));
+                append_log(&log_path, &res_log);
+                sink.log(&task_id, &res_log);
+
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": clipped_output
+                }));
+            }
+            if clarification_question.is_some() {
+                break;
+            }
+        }
+
+        let aborted = is_aborted(&running, &task_id);
+
+        // 若模型发起人机澄清，挂起任务等待用户回复
+        if !aborted {
+            if let Some(question) = clarification_question {
+                if let Ok(mut map) = running.lock() {
+                    map.remove(&task_id);
+                }
+                let msg = format!("[WorkSinan] 云端助手发起人工澄清：{question}");
+                append_log(&log_path, &msg);
+                sink.log(&task_id, &msg);
+                if let Ok(conn) = db_handle.lock() {
+                    let _ = db::finish_run(&conn, run_id, 0);
+                    let _ = db::set_task_clarification_question(&conn, &task_id, &question);
+                    let _ = db::add_quota_log(
+                        &conn,
+                        CLOUD_LLM_TOOL_KEY,
+                        Some(&task_id),
+                        0,
+                        total_tokens,
+                        0.0,
+                        1,
+                        "json",
+                    );
+                }
+                sink.status(&task_id, "waiting_review", last_progress);
+                sink.notify(
+                    "AI 请求澄清",
+                    &format!("「{}」需要你确认：{question}", task.title),
+                );
+                return;
+            }
+        }
+
+        // 若达到轮次上限仍未输出正文且未生成产物，追加一轮不带 tools 的总结请求
+        if !aborted
+            && failure_reason.is_none()
+            && final_reply.trim().is_empty()
+            && !super::artifacts::has_deliverable_artifact(&out_dir)
+        {
+            let synth_msg = "[WorkSinan] 工具调用结束，正在汇总最终交付结论…";
+            append_log(&log_path, synth_msg);
+            sink.log(&task_id, synth_msg);
+            messages.push(json!({
+                "role": "user",
+                "content": "工具调用已结束，请不要再调用任何工具。请直接根据以上上下文与工具结果，输出结构清晰、可直接审阅的最终中文 Markdown 交付结论。"
+            }));
+            let synth_res = tokio::select! {
+                _ = wait_cancel(&cancel) => None,
+                res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &[]) => Some(res),
+            };
+            if let Some(Ok(step)) = synth_res {
+                total_tokens += step.total_tokens;
+                if !step.content.trim().is_empty() {
+                    final_reply = step.content;
+                }
+            }
+        }
+
+        let aborted = is_aborted(&running, &task_id);
+
+        // 若正常结束且产物目录还没有 RESULT.md，自动把模型最终回复落盘为 RESULT.md
+        if !aborted && failure_reason.is_none() {
+            let result_md = out_dir.join("RESULT.md");
+            let has_result = fs::metadata(&result_md)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            if !has_result {
+                let body = final_reply.trim();
+                if body.is_empty() {
+                    if !super::artifacts::has_deliverable_artifact(&out_dir) {
+                        failure_reason = Some(
+                            "云端模型未返回正文内容且未生成交付产物，判定执行失败".to_string(),
+                        );
+                    }
+                } else {
+                    let doc = format!("# {}\n\n{}\n", task.title, body);
+                    if let Err(e) = fs::write(&result_md, doc) {
+                        failure_reason = Some(format!("写入 RESULT.md 失败: {e}"));
+                    } else {
+                        sink.output_changed(&task_id);
+                    }
+                }
+            }
+        }
+
+        // 若配置了自动验收命令，执行验收门禁
+        let mut verify_error: Option<String> = None;
+        if !aborted && failure_reason.is_none() {
+            if let Some(cmd) = task
+                .verify_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                publish_progress(&db_handle, &sink, &task_id, 95);
+                if let Err(err) =
+                    run_verify_command(&run_dir, cmd, &log_path, &task_id, &running, &cancel, &sink)
+                        .await
+                {
+                    verify_error = Some(err);
+                }
+            }
+        }
+
+        let aborted = is_aborted(&running, &task_id);
+        if let Ok(mut map) = running.lock() {
+            map.remove(&task_id);
+        }
+
+        let final_error = failure_reason.or(verify_error);
+        let mut will_retry_attempt: Option<i64> = None;
+        let (status, progress, exit_code) = if aborted {
+            ("failed", last_progress, -1)
+        } else if let Some(ref reason) = final_error {
+            if task.retry_count < task.max_retries {
+                let attempt = task.retry_count + 1;
+                let retry_note = format!(
+                    "自动自愈重试（第 {attempt}/{} 次）原因：{reason}",
+                    task.max_retries
+                );
+                will_retry_attempt = Some(attempt);
+                if let Ok(conn) = db_handle.lock() {
+                    let _ = db::increment_task_retry(&conn, &task_id, &retry_note);
+                }
+                ("todo", 0, 1)
+            } else {
+                ("failed", last_progress, 1)
+            }
+        } else if task.auto_approve {
+            ("done", 100, 0)
+        } else {
+            ("waiting_review", 100, 0)
+        };
+
+        if let Ok(conn) = db_handle.lock() {
+            let _ = db::finish_run(&conn, run_id, exit_code);
+            let _ = db::add_quota_log(
+                &conn,
+                CLOUD_LLM_TOOL_KEY,
+                Some(&task_id),
+                0,
+                total_tokens,
+                0.0,
+                1,
+                if total_tokens > 0 {
+                    "json"
+                } else {
+                    "unavailable"
+                },
+            );
+            if will_retry_attempt.is_none() {
+                if status == "done" && task.auto_approve {
+                    let _ = db::apply_review(&conn, &task_id, true, "云端执行并通过自动验收");
+                } else {
+                    let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
+                    if status == "failed" && !aborted {
+                        if let Some(ref reason) = final_error {
+                            let summary_note: String = reason.chars().take(260).collect();
+                            let _ = db::set_task_review_note(&conn, &task_id, &summary_note);
+                        }
+                    }
+                }
+            }
+        }
+
+        let summary =
+            format!("[WorkSinan] 云端执行结束：状态 {status}，累计消耗 {total_tokens} tokens");
+        append_log(&log_path, &summary);
+        sink.log(&task_id, &summary);
+        sink.status(&task_id, status, progress);
+
+        if aborted {
+            sink.notify("任务已中止", &format!("「{}」已手动中止", task.title));
+        } else if let Some(attempt) = will_retry_attempt {
+            sink.notify(
+                "任务将自动重试",
+                &format!(
+                    "「{}」将进入第 {attempt}/{} 次自动重试",
+                    task.title, task.max_retries
+                ),
+            );
+        } else if status == "done" {
+            sink.notify(
+                "云端任务已完成",
+                &format!("「{}」已由云端模型自动完成并归档", task.title),
+            );
+        } else if status == "waiting_review" {
+            sink.notify(
+                "云端任务执行完成",
+                &format!("「{}」已生成产物，等待审核", task.title),
+            );
+        } else {
+            let detail = final_error
+                .as_deref()
+                .and_then(|s| s.lines().next())
+                .unwrap_or("请查看运行日志");
+            sink.notify("云端任务执行失败", &format!("「{}」{detail}", task.title));
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_names(tools: &[Value]) -> Vec<String> {
+        tools
+            .iter()
+            .filter_map(|v| v.pointer("/function/name").and_then(Value::as_str))
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn build_task_tools_reuses_mcp_permissions_and_adds_task_tools() {
+        let full = tool_names(&build_task_tools(None));
+        assert!(full.contains(&"search_workspace_docs".to_string()));
+        assert!(full.contains(&"create_subtask".to_string()));
+        assert!(full.contains(&"dispatch_task".to_string()));
+        assert!(full.contains(&"write_artifact".to_string()));
+        assert!(full.contains(&"request_clarification".to_string()));
+
+        let readonly_emp = DigitalEmployee {
+            id: "e1".to_string(),
+            name: "只读参谋".to_string(),
+            handle: "ro".to_string(),
+            role: "分析师".to_string(),
+            avatar_color: "indigo".to_string(),
+            bio: String::new(),
+            persona_prompt: String::new(),
+            skills: Vec::new(),
+            runtime_mode: "cloud_llm".to_string(),
+            tool_key: None,
+            default_work_dir: None,
+            default_verify_cmd: None,
+            permission_level: "readonly".to_string(),
+            allowed_mcp_tools: vec!["*".to_string()],
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let ro = tool_names(&build_task_tools(Some(&readonly_emp)));
+        assert!(ro.contains(&"search_workspace_docs".to_string()));
+        assert!(!ro.contains(&"create_subtask".to_string()));
+        assert!(!ro.contains(&"write_workspace_doc".to_string()));
+        assert!(ro.contains(&"write_artifact".to_string()));
+        assert!(ro.contains(&"request_clarification".to_string()));
+
+        let custom_emp = DigitalEmployee {
+            permission_level: "full_local".to_string(),
+            allowed_mcp_tools: vec!["list_tasks".to_string()],
+            ..readonly_emp
+        };
+        let custom = tool_names(&build_task_tools(Some(&custom_emp)));
+        assert!(custom.contains(&"list_tasks".to_string()));
+        assert!(!custom.contains(&"search_workspace_docs".to_string()));
+        assert!(custom.contains(&"write_artifact".to_string()));
+        assert!(custom.contains(&"request_clarification".to_string()));
+    }
+
+    #[test]
+    fn safe_artifact_path_rejects_traversal_and_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(safe_artifact_path(dir.path(), "../secret.txt").is_err());
+        assert!(safe_artifact_path(dir.path(), "/etc/passwd").is_err());
+        assert!(safe_artifact_path(dir.path(), "C:\\a.txt").is_err());
+        let ok = safe_artifact_path(dir.path(), "reports/RESULT.md").unwrap();
+        assert_eq!(ok, dir.path().join("reports").join("RESULT.md"));
+    }
+}

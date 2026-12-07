@@ -55,7 +55,48 @@ export interface ToolInfo {
   executable: string;
   contextFile: string;
   mcpEnabled: boolean;
+  autoPaste?: boolean;
+  autoSubmit?: boolean;
+  autoPasteDelayMs?: number;
+  mcpShortPrompt?: boolean;
   quotaType?: string | null;
+}
+
+export interface ImPushConfig {
+  enabled: boolean;
+  provider: "feishu" | "wecom" | "dingtalk" | "custom" | string;
+  webhookUrl: string;
+  secret?: string | null;
+  notifyOnClarification: boolean;
+  notifyOnWaitingReview: boolean;
+  notifyOnFailed: boolean;
+}
+
+export interface GitSyncStatus {
+  gitAvailable: boolean;
+  isRepo: boolean;
+  branch: string;
+  remoteUrl: string;
+  dirtyCount: number;
+  message: string;
+}
+
+export interface GitSyncResult {
+  branch: string;
+  committed: boolean;
+  pulled: boolean;
+  pushed: boolean;
+  message: string;
+}
+
+export interface SnapshotExportResult {
+  path: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface SnapshotImportResult {
+  restoredFiles: number;
 }
 
 export interface Bootstrap {
@@ -64,6 +105,7 @@ export interface Bootstrap {
   toolsYaml: string;
   scheduler: SchedulerConfig;
   mcp: McpConfig;
+  imPush: ImPushConfig;
   tools: ToolInfo[];
   mcpStatus: McpStatus;
   appVersion: string;

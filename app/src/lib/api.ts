@@ -19,6 +19,9 @@ import type {
   EmbeddingIndexStatus,
   EmbeddingSyncResult,
   ExecuteInsightResult,
+  GitSyncResult,
+  GitSyncStatus,
+  ImPushConfig,
   ImportResult,
   McpClient,
   McpSnippet,
@@ -37,6 +40,8 @@ import type {
   SaveMemoryInput,
   SchedulerStatus,
   SendChatMessageResult,
+  SnapshotExportResult,
+  SnapshotImportResult,
   TagInfo,
   TaskBoardData,
   TaskBoardFilter,
@@ -113,6 +118,8 @@ export const api = {
     invoke<void>("open_workspace_asset", { relPath }),
   saveDocPastedAsset: (docType: "knowledge" | "meeting", input: AttachmentInput) =>
     invoke<string>("save_doc_pasted_asset", { docType, input }),
+  ocrWorkspaceDoc: (relPath: string) =>
+    invoke<DocumentItem>("ocr_workspace_doc", { relPath }),
   readDocumentVersion: (versionId: number) =>
     invoke<string>("read_document_version", { versionId }),
   restoreDocumentVersion: (relPath: string, versionId: number) =>
@@ -251,6 +258,35 @@ export const api = {
       defaultTimeoutSeconds: options?.defaultTimeoutSeconds ?? null,
       autoExtractMeetingTodos: options?.autoExtractMeetingTodos ?? null,
     }),
+  updateDesktopToolAutomation: (
+    toolKey: string,
+    autoPaste: boolean,
+    autoSubmit: boolean,
+    autoPasteDelayMs: number,
+    mcpShortPrompt: boolean,
+  ) =>
+    invoke<Bootstrap>("update_desktop_tool_automation", {
+      toolKey,
+      autoPaste,
+      autoSubmit,
+      autoPasteDelayMs,
+      mcpShortPrompt,
+    }),
+  saveImPushConfig: (imPush: ImPushConfig) =>
+    invoke<Bootstrap>("save_im_push_config", { imPush }),
+  testImPush: (imPush?: ImPushConfig | null) =>
+    invoke<void>("test_im_push", { imPush: imPush ?? null }),
+  getWorkspaceSyncStatus: () =>
+    invoke<GitSyncStatus>("get_workspace_sync_status"),
+  runWorkspaceGitSync: (remoteUrl?: string | null, commitMessage?: string | null) =>
+    invoke<GitSyncResult>("run_workspace_git_sync", {
+      remoteUrl: remoteUrl ?? null,
+      commitMessage: commitMessage ?? null,
+    }),
+  exportWorkspaceSnapshot: (destPath: string) =>
+    invoke<SnapshotExportResult>("export_workspace_snapshot", { destPath }),
+  importWorkspaceSnapshot: (srcPath: string) =>
+    invoke<SnapshotImportResult>("import_workspace_snapshot", { srcPath }),
   setWorkspace: (path: string) => invoke<Bootstrap>("set_workspace", { path }),
   getAutostart: () => invoke<boolean>("get_autostart_enabled"),
   setAutostart: (enabled: boolean) =>

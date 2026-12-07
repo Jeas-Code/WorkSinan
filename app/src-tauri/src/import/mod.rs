@@ -6,9 +6,10 @@
 
 mod csv;
 mod docx;
+pub(crate) mod ocr;
 mod pdf;
 mod xlsx;
-mod zip;
+pub(crate) mod zip;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -695,14 +696,28 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
     if is_image_ext(&ext) {
         let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
         let size_text = format_byte_size(meta.len());
-        let body = format!(
+        let ocr_text = ocr::ocr_image_local(path);
+        let mut body = format!(
             "![{fallback}](<worksinan-asset://{asset_rel}>)\n\n- 文件类型：图片（`.{ext}`）\n- 文件大小：{size_text}\n- 工作区资源路径：`data/{asset_rel}`\n"
         );
+        let mut tags = vec!["图片".to_string()];
+        let summary = if let Some(ref text) = ocr_text {
+            body.push_str(&format!("\n## 图片文字识别（OCR）\n\n{text}\n"));
+            tags.push("OCR".to_string());
+            let s = summary_of(text);
+            if s.is_empty() {
+                format!("图片资源（.{ext} · {size_text}）")
+            } else {
+                s
+            }
+        } else {
+            format!("图片资源（.{ext} · {size_text}）")
+        };
         return Ok(Converted {
             title: fallback.clone(),
-            tags: vec!["图片".to_string()],
-            summary: format!("图片资源（.{ext} · {size_text}）"),
-            body,
+            tags,
+            summary,
+            body: truncate_body(&body),
             asset_rel_path: Some(asset_rel),
         });
     }
@@ -855,14 +870,45 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
         }
         "pdf" => {
             let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
-            let body = pdf_to_markdown(&bytes)?;
-            Ok(Converted {
-                title: fallback.clone(),
-                tags: Vec::new(),
-                summary: summary_of(&body),
-                body: truncate_body(&body),
-                asset_rel_path: None,
-            })
+            match pdf_to_markdown(&bytes) {
+                Ok(body) => Ok(Converted {
+                    title: fallback.clone(),
+                    tags: Vec::new(),
+                    summary: summary_of(&body),
+                    body: truncate_body(&body),
+                    asset_rel_path: None,
+                }),
+                Err(err) if err.contains("未从 PDF 中提取到可读文本") => {
+                    let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
+                    if let Some(ocr_text) = ocr::ocr_pdf_local(path) {
+                        let body = format!(
+                            "[打开原 PDF 文件](<worksinan-asset://{asset_rel}>)\n\n## 扫描件 OCR 识别正文\n\n{ocr_text}\n"
+                        );
+                        Ok(Converted {
+                            title: fallback.clone(),
+                            tags: vec!["PDF".to_string(), "扫描件".to_string(), "OCR".to_string()],
+                            summary: summary_of(&ocr_text),
+                            body: truncate_body(&body),
+                            asset_rel_path: Some(asset_rel),
+                        })
+                    } else {
+                        let body = format!(
+                            "[打开原 PDF 文件](<worksinan-asset://{asset_rel}>)\n\n> 该 PDF 为扫描件或图片型 PDF（未提取到纯文本层），已归档原文件。若本机已安装 `pdftoppm` 与 `tesseract` 可自动离线 OCR 进全文检索。\n"
+                        );
+                        Ok(Converted {
+                            title: fallback.clone(),
+                            tags: vec!["PDF".to_string(), "扫描件".to_string()],
+                            summary: format!(
+                                "扫描件 PDF（{} · 原文件已归档）",
+                                format_byte_size(meta.len())
+                            ),
+                            body,
+                            asset_rel_path: Some(asset_rel),
+                        })
+                    }
+                }
+                Err(err) => Err(err),
+            }
         }
         "zip" => {
             let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;

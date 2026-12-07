@@ -17,6 +17,10 @@ fn tool(mode: &str, executable: &str, args: &[&str]) -> ToolDef {
             warn_threshold: 0.8,
         }),
         mcp_enabled: false,
+        auto_paste: false,
+        auto_submit: false,
+        auto_paste_delay_ms: None,
+        mcp_short_prompt: false,
         usage_format: None,
         usage_aggregate: None,
         fallback_tools: Vec::new(),
@@ -33,6 +37,7 @@ fn base_config(tools: Vec<(&str, ToolDef)>) -> ToolsConfig {
         workspace_root: String::new(),
         scheduler: SchedulerConfig::default(),
         mcp_server: Default::default(),
+        im_push: Default::default(),
         tools: map,
     }
 }

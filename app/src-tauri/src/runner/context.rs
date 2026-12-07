@@ -1146,16 +1146,60 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_payload_keeps_prompt_and_attachment_paths() {
-        let files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.md")];
-        let payload = clipboard_payload("完整的任务 Prompt", &files);
+    fn clipboard_payload_keeps_prompt_and_all_attachment_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let out = root.join("out");
+        let mut task = sample_task(out.clone());
+        task.title = "分析项目使用Claude CLI错误根因并修复".to_string();
+        task.description = "而且我要用的是Deepseek这个模型，报错的是MiniMax不可用".to_string();
+        task.attachments = vec![
+            crate::db::Attachment {
+                id: "a1".to_string(),
+                name: "image.png".to_string(),
+                rel_path: "data/attachments/task-1/image.png".to_string(),
+                size: 100,
+                kind: "image".to_string(),
+            },
+            crate::db::Attachment {
+                id: "a2".to_string(),
+                name: "spec.pdf".to_string(),
+                rel_path: "data/attachments/task-1/spec.pdf".to_string(),
+                size: 200,
+                kind: "binary".to_string(),
+            },
+            crate::db::Attachment {
+                id: "a3".to_string(),
+                name: "report.docx".to_string(),
+                rel_path: "data/attachments/task-1/report.docx".to_string(),
+                size: 300,
+                kind: "binary".to_string(),
+            },
+        ];
+
+        let prompt = build_prompt(&task, &out.join("AGENTS.md"), &out, Some(root));
+        let files: Vec<PathBuf> = task
+            .attachments
+            .iter()
+            .map(|att| crate::attachments::absolute_path(root, att))
+            .collect();
+        let payload = clipboard_payload(&prompt, &files);
 
         assert!(
-            payload.starts_with("完整的任务 Prompt"),
-            "Prompt 必须保留在最前面"
+            payload.contains(&task.title),
+            "剪贴板纯文本必须保留任务标题"
         );
-        assert!(payload.contains("/tmp/a.png"));
-        assert!(payload.contains("/tmp/b.md"));
+        assert!(
+            payload.contains(&task.description),
+            "剪贴板纯文本必须保留任务描述"
+        );
+        assert!(
+            payload.contains("AGENTS.md"),
+            "剪贴板纯文本必须保留上下文路径"
+        );
+        assert!(payload.contains("image.png"));
+        assert!(payload.contains("spec.pdf"));
+        assert!(payload.contains("report.docx"));
     }
 
     #[test]

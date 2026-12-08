@@ -533,17 +533,22 @@ fn archive_task_result_to_knowledge(
 }
 
 #[tauri::command]
-pub fn archive_task_to_knowledge(
+pub async fn archive_task_to_knowledge(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<db::Document, String> {
     let root = task_root(&state)?;
-    let doc = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
-        archive_task_result_to_knowledge(&conn, &root, &task, task.review_note.as_deref())?
-    };
+    let db_handle = state.db.clone();
+    let root_for_task = root.clone();
+    let task_id = id.clone();
+    let doc = tauri::async_runtime::spawn_blocking(move || {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        let task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        archive_task_result_to_knowledge(&conn, &root_for_task, &task, task.review_note.as_deref())
+    })
+    .await
+    .map_err(|e| format!("沉淀任务知识库失败: {e}"))??;
     let _ = app.emit(
         "documents-changed",
         json!({ "reason": "task-archived", "taskId": id, "relPath": doc.rel_path }),

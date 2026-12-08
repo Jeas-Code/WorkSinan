@@ -173,6 +173,11 @@ function WorkspaceImage({ src, alt }: { src: string; alt?: string }) {
     );
   }
   const imgSrc = info.dataUrl || convertFileSrc(info.absPath);
+  const handleOpenAsset = () => {
+    void api.openWorkspaceAsset(info.relPath).catch(() => {
+      setError("无法使用系统程序打开该图片");
+    });
+  };
   return (
     <span className="my-2 block">
       {imgFailed ? (
@@ -193,7 +198,7 @@ function WorkspaceImage({ src, alt }: { src: string; alt?: string }) {
         </span>
         <button
           type="button"
-          onClick={() => void api.openWorkspaceAsset(info.relPath)}
+          onClick={handleOpenAsset}
           className="inline-flex items-center gap-1 text-indigo-600 hover:underline"
         >
           <ExternalLink size={11} /> 系统查看
@@ -244,6 +249,12 @@ function WorkspaceAssetEmbed({ href, label }: { href: string; label?: string }) 
     return <span className="text-xs text-slate-400">正在加载资源…</span>;
   }
 
+  const handleOpenAsset = () => {
+    void api.openWorkspaceAsset(info.relPath).catch(() => {
+      setError("无法使用系统程序打开该资源");
+    });
+  };
+
   if (info.kind === "video") {
     return (
       <div className="my-2.5 overflow-hidden rounded-xl border border-slate-200 bg-slate-950/95 p-2 shadow-sm">
@@ -261,7 +272,7 @@ function WorkspaceAssetEmbed({ href, label }: { href: string; label?: string }) 
           </span>
           <button
             type="button"
-            onClick={() => void api.openWorkspaceAsset(info.relPath)}
+            onClick={handleOpenAsset}
             className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-indigo-300 hover:bg-white/10 hover:text-white"
           >
             <ExternalLink size={11} /> 系统播放器打开
@@ -282,7 +293,7 @@ function WorkspaceAssetEmbed({ href, label }: { href: string; label?: string }) 
           </span>
           <button
             type="button"
-            onClick={() => void api.openWorkspaceAsset(info.relPath)}
+            onClick={handleOpenAsset}
             className="inline-flex items-center gap-1 text-[11px] text-indigo-600 hover:underline"
           >
             <ExternalLink size={11} /> 系统打开
@@ -296,7 +307,7 @@ function WorkspaceAssetEmbed({ href, label }: { href: string; label?: string }) 
   return (
     <button
       type="button"
-      onClick={() => void api.openWorkspaceAsset(info.relPath)}
+      onClick={handleOpenAsset}
       className="my-1 inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
     >
       {info.kind === "archive" ? (

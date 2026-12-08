@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   BellRing,
   Copy,
@@ -152,8 +153,7 @@ export function ImPushSection({
   };
 
   const copyText = (text: string, label: string) => {
-    navigator.clipboard
-      .writeText(text)
+    writeClipboardText(text)
       .then(() => notify(`已复制 ${label}`, "success"))
       .catch(() => notify("复制失败，请手动复制", "error"));
   };

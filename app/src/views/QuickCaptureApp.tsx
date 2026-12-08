@@ -11,6 +11,7 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AppWindow,
@@ -523,8 +524,7 @@ export default function QuickCaptureApp() {
   };
 
   const handleCopyReply = (msg: QuickMessage) => {
-    navigator.clipboard
-      .writeText(msg.content)
+    writeClipboardText(msg.content)
       .then(() => {
         setCopiedId(msg.id);
         window.setTimeout(() => setCopiedId((c) => (c === msg.id ? null : c)), 1500);

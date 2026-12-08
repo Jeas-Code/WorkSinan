@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BookPlus,
   CheckCheck,
@@ -153,7 +154,7 @@ export function TaskDetailDrawer({
     willChange: "transform, opacity",
   };
 
-  return (
+  return createPortal(
     <div
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center p-5 transition-opacity duration-200",
@@ -307,6 +308,7 @@ export function TaskDetailDrawer({
           <LogTab key={`log-${task.id}`} taskId={task.id} notify={notify} />
         ) : null}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

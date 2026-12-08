@@ -491,7 +491,7 @@ export default function ChatGroupsView({
   };
 
   const handleConfirmSaveKnowledge = async () => {
-    if (!activeGroup || !knowledgeModal) return;
+    if (!activeGroup || !knowledgeModal || savingKnowledge) return;
     const title = knowledgeModal.title.trim();
     if (!title) {
       notify("请填写知识库文档标题", "error");
@@ -512,7 +512,7 @@ export default function ChatGroupsView({
       notify(`已沉淀至知识库：${doc.title}`, "success");
       setKnowledgeModal(null);
     } catch (error) {
-      notify(errText(error), "error");
+      notify(`沉淀知识库失败：${errText(error)}`, "error");
     } finally {
       setSavingKnowledge(false);
     }
@@ -522,7 +522,10 @@ export default function ChatGroupsView({
     if (!activeGroup) return;
     const emp = employeeMap.get(msg.senderId);
     const excerpt = msg.content.trim().slice(0, 600);
-    if (!excerpt) return;
+    if (!excerpt) {
+      notify("该条消息正文为空，无法写入记忆卡", "info");
+      return;
+    }
     const entry = `[群聊/${activeGroup.name}${emp ? ` · ${emp.name}` : ""}] ${excerpt}`;
     try {
       await api.saveChatToProjectMemory(activeGroup.id, entry, "群聊沉淀经验");
@@ -1835,9 +1838,16 @@ export default function ChatGroupsView({
         }
       >
         {knowledgeModal ? (
-          <div className="space-y-4">
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleConfirmSaveKnowledge();
+            }}
+          >
             <Field label="知识库文档标题">
               <input
+                autoFocus
                 value={knowledgeModal.title}
                 onChange={(e) =>
                   setKnowledgeModal((prev) => (prev ? { ...prev, title: e.target.value } : null))
@@ -1857,7 +1867,7 @@ export default function ChatGroupsView({
                 className={inputClass}
               />
             </Field>
-          </div>
+          </form>
         ) : null}
       </Modal>
 

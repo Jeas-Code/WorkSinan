@@ -420,46 +420,53 @@ pub fn clear_chat_messages(
 }
 
 #[tauri::command]
-pub fn get_chat_message_log(
+pub async fn get_chat_message_log(
     state: State<'_, AppState>,
     group_id: String,
     message_id: String,
 ) -> Result<String, String> {
     let root = task_root(&state)?;
-    Ok(chat_orchestrator::read_chat_message_log(
-        &root,
-        &group_id,
-        &message_id,
-    ))
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(chat_orchestrator::read_chat_message_log(
+            &root,
+            &group_id,
+            &message_id,
+        ))
+    })
+    .await
+    .map_err(|e| format!("读取运行日志失败: {e}"))?
 }
 
 /// 读取群聊消息中的单个附件内容（图片返回 data URL，文本返回原文）供前端预览
 #[tauri::command]
-pub fn read_chat_attachment(
+pub async fn read_chat_attachment(
     state: State<'_, AppState>,
     message_id: String,
     attachment_id: String,
 ) -> Result<String, String> {
     let root = task_root(&state)?;
-    let attachment = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let msg = db::get_chat_message(&conn, &message_id)?
-            .ok_or_else(|| format!("群聊消息不存在: {message_id}"))?;
-        msg.attachments
-            .into_iter()
-            .find(|item| item.id == attachment_id)
-            .ok_or_else(|| "附件不存在".to_string())?
-    };
-    attachments::read_attachment(&root, &attachment)
+    let db_handle = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let attachment = {
+            let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            let msg = db::get_chat_message(&conn, &message_id)?
+                .ok_or_else(|| format!("群聊消息不存在: {message_id}"))?;
+            msg.attachments
+                .into_iter()
+                .find(|item| item.id == attachment_id)
+                .ok_or_else(|| "附件不存在".to_string())?
+        };
+        attachments::read_attachment(&root, &attachment)
+    })
+    .await
+    .map_err(|e| format!("读取群聊附件失败: {e}"))?
 }
 
-/// 将群聊记录（或指定的一组消息）一键整理并沉淀为知识库 Markdown 文档
-#[tauri::command]
-pub fn save_chat_to_knowledge(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    group_id: String,
-    title: String,
+fn save_chat_to_knowledge_inner(
+    db_handle: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    root: &std::path::Path,
+    group_id: &str,
+    title: &str,
     message_ids: Option<Vec<String>>,
     tags: Option<Vec<String>>,
 ) -> Result<Document, String> {
@@ -467,21 +474,32 @@ pub fn save_chat_to_knowledge(
     if title.is_empty() {
         return Err("知识库文档标题不能为空".to_string());
     }
-    let root = task_root(&state)?;
     let (group, selected_messages, emp_map) = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let group = db::get_chat_group(&conn, &group_id)?
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        let group = db::get_chat_group(&conn, group_id)?
             .ok_or_else(|| format!("聊天群组不存在: {group_id}"))?;
-        let all_msgs = db::list_chat_messages(&conn, &group_id, 200)?;
         let picked: Vec<ChatMessage> = match message_ids {
-            Some(ids) if !ids.is_empty() => all_msgs
-                .into_iter()
-                .filter(|m| ids.iter().any(|id| id == &m.id))
-                .collect(),
+            Some(ids) if !ids.is_empty() => {
+                // 直接按 ID 精确查询，避免群聊超过 200 条时历史消息被截断导致沉淀失败
+                let mut seen = std::collections::HashSet::new();
+                let mut msgs = Vec::new();
+                for id in ids {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                        continue;
+                    }
+                    if let Some(m) = db::get_chat_message(&conn, trimmed)? {
+                        if m.group_id == group_id {
+                            msgs.push(m);
+                        }
+                    }
+                }
+                msgs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                msgs
+            }
             _ => {
-                let keep = group.context_message_limit.clamp(1, 100) as usize;
-                let start = all_msgs.len().saturating_sub(keep);
-                all_msgs.into_iter().skip(start).collect()
+                let keep = group.context_message_limit.clamp(1, 100);
+                db::list_chat_messages(&conn, group_id, keep)?
             }
         };
         if picked.is_empty() {
@@ -533,17 +551,41 @@ pub fn save_chat_to_knowledge(
         }
     }
 
-    let rel_path = workspace::create_document(&root, "knowledge", &title, &doc_tags)?;
-    let existing = workspace::read_document(&root, &rel_path)?;
+    let rel_path = workspace::create_document(root, "knowledge", &title, &doc_tags)?;
+    let existing = workspace::read_document(root, &rel_path)?;
     let full_content = format!("{existing}{body}");
-    workspace::save_document(&root, &rel_path, &full_content)?;
+    workspace::save_document(root, &rel_path, &full_content)?;
 
-    let doc = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        workspace::sync_specific_documents(&conn, &root, std::slice::from_ref(&rel_path))?;
-        db::get_document_by_rel(&conn, &rel_path)?
-            .ok_or_else(|| "知识库索引同步失败".to_string())?
-    };
+    let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+    workspace::sync_specific_documents(&conn, root, std::slice::from_ref(&rel_path))?;
+    db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "知识库索引同步失败".to_string())
+}
+
+/// 将群聊记录（或指定的一组消息）一键整理并沉淀为知识库 Markdown 文档
+#[tauri::command]
+pub async fn save_chat_to_knowledge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    title: String,
+    message_ids: Option<Vec<String>>,
+    tags: Option<Vec<String>>,
+) -> Result<Document, String> {
+    let root = task_root(&state)?;
+    let db_handle = state.db.clone();
+    let root_for_task = root.clone();
+    let doc = tauri::async_runtime::spawn_blocking(move || {
+        save_chat_to_knowledge_inner(
+            &db_handle,
+            &root_for_task,
+            &group_id,
+            &title,
+            message_ids,
+            tags,
+        )
+    })
+    .await
+    .map_err(|e| format!("沉淀知识库任务执行异常: {e}"))??;
     crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit("documents-changed", json!({ "reason": "chat-saved" }));
     Ok(doc)
@@ -551,28 +593,100 @@ pub fn save_chat_to_knowledge(
 
 /// 将精彩对话结论一键追加到当前群默认工作目录的项目长期记忆卡（MEMORY.md）
 #[tauri::command]
-pub fn save_chat_to_project_memory(
+pub async fn save_chat_to_project_memory(
     state: State<'_, AppState>,
     group_id: String,
     entry: String,
     section: Option<String>,
 ) -> Result<String, String> {
-    let trimmed = entry.trim();
+    let trimmed = entry.trim().to_string();
     if trimmed.is_empty() {
         return Err("记忆内容不能为空".to_string());
     }
     let root = task_root(&state)?;
-    let work_dir = {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let group = db::get_chat_group(&conn, &group_id)?
-            .ok_or_else(|| format!("聊天群组不存在: {group_id}"))?;
-        group
-            .default_work_dir
-            .filter(|d| !d.trim().is_empty())
-            .ok_or_else(|| {
-                "请先在「群设置」中为当前群组绑定默认本地项目目录，再沉淀至项目记忆卡".to_string()
-            })?
-    };
-    let path = crate::memory::append_project_memory(&root, &work_dir, trimmed, section.as_deref())?;
-    Ok(path.to_string_lossy().to_string())
+    let db_handle = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let work_dir = {
+            let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            let group = db::get_chat_group(&conn, &group_id)?
+                .ok_or_else(|| format!("聊天群组不存在: {group_id}"))?;
+            group
+                .default_work_dir
+                .filter(|d| !d.trim().is_empty())
+                .ok_or_else(|| {
+                    "请先在「群设置」中为当前群组绑定默认本地项目目录，再沉淀至项目记忆卡"
+                        .to_string()
+                })?
+        };
+        let path =
+            crate::memory::append_project_memory(&root, &work_dir, &trimmed, section.as_deref())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("写入项目记忆卡失败: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn save_chat_to_knowledge_finds_specific_messages_even_beyond_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = db::init(&root.join("chat_kb.db")).unwrap();
+        let group = db::insert_chat_group(
+            &conn,
+            &ChatGroupInput {
+                name: "财税咨询组".to_string(),
+                description: Some("跨境电商税务合规".to_string()),
+                default_work_dir: None,
+                member_ids: Some(vec![]),
+                pinned: Some(false),
+                context_message_limit: Some(15),
+            },
+        )
+        .unwrap();
+
+        // 插入 210 条消息，验证按 message_ids 沉淀第 1 条历史消息不会被 200 条上限截断
+        for i in 0..210 {
+            let ts = format!("2026-12-08 10:{:02}:{:02}", i / 60, i % 60);
+            db::insert_chat_message(
+                &conn,
+                &ChatMessage {
+                    id: format!("msg-{i}"),
+                    group_id: group.id.clone(),
+                    sender_type: if i % 2 == 0 { "user" } else { "employee" }.to_string(),
+                    sender_id: if i % 2 == 0 { "user" } else { "emp-1" }.to_string(),
+                    content: format!("第 {i} 条财税对话内容"),
+                    mentions: vec![],
+                    reply_to_id: None,
+                    linked_task_ids: vec![],
+                    tool_calls_log: vec![],
+                    attachments: vec![],
+                    status: "done".to_string(),
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                },
+            )
+            .unwrap();
+        }
+
+        let db_handle = Arc::new(Mutex::new(conn));
+        let doc = save_chat_to_knowledge_inner(
+            &db_handle,
+            root,
+            &group.id,
+            "历史财税问答沉淀",
+            Some(vec!["msg-0".to_string(), "msg-1".to_string()]),
+            Some(vec!["群聊沉淀".to_string(), "财税咨询组".to_string()]),
+        )
+        .expect("沉淀超过 200 条之前的历史消息应成功");
+
+        assert_eq!(doc.title, "历史财税问答沉淀");
+        let saved = workspace::read_document(root, &doc.rel_path).unwrap();
+        assert!(saved.contains("第 0 条财税对话内容"));
+        assert!(saved.contains("第 1 条财税对话内容"));
+    }
 }

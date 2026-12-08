@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy, GitBranch, GitCompareArrows, Loader2, RefreshCw } from "lucide-react";
 import { api } from "../../../lib/api";
 import type { TaskGitDiff, ToastTone } from "../../../lib/types";
@@ -53,7 +54,7 @@ export function DiffTab({ taskId, notify }: DiffTabProps) {
   const copyDiff = async () => {
     if (!data?.diff) return;
     try {
-      await navigator.clipboard.writeText(data.diff);
+      await writeClipboardText(data.diff);
       notify("已复制 Git Diff 到剪贴板", "success");
     } catch (err) {
       notify(`复制失败：${errText(err)}`, "error");

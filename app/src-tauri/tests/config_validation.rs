@@ -38,6 +38,8 @@ fn base_config(tools: Vec<(&str, ToolDef)>) -> ToolsConfig {
         scheduler: SchedulerConfig::default(),
         mcp_server: Default::default(),
         im_push: Default::default(),
+        quick_capture: Default::default(),
+        updater: Default::default(),
         tools: map,
     }
 }

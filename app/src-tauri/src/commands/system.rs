@@ -691,3 +691,394 @@ pub async fn import_workspace_snapshot(
     let _ = app.emit("documents-changed", json!({ "reason": "snapshot-import" }));
     Ok(res)
 }
+
+// ------------------------------------------------------------------ 全局快捷键悬浮快记框
+
+#[tauri::command]
+pub fn save_quick_capture_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: config::QuickCaptureConfig,
+) -> Result<config::QuickCaptureConfig, String> {
+    let mut next = cfg;
+    next.shortcut = next.shortcut.trim().to_string();
+    if next.shortcut.is_empty() {
+        next.shortcut = "CommandOrControl+Shift+Space".to_string();
+    }
+    next.default_tool = next
+        .default_tool
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // 先校验并应用全局快捷键注册，避免保存无效快捷键
+    crate::apply_quick_capture_shortcut(&app, next.enabled, &next.shortcut)?;
+
+    let (root, tools_cfg) = {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "写入配置失败".to_string())?;
+        guard.tools.quick_capture = next.clone();
+        (guard.workspace_root.clone(), guard.tools.clone())
+    };
+    config::save_tools_config(&root, &tools_cfg)?;
+    if let Ok(reloaded) = config::load_config(&root) {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = reloaded;
+        }
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn toggle_quick_capture(app: AppHandle) -> Result<bool, String> {
+    crate::toggle_quick_capture_window(&app)
+}
+
+#[tauri::command]
+pub fn hide_quick_capture(app: AppHandle) -> Result<(), String> {
+    crate::hide_quick_capture_window(&app)
+}
+
+#[tauri::command]
+pub fn focus_main_window(
+    app: AppHandle,
+    tab: Option<String>,
+    task_id: Option<String>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    if tab.is_some() || task_id.is_some() {
+        let _ = app.emit(
+            "navigate-main",
+            json!({
+                "tab": tab,
+                "taskId": task_id
+            }),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quick_chat_ask(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: crate::quick_chat::QuickChatRequest,
+) -> Result<(), String> {
+    let bundle = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .clone();
+    let employee = if let Some(emp_id) = req
+        .employee_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::get_employee(&conn, emp_id)?
+    } else {
+        None
+    };
+    crate::quick_chat::launch_quick_chat(
+        app,
+        bundle,
+        state.quick_chat_cancels.clone(),
+        employee,
+        req,
+    )
+}
+
+#[tauri::command]
+pub fn quick_chat_abort(state: State<'_, AppState>, request_id: String) -> bool {
+    crate::quick_chat::abort_quick_chat(&state.quick_chat_cancels, &request_id)
+}
+
+// ------------------------------------------------------------------ 内网穿透（Cloudflare / Tailscale）
+
+#[tauri::command]
+pub async fn get_tunnel_status(
+    state: State<'_, AppState>,
+) -> Result<crate::tunnel::TunnelStatusDto, String> {
+    let port = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .tools
+        .mcp_server
+        .port;
+    let runtime = state.tunnel.clone();
+    tokio::task::spawn_blocking(move || crate::tunnel::probe_tunnel_status(&runtime, port))
+        .await
+        .map_err(|e| format!("探测内网穿透工具失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn start_cloudflare_tunnel(
+    state: State<'_, AppState>,
+) -> Result<crate::tunnel::TunnelStatusDto, String> {
+    let (root, port) = {
+        let guard = state
+            .config
+            .read()
+            .map_err(|_| "读取配置失败".to_string())?;
+        (guard.workspace_root.clone(), guard.tools.mcp_server.port)
+    };
+    let runtime = state.tunnel.clone();
+    let url =
+        tokio::task::spawn_blocking(move || crate::tunnel::start_cloudflare_tunnel(&runtime, port))
+            .await
+            .map_err(|e| format!("启动临时隧道失败: {e}"))??;
+
+    // 自动回填到 im_push.public_callback_url 并持久化
+    let tools_cfg = {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "写入配置失败".to_string())?;
+        guard.tools.im_push.public_callback_url = Some(url);
+        guard.tools.clone()
+    };
+    config::save_tools_config(&root, &tools_cfg)?;
+    if let Ok(reloaded) = config::load_config(&root) {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = reloaded;
+        }
+    }
+
+    let runtime2 = state.tunnel.clone();
+    tokio::task::spawn_blocking(move || crate::tunnel::probe_tunnel_status(&runtime2, port))
+        .await
+        .map_err(|e| format!("刷新隧道状态失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn stop_cloudflare_tunnel(
+    state: State<'_, AppState>,
+) -> Result<crate::tunnel::TunnelStatusDto, String> {
+    let port = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .tools
+        .mcp_server
+        .port;
+    let runtime = state.tunnel.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::tunnel::stop_cloudflare_tunnel(&runtime);
+        crate::tunnel::probe_tunnel_status(&runtime, port)
+    })
+    .await
+    .map_err(|e| format!("停止隧道失败: {e}"))
+}
+
+// ------------------------------------------------------------------ 应用自动更新（tauri-plugin-updater）
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateCheckDto {
+    pub configured: bool,
+    pub available: bool,
+    pub current_version: String,
+    pub version: Option<String>,
+    pub pub_date: Option<String>,
+    pub notes: Option<String>,
+    pub endpoint: Option<String>,
+    pub message: String,
+}
+
+fn resolve_updater_settings(
+    state: &State<'_, AppState>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let cfg = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .tools
+        .updater
+        .clone();
+    let endpoint = cfg
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("WORKSINAN_UPDATER_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let pubkey = cfg
+        .pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("WORKSINAN_UPDATER_PUBKEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    Ok((endpoint, pubkey))
+}
+
+#[tauri::command]
+pub fn save_updater_config(
+    state: State<'_, AppState>,
+    cfg: config::UpdaterConfig,
+) -> Result<config::UpdaterConfig, String> {
+    let next = config::UpdaterConfig {
+        endpoint: cfg
+            .endpoint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        pubkey: cfg
+            .pubkey
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        auto_check: cfg.auto_check,
+    };
+    let (root, tools_cfg) = {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "写入配置失败".to_string())?;
+        guard.tools.updater = next.clone();
+        (guard.workspace_root.clone(), guard.tools.clone())
+    };
+    config::save_tools_config(&root, &tools_cfg)?;
+    if let Ok(reloaded) = config::load_config(&root) {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = reloaded;
+        }
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppUpdateCheckDto, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let (endpoint_opt, pubkey_opt) = resolve_updater_settings(&state)?;
+
+    let (Some(endpoint), Some(pubkey)) = (endpoint_opt.clone(), pubkey_opt) else {
+        return Ok(AppUpdateCheckDto {
+            configured: false,
+            available: false,
+            current_version,
+            version: None,
+            pub_date: None,
+            notes: None,
+            endpoint: endpoint_opt,
+            message: "尚未配置更新源 URL 与签名公钥；配置后即可一键在线检查与升级。".to_string(),
+        });
+    };
+
+    let url = tauri::Url::parse(&endpoint).map_err(|e| format!("更新源 URL 格式无效: {e}"))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| format!("配置更新源失败: {e}"))?
+        .pubkey(pubkey)
+        .build()
+        .map_err(|e| format!("初始化自动更新器失败: {e}"))?;
+
+    match updater
+        .check()
+        .await
+        .map_err(|e| format!("检查更新失败: {e}"))?
+    {
+        Some(update) => Ok(AppUpdateCheckDto {
+            configured: true,
+            available: true,
+            current_version,
+            version: Some(update.version.clone()),
+            pub_date: update.date.map(|d| d.to_string()),
+            notes: update.body.clone(),
+            endpoint: Some(endpoint),
+            message: format!("发现新版本 v{}，可立即下载并重启安装", update.version),
+        }),
+        None => Ok(AppUpdateCheckDto {
+            configured: true,
+            available: false,
+            current_version: current_version.clone(),
+            version: None,
+            pub_date: None,
+            notes: None,
+            endpoint: Some(endpoint),
+            message: format!("当前 v{current_version} 已是最新版本"),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let (endpoint_opt, pubkey_opt) = resolve_updater_settings(&state)?;
+    let (Some(endpoint), Some(pubkey)) = (endpoint_opt, pubkey_opt) else {
+        return Err("尚未配置更新源 URL 与签名公钥，无法执行自动更新".to_string());
+    };
+    let url = tauri::Url::parse(&endpoint).map_err(|e| format!("更新源 URL 格式无效: {e}"))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| format!("配置更新源失败: {e}"))?
+        .pubkey(pubkey)
+        .build()
+        .map_err(|e| format!("初始化自动更新器失败: {e}"))?;
+
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("检查更新失败: {e}"))?
+    else {
+        return Err("当前已是最新版本，无需更新".to_string());
+    };
+
+    let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
+    let downloaded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let downloaded_cb = downloaded.clone();
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                let total = downloaded_cb
+                    .fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed)
+                    + chunk_len as u64;
+                let _ = app_for_progress.emit(
+                    "app-update-progress",
+                    json!({
+                        "stage": "downloading",
+                        "downloaded": total,
+                        "total": content_len
+                    }),
+                );
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "app-update-progress",
+                    json!({
+                        "stage": "installing"
+                    }),
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("下载或安装更新失败: {e}"))?;
+
+    app.restart();
+}

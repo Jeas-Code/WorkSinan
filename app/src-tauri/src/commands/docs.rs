@@ -984,3 +984,273 @@ pub async fn extract_archive_document(
     }
     Ok(result)
 }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeCitationDto {
+    pub index: usize,
+    pub doc_id: String,
+    pub doc_type: String,
+    pub title: String,
+    pub rel_path: String,
+    pub tags: String,
+    pub excerpt: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeQaResultDto {
+    pub answer: String,
+    pub mode: String,
+    pub model: Option<String>,
+    pub citations: Vec<KnowledgeCitationDto>,
+    pub searched_count: usize,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn strip_frontmatter_for_qa(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let after = &rest[end + 4..];
+            return after.trim_start();
+        }
+    }
+    trimmed
+}
+
+/// 知识库跨文档问答：按当前筛选文档 / 标签 / 文档类型进行混合检索，
+/// 已配置云端大模型时生成带 `[1]`/`[2]` 原文引用的综合回答，未配置时降级返回相关原文摘录。
+#[tauri::command]
+pub async fn ask_knowledge_base(
+    state: State<'_, AppState>,
+    question: String,
+    doc_type: Option<String>,
+    tag: Option<String>,
+    doc_ids: Option<Vec<String>>,
+    limit: Option<usize>,
+) -> Result<KnowledgeQaResultDto, String> {
+    let q = question.trim().to_string();
+    if q.is_empty() {
+        return Err("请输入要提问的问题".to_string());
+    }
+
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let cfg = crate::cloud_llm::load_config(&root);
+    let top_k = limit.unwrap_or(6).clamp(1, 12);
+
+    let query_vec = if cfg.is_embedding_ready() {
+        crate::cloud_llm::embed_texts(&cfg, std::slice::from_ref(&q))
+            .await
+            .ok()
+            .and_then(|mut v| v.pop())
+    } else {
+        None
+    };
+
+    let tag_filter = tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let id_set: Option<std::collections::HashSet<String>> = doc_ids.and_then(|ids| {
+        let filtered: std::collections::HashSet<String> = ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if filtered.is_empty() {
+            None
+        } else {
+            Some(filtered)
+        }
+    });
+
+    let effective_type = doc_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+
+    let candidates: Vec<db::DocumentHit> = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let hits = db::hybrid_search_documents(
+            &conn,
+            &q,
+            query_vec.as_deref(),
+            &cfg.embedding_model,
+            effective_type,
+            top_k * 4,
+        )?;
+
+        let mut selected: Vec<db::DocumentHit> = Vec::new();
+        for hit in hits {
+            if let Some(set) = &id_set {
+                if !set.contains(&hit.id) {
+                    continue;
+                }
+            }
+            if let Some(t) = &tag_filter {
+                let has_tag = hit
+                    .tags
+                    .split([',', '，', ';', '；'])
+                    .any(|item| item.trim().to_lowercase() == *t);
+                if !has_tag {
+                    continue;
+                }
+            }
+            selected.push(hit);
+            if selected.len() >= top_k {
+                break;
+            }
+        }
+
+        // 若混合检索结果为空但用户限定了 doc_ids 或标签，兜底直接读取限定范围内的最新文档
+        if selected.is_empty() {
+            let docs = db::list_documents(&conn, effective_type)?;
+            for doc in docs {
+                if let Some(set) = &id_set {
+                    if !set.contains(&doc.id) {
+                        continue;
+                    }
+                }
+                if let Some(t) = &tag_filter {
+                    let has_tag = doc
+                        .tags
+                        .split([',', '，', ';', '；'])
+                        .any(|item| item.trim().to_lowercase() == *t);
+                    if !has_tag {
+                        continue;
+                    }
+                }
+                selected.push(db::DocumentHit {
+                    snippet: doc.summary.clone(),
+                    id: doc.id,
+                    doc_type: doc.doc_type,
+                    title: doc.title,
+                    rel_path: doc.rel_path,
+                    tags: doc.tags,
+                    summary: doc.summary,
+                    updated_at: doc.updated_at,
+                });
+                if selected.len() >= top_k {
+                    break;
+                }
+            }
+        }
+        selected
+    };
+
+    if candidates.is_empty() {
+        return Ok(KnowledgeQaResultDto {
+            answer: "当前筛选范围内没有找到可参考的文档，请放宽标签/文档范围或先导入相关资料。"
+                .to_string(),
+            mode: "local_extract".to_string(),
+            model: None,
+            citations: Vec::new(),
+            searched_count: 0,
+        });
+    }
+
+    let mut citations = Vec::with_capacity(candidates.len());
+    let mut context_blocks = Vec::with_capacity(candidates.len());
+
+    for (idx, doc) in candidates.iter().enumerate() {
+        let num = idx + 1;
+        let full_text = workspace::read_document(&root, &doc.rel_path).unwrap_or_default();
+        let body = strip_frontmatter_for_qa(&full_text);
+        let excerpt_src = if !doc.snippet.trim().is_empty() {
+            doc.snippet.trim().to_string()
+        } else {
+            truncate_chars(body, 220)
+        };
+        let prompt_body = truncate_chars(body, 1800);
+
+        citations.push(KnowledgeCitationDto {
+            index: num,
+            doc_id: doc.id.clone(),
+            doc_type: doc.doc_type.clone(),
+            title: doc.title.clone(),
+            rel_path: doc.rel_path.clone(),
+            tags: doc.tags.clone(),
+            excerpt: excerpt_src,
+        });
+
+        context_blocks.push(format!(
+            "[{num}] 标题：{}\n路径：{}\n标签：{}\n正文节选：\n{}\n",
+            doc.title,
+            doc.rel_path,
+            if doc.tags.trim().is_empty() {
+                "无"
+            } else {
+                doc.tags.trim()
+            },
+            prompt_body
+        ));
+    }
+
+    let searched_count = citations.len();
+
+    if cfg.is_chat_ready() {
+        let system_prompt = "你是 WorkSinan 知识库问答助手。请严格基于下方提供的参考文档片段回答用户问题，并在每个关键结论后使用方括号标注原文引用编号（例如 [1]、[2]）。如果参考资料中找不到足够依据，请明确说明缺失部分，不要编造未出现的事实。请使用清晰简洁的中文 Markdown 输出。";
+        let user_prompt = format!(
+            "用户问题：{q}\n\n参考文档片段（共 {searched_count} 篇）：\n\n{}",
+            context_blocks.join("\n---\n")
+        );
+        match crate::cloud_llm::chat_text(&cfg, system_prompt, &user_prompt).await {
+            Ok((answer, _tokens)) => {
+                return Ok(KnowledgeQaResultDto {
+                    answer,
+                    mode: "cloud_llm".to_string(),
+                    model: Some(cfg.model.clone()),
+                    citations,
+                    searched_count,
+                });
+            }
+            Err(err) => {
+                let mut fallback =
+                    format!("云端大模型调用失败（{err}），以下为本地检索到的相关原文摘录：\n\n");
+                for c in &citations {
+                    fallback.push_str(&format!("- **[{}] {}**：{}\n", c.index, c.title, c.excerpt));
+                }
+                return Ok(KnowledgeQaResultDto {
+                    answer: fallback,
+                    mode: "local_extract".to_string(),
+                    model: None,
+                    citations,
+                    searched_count,
+                });
+            }
+        }
+    }
+
+    let mut local_answer = String::from(
+        "当前未配置云端大模型，已为你通过本地混合检索定位到以下最相关文档（在「系统设置 → 云端大模型」配置后可自动综合归纳）：\n\n",
+    );
+    for c in &citations {
+        local_answer.push_str(&format!("- **[{}] {}**：{}\n", c.index, c.title, c.excerpt));
+    }
+
+    Ok(KnowledgeQaResultDto {
+        answer: local_answer,
+        mode: "local_extract".to_string(),
+        model: None,
+        citations,
+        searched_count,
+    })
+}

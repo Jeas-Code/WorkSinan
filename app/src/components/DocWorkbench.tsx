@@ -7,6 +7,7 @@ import {
   FileUp,
   FolderInput,
   Loader2,
+  MessageSquareQuote,
   Plus,
   RefreshCw,
 } from "lucide-react";
@@ -47,6 +48,7 @@ import {
 import { DocSidebar } from "./doc-workbench/DocSidebar";
 import { DocEditorPane } from "./doc-workbench/DocEditorPane";
 import type { EditorMode } from "./doc-workbench/DocEditorPane";
+import { KnowledgeQaDrawer } from "./doc-workbench/KnowledgeQaDrawer";
 
 interface DocWorkbenchProps {
   bootstrap: Bootstrap;
@@ -91,6 +93,7 @@ export default function DocWorkbench({
   const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState(() => initialCache.query);
   const [tagFilter, setTagFilter] = useState(() => initialCache.tagFilter);
+  const [showQaDrawer, setShowQaDrawer] = useState(false);
   const [hits, setHits] = useState<DocumentHit[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [mode, setMode] = useState<EditorMode>(() => initialCache.mode);
@@ -803,6 +806,13 @@ export default function DocWorkbench({
           <SecondaryButton onClick={() => void rescan()} title="重新扫描磁盘文档">
             <RefreshCw size={14} /> 同步
           </SecondaryButton>
+          <SecondaryButton
+            onClick={() => setShowQaDrawer((v) => !v)}
+            title="针对当前筛选文档或标签进行跨文档提问并附带原文引用"
+            className={showQaDrawer ? "border-indigo-300 bg-indigo-50 text-indigo-700" : undefined}
+          >
+            <MessageSquareQuote size={14} /> 跨文档问答
+          </SecondaryButton>
           <PrimaryButton onClick={() => setShowNew(true)}>
             <Plus size={15} /> {newLabel}
           </PrimaryButton>
@@ -934,6 +944,28 @@ export default function DocWorkbench({
             />
           </div>
         )}
+
+        <KnowledgeQaDrawer
+          open={showQaDrawer}
+          onClose={() => setShowQaDrawer(false)}
+          docType={docType}
+          activeTag={tagFilter || null}
+          filteredDocs={filtered}
+          currentDoc={selected}
+          notify={notify}
+          onSelectCitation={(cit) => {
+            const match =
+              docs.find((d) => d.id === cit.docId || d.relPath === cit.relPath) ??
+              filtered.find((d) => d.id === cit.docId || d.relPath === cit.relPath);
+            if (match) {
+              void openDoc(match);
+            } else {
+              void api
+                .openDocument(cit.relPath)
+                .catch((error) => notify(errText(error), "error"));
+            }
+          }}
+        />
       </div>
 
       <CreateDocModal

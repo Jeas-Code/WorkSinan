@@ -1,8 +1,8 @@
 mod artifacts;
 mod cloud;
-mod context;
+pub(crate) mod context;
 mod desktop;
-mod process;
+pub(crate) mod process;
 mod usage;
 
 use std::collections::HashMap;

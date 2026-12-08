@@ -10,9 +10,11 @@ pub mod import;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
+pub mod quick_chat;
 pub mod runner;
 pub mod scheduler;
 pub mod task_io;
+pub mod tunnel;
 pub mod watch_folders;
 pub mod workspace;
 pub mod workspace_sync;
@@ -109,15 +111,75 @@ pub struct AppState {
     pub(crate) scheduler_status: Arc<Mutex<SchedulerStatus>>,
     pub(crate) import_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub(crate) active_imports: Arc<AtomicUsize>,
+    pub(crate) tunnel: Arc<Mutex<tunnel::TunnelRuntime>>,
+    pub(crate) quick_chat_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+}
+
+pub(crate) fn toggle_quick_capture_window(app: &AppHandle) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("quick-capture") else {
+        return Err("未找到悬浮快记窗口".to_string());
+    };
+    let visible = win.is_visible().unwrap_or(false);
+    if visible {
+        let _ = win.hide();
+        Ok(false)
+    } else {
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit("quick-capture-opened", json!({}));
+        Ok(true)
+    }
+}
+
+pub(crate) fn hide_quick_capture_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("quick-capture") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_quick_capture_shortcut(
+    app: &AppHandle,
+    enabled: bool,
+    shortcut_str: &str,
+) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+    if !enabled {
+        return Ok(());
+    }
+    let shortcut: Shortcut = shortcut_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("快捷键格式无效（{shortcut_str}）: {e}"))?;
+    manager
+        .on_shortcut(shortcut, |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                let _ = toggle_quick_capture_window(app_handle);
+            }
+        })
+        .map_err(|e| format!("注册全局快捷键失败（可能与其他应用冲突）: {e}"))?;
+    Ok(())
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), String> {
+    let quick = MenuItem::with_id(
+        app,
+        "quick-capture",
+        "快捷提问 / 悬浮快记",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let quit = MenuItem::with_id(app, "quit", "退出 WorkSinan", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let menu =
-        Menu::with_items(app, &[&show, &quit]).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let menu = Menu::with_items(app, &[&quick, &show, &quit])
+        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
         .map_err(|e| format!("加载托盘图标失败: {e}"))?;
 
@@ -127,13 +189,21 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "quick-capture" => {
+                let _ = toggle_quick_capture_window(app);
+            }
             "show" => {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                if let Some(st) = app.try_state::<AppState>() {
+                    tunnel::stop_cloudflare_tunnel(&st.tunnel);
+                }
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -269,6 +339,8 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         scheduler_status: Arc::new(Mutex::new(SchedulerStatus::default())),
         import_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
         active_imports: Arc::new(AtomicUsize::new(0)),
+        tunnel: Arc::new(Mutex::new(tunnel::TunnelRuntime::default())),
+        quick_chat_cancels: Arc::new(Mutex::new(HashMap::new())),
     };
     app.manage(state);
 
@@ -312,6 +384,14 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     ) {
         logging::append_app_log(&root, &format!("[watch-folders] 启动外部目录监听失败: {e}"));
     }
+    let qc_cfg = state
+        .config
+        .read()
+        .map(|b| b.tools.quick_capture.clone())
+        .unwrap_or_default();
+    if let Err(e) = apply_quick_capture_shortcut(app, qc_cfg.enabled, &qc_cfg.shortcut) {
+        logging::append_app_log(&root, &format!("[quick-capture] 注册全局快捷键失败: {e}"));
+    }
     logging::append_app_log(&root, "WorkSinan 启动完成");
     Ok(())
 }
@@ -333,6 +413,8 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -341,11 +423,27 @@ pub fn run() {
             init_app(app.handle())?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::Focused(false) if window.label() == "quick-capture" => {
+                let hide_on_blur = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|st| {
+                        st.config
+                            .read()
+                            .ok()
+                            .map(|b| b.tools.quick_capture.hide_on_blur)
+                    })
+                    .unwrap_or(false);
+                if hide_on_blur {
+                    let _ = window.hide();
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::get_bootstrap,
@@ -418,7 +516,20 @@ pub fn run() {
             commands::system::run_workspace_git_sync,
             commands::system::export_workspace_snapshot,
             commands::system::import_workspace_snapshot,
+            commands::system::save_quick_capture_config,
+            commands::system::toggle_quick_capture,
+            commands::system::hide_quick_capture,
+            commands::system::focus_main_window,
+            commands::system::quick_chat_ask,
+            commands::system::quick_chat_abort,
+            commands::system::get_tunnel_status,
+            commands::system::start_cloudflare_tunnel,
+            commands::system::stop_cloudflare_tunnel,
+            commands::system::save_updater_config,
+            commands::system::check_app_update,
+            commands::system::install_app_update,
             commands::docs::ocr_workspace_doc,
+            commands::docs::ask_knowledge_base,
             commands::system::set_workspace,
             commands::system::get_autostart_enabled,
             commands::system::set_autostart_enabled,

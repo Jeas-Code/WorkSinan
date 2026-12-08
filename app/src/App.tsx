@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Palette,
   Settings2,
+  Sparkles,
   XCircle,
 } from "lucide-react";
 import { api } from "./lib/api";
@@ -203,6 +204,24 @@ export default function App() {
     invalidateDocCache("meeting");
     notify(`新会议文档已入库：${payload.title}`, "success");
   });
+  useTauriEvent<{ tab?: string | null }>("navigate-main", (payload) => {
+    const allowed = [
+      "tasks",
+      "board",
+      "chat",
+      "employees",
+      "knowledge",
+      "meetings",
+      "monitor",
+      "settings",
+    ] as const;
+    if (
+      payload?.tab &&
+      (allowed as readonly string[]).includes(payload.tab)
+    ) {
+      setView(payload.tab as (typeof allowed)[number]);
+    }
+  });
 
   // 持久化群聊未读红点，并在切入当前群组时自动清零
   useEffect(() => {
@@ -346,8 +365,38 @@ export default function App() {
             })}
           </nav>
 
-          {/* 快捷主题皮肤与自定义背景入口 */}
-          <div className="px-2.5 pb-2 pt-2">
+          {/* 悬浮快记助手与主题皮肤快捷入口 */}
+          <div className="space-y-1.5 px-2.5 pb-2 pt-2">
+            <button
+              type="button"
+              onClick={() =>
+                api
+                  .toggleQuickCapture()
+                  .catch((error) => notify(errText(error), "error"))
+              }
+              className="ws-sidebar-nav-idle flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left text-xs transition"
+              title="呼出或隐藏全局悬浮快记助手"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-violet-500 text-white shadow-sm ring-1 ring-white/30">
+                  <Sparkles size={12} />
+                </span>
+                <span className="truncate font-medium text-white/95">
+                  悬浮助手
+                </span>
+              </span>
+              <span
+                className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[9.5px]"
+                style={{
+                  background: "var(--ws-sidebar-hover-bg)",
+                  color: "var(--ws-sidebar-muted)",
+                }}
+              >
+                {(bootstrap.quickCapture?.shortcut || "⌘⇧Space")
+                  .replace("CommandOrControl", "⌘")
+                  .replace(/\+/g, "")}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => setShowThemeModal(true)}

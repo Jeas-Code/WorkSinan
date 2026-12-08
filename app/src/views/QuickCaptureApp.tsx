@@ -1,0 +1,1154 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AppWindow,
+  BookOpen,
+  Bot,
+  Check,
+  CheckCircle2,
+  ClipboardCheck,
+  Cloud,
+  Copy,
+  ExternalLink,
+  FileText,
+  FolderOpen,
+  ImagePlus,
+  ListPlus,
+  Loader2,
+  MessageSquare,
+  Send,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api } from "../lib/api";
+import { useTauriEvent } from "../lib/useTauriEvent";
+import type {
+  AttachmentInput,
+  Bootstrap,
+  DigitalEmployee,
+  ToolInfo,
+} from "../lib/types";
+import { cn, errText } from "../lib/utils";
+
+type PanelMode = "chat" | "todo";
+type EngineGroup = "tools" | "employees";
+
+interface StagedAttachment {
+  id: string;
+  name: string;
+  kind: "image" | "file";
+  size?: number;
+  previewUrl?: string;
+  input: AttachmentInput;
+}
+
+interface QuickMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  engineLabel?: string;
+  status?: "streaming" | "done" | "error" | "aborted";
+  attachments?: Array<{ name: string; kind: "image" | "file"; previewUrl?: string }>;
+  promptForSave?: string;
+}
+
+interface QuickChatStreamEvent {
+  requestId: string;
+  kind: "chunk" | "done" | "error" | "aborted" | string;
+  content: string;
+  engineLabel?: string | null;
+}
+
+function toolBadgeMeta(tool: ToolInfo): {
+  label: string;
+  icon: typeof Terminal;
+  color: string;
+} {
+  const mode = tool.mode.toLowerCase();
+  if (mode === "cloud" || tool.key === "cloud_llm") {
+    return {
+      label: "云端",
+      icon: Cloud,
+      color: "bg-violet-100 text-violet-700 border-violet-200",
+    };
+  }
+  if (mode === "gui" || mode === "desktop") {
+    return {
+      label: "应用",
+      icon: AppWindow,
+      color: "bg-sky-100 text-sky-700 border-sky-200",
+    };
+  }
+  return {
+    label: "CLI",
+    icon: Terminal,
+    color: "bg-emerald-100 text-emerald-700 border-emerald-200",
+  };
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("读取粘贴文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function formatBytes(size?: number): string {
+  if (!size || size <= 0) return "";
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function extractTitle(content: string): string {
+  const firstLine =
+    content
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "快捷记录";
+  const cleaned = firstLine.replace(/^#+\s*/, "").trim();
+  if (cleaned.length <= 42) return cleaned || "快捷记录";
+  return `${cleaned.slice(0, 42)}…`;
+}
+
+export default function QuickCaptureApp() {
+  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
+  const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
+  const [panelMode, setPanelMode] = useState<PanelMode>("chat");
+  const [engineGroup, setEngineGroup] = useState<EngineGroup>("tools");
+  const [selectedTool, setSelectedTool] = useState<string>("");
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>("");
+
+  const [messages, setMessages] = useState<QuickMessage[]>([]);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [content, setContent] = useState("");
+  const [workDir, setWorkDir] = useState("");
+  const [priority, setPriority] = useState<number>(1);
+  const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [savingTodo, setSavingTodo] = useState(false);
+  const [toast, setToast] = useState<{
+    text: string;
+    tone: "info" | "success" | "error";
+    taskId?: string;
+  } | null>(null);
+
+  const [inputHeight, setInputHeight] = useState<number>(() => {
+    const saved = Number(window.localStorage.getItem("ws.quick.inputHeight"));
+    return Number.isFinite(saved) && saved >= 56 && saved <= 260 ? saved : 78;
+  });
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const showToast = useCallback(
+    (text: string, tone: "info" | "success" | "error" = "info", taskId?: string) => {
+      setToast({ text, tone, taskId });
+    },
+    [],
+  );
+
+  const loadContext = useCallback(async () => {
+    try {
+      const [bs, emps] = await Promise.all([
+        api.getBootstrap(),
+        api.listEmployees(true).catch(() => []),
+      ]);
+      setBootstrap(bs);
+      setEmployees(emps);
+      setSelectedTool((prev) => {
+        if (prev && (prev === "cloud_llm" || bs.tools.some((t) => t.key === prev))) {
+          return prev;
+        }
+        if (
+          bs.quickCapture.defaultTool &&
+          bs.tools.some((t) => t.key === bs.quickCapture.defaultTool)
+        ) {
+          return bs.quickCapture.defaultTool;
+        }
+        return bs.tools[0]?.key ?? "cloud_llm";
+      });
+      setSelectedEmployeeId((prev) => {
+        if (prev && emps.some((e) => e.id === prev)) return prev;
+        return emps[0]?.id ?? "";
+      });
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void loadContext();
+  }, [loadContext]);
+
+  useTauriEvent("quick-capture-opened", () => {
+    void loadContext();
+    window.setTimeout(() => textareaRef.current?.focus(), 60);
+  });
+
+  useTauriEvent<QuickChatStreamEvent>("quick-chat-event", (ev) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== ev.requestId) return m;
+        if (ev.kind === "chunk") {
+          return {
+            ...m,
+            content: ev.content,
+            engineLabel: ev.engineLabel ?? m.engineLabel,
+            status: "streaming",
+          };
+        }
+        if (ev.kind === "done") {
+          return {
+            ...m,
+            content: ev.content,
+            engineLabel: ev.engineLabel ?? m.engineLabel,
+            status: "done",
+          };
+        }
+        if (ev.kind === "aborted") {
+          return {
+            ...m,
+            content: m.content ? `${m.content}\n\n> 已停止生成` : ev.content,
+            status: "aborted",
+          };
+        }
+        return {
+          ...m,
+          content: ev.content,
+          engineLabel: ev.engineLabel ?? m.engineLabel,
+          status: "error",
+        };
+      }),
+    );
+    if (ev.kind !== "chunk") {
+      setActiveRequestId((curr) => (curr === ev.requestId ? null : curr));
+    }
+  });
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void api.hideQuickCapture();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const tools = useMemo(() => bootstrap?.tools ?? [], [bootstrap]);
+  const hasCloudTool = useMemo(
+    () => tools.some((t) => t.key === "cloud_llm" || t.mode.toLowerCase() === "cloud"),
+    [tools],
+  );
+  const activeTool = useMemo(
+    () => tools.find((t) => t.key === selectedTool) ?? null,
+    [tools, selectedTool],
+  );
+  const activeEmployee = useMemo(
+    () => employees.find((e) => e.id === selectedEmployeeId) ?? employees[0] ?? null,
+    [employees, selectedEmployeeId],
+  );
+
+  const currentEngineLabel =
+    engineGroup === "employees"
+      ? activeEmployee
+        ? `@${activeEmployee.name}`
+        : "数字员工"
+      : selectedTool === "cloud_llm"
+        ? "云端大模型"
+        : activeTool?.name ?? "AI";
+
+  const addFilesFromBrowser = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      setToast(null);
+      const added: StagedAttachment[] = [];
+      for (const file of list) {
+        if (file.size > 15 * 1024 * 1024) {
+          showToast(`文件「${file.name}」超过 15 MB 上限，已跳过`, "error");
+          continue;
+        }
+        try {
+          const dataUrl = await fileToBase64(file);
+          const isImage = file.type.startsWith("image/");
+          const fallbackName = isImage
+            ? `截图_${new Date().toISOString().replace(/[:.]/g, "-").slice(11, 19)}.png`
+            : file.name || "附件";
+          added.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: file.name || fallbackName,
+            kind: isImage ? "image" : "file",
+            size: file.size,
+            previewUrl: isImage ? dataUrl : undefined,
+            input: {
+              name: file.name || fallbackName,
+              dataBase64: dataUrl,
+            },
+          });
+        } catch (err) {
+          showToast(errText(err), "error");
+        }
+      }
+      if (added.length > 0) {
+        setAttachments((prev) => [...prev, ...added]);
+      }
+    },
+    [showToast],
+  );
+
+  const handlePaste = useCallback(
+    async (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const pastedFiles: File[] = [];
+      const directFiles = Array.from(e.clipboardData?.files ?? []);
+      if (directFiles.length > 0) {
+        pastedFiles.push(...directFiles);
+      } else {
+        const items = e.clipboardData?.items;
+        if (items) {
+          for (const item of Array.from(items)) {
+            if (item.kind === "file") {
+              const f = item.getAsFile();
+              if (f) pastedFiles.push(f);
+            }
+          }
+        }
+      }
+      if (pastedFiles.length > 0) {
+        e.preventDefault();
+        await addFilesFromBrowser(pastedFiles);
+      }
+    },
+    [addFilesFromBrowser],
+  );
+
+  const handleDrop = useCallback(
+    async (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      setDragging(false);
+      if (e.dataTransfer?.files?.length) {
+        await addFilesFromBrowser(e.dataTransfer.files);
+      }
+    },
+    [addFilesFromBrowser],
+  );
+
+  const pickLocalFiles = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: true,
+        title: "选择要附加的图片或文件",
+      });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      const next: StagedAttachment[] = paths.map((p) => {
+        const name = p.split(/[\\/]/).pop() || p;
+        const isImage = /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
+        return {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name,
+          kind: isImage ? "image" : "file",
+          input: { name, path: p },
+        };
+      });
+      setAttachments((prev) => [...prev, ...next]);
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
+  };
+
+  const pickWorkDir = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "选择绑定工作目录（可选）",
+      });
+      if (typeof picked === "string") setWorkDir(picked);
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
+  };
+
+  const startResizeInput = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = inputHeight;
+      let latestH = startH;
+      const onMove = (ev: MouseEvent) => {
+        latestH = Math.min(260, Math.max(56, startH + (startY - ev.clientY)));
+        setInputHeight(latestH);
+      };
+      const onUp = () => {
+        window.localStorage.setItem("ws.quick.inputHeight", String(Math.round(latestH)));
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [inputHeight],
+  );
+
+  const handleAskDirect = async () => {
+    if (activeRequestId) return;
+    const trimmed = content.trim();
+    if (!trimmed && attachments.length === 0) {
+      showToast("请输入提问内容或粘贴图片/附件", "error");
+      textareaRef.current?.focus();
+      return;
+    }
+
+    const requestId = `qc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const userPrompt =
+      trimmed || `请结合附带的 ${attachments.length} 个文件直接解答与分析。`;
+
+    const history = messages
+      .filter((m) => m.status !== "error" && m.content.trim().length > 0)
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const userMsg: QuickMessage = {
+      id: `${requestId}-u`,
+      role: "user",
+      content: userPrompt,
+      attachments: attachments.map((a) => ({
+        name: a.name,
+        kind: a.kind,
+        previewUrl: a.previewUrl,
+      })),
+    };
+    const assistantMsg: QuickMessage = {
+      id: requestId,
+      role: "assistant",
+      content: "",
+      engineLabel: currentEngineLabel,
+      status: "streaming",
+      promptForSave: userPrompt,
+    };
+
+    const stagedInputs = attachments.map((a) => a.input);
+    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+    setContent("");
+    setAttachments([]);
+    setToast(null);
+    setActiveRequestId(requestId);
+
+    try {
+      await api.quickChatAsk({
+        requestId,
+        prompt: userPrompt,
+        toolKey: engineGroup === "tools" ? selectedTool || "cloud_llm" : null,
+        employeeId: engineGroup === "employees" ? activeEmployee?.id ?? null : null,
+        history,
+        attachments: stagedInputs,
+        workDir: workDir.trim() || null,
+      });
+    } catch (error) {
+      setActiveRequestId(null);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === requestId
+            ? { ...m, content: errText(error), status: "error" }
+            : m,
+        ),
+      );
+    }
+  };
+
+  const handleAbort = async () => {
+    if (!activeRequestId) return;
+    await api.quickChatAbort(activeRequestId).catch(() => false);
+  };
+
+  const handleSaveTodoOnly = async () => {
+    const trimmed = content.trim();
+    if (!trimmed && attachments.length === 0) {
+      showToast("请输入待办内容或附加文件", "error");
+      return;
+    }
+    setSavingTodo(true);
+    setToast(null);
+    try {
+      const title = trimmed ? extractTitle(trimmed) : `附件待办：${attachments[0]?.name}`;
+      const created = await api.createTask({
+        title,
+        description: trimmed || `包含 ${attachments.length} 个附件`,
+        assignedTool: activeTool?.key ?? null,
+        autoRun: false,
+        priority,
+        workDir: workDir.trim() || null,
+        tags: ["随手记"],
+      });
+      if (attachments.length > 0) {
+        await api.saveTaskAttachments(
+          created.id,
+          attachments.map((a) => a.input),
+        );
+      }
+      setContent("");
+      setAttachments([]);
+      showToast(`已记录待办「${title}」`, "success", created.id);
+    } catch (error) {
+      showToast(errText(error), "error");
+    } finally {
+      setSavingTodo(false);
+    }
+  };
+
+  const handleCopyReply = (msg: QuickMessage) => {
+    navigator.clipboard
+      .writeText(msg.content)
+      .then(() => {
+        setCopiedId(msg.id);
+        window.setTimeout(() => setCopiedId((c) => (c === msg.id ? null : c)), 1500);
+      })
+      .catch(() => showToast("复制失败", "error"));
+  };
+
+  const handleConvertReplyToTask = async (msg: QuickMessage) => {
+    try {
+      const title = extractTitle(msg.promptForSave || msg.content);
+      const created = await api.createTask({
+        title,
+        description: `【原提问】\n${msg.promptForSave ?? ""}\n\n【${msg.engineLabel ?? "AI"} 回复】\n${msg.content}`,
+        assignedTool: activeTool?.key ?? null,
+        autoRun: false,
+        priority: 1,
+        workDir: workDir.trim() || null,
+        tags: ["悬浮对话转存"],
+      });
+      showToast(`已转存为待办「${title}」`, "success", created.id);
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
+  };
+
+  const handleSaveReplyToKnowledge = async (msg: QuickMessage) => {
+    try {
+      const title = extractTitle(msg.promptForSave || msg.content);
+      const doc = await api.createDocument("knowledge", title, ["悬浮对话"]);
+      const body = `# ${title}\n\n## 提问\n${msg.promptForSave ?? ""}\n\n## ${msg.engineLabel ?? "AI"} 回答\n${msg.content}\n`;
+      await api.saveDocument(doc.relPath, body);
+      showToast(`已保存到知识库《${title}》`, "success");
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
+  };
+
+  const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (panelMode === "chat") {
+        void handleAskDirect();
+      } else {
+        void handleSaveTodoOnly();
+      }
+    }
+  };
+
+  return (
+    <div
+      className="flex h-screen w-screen items-center justify-center bg-transparent p-2 select-none"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
+      onDrop={(e) => void handleDrop(e)}
+    >
+      <div
+        className={cn(
+          "relative flex h-full w-full flex-col overflow-hidden rounded-2xl border bg-white/95 shadow-[0_24px_64px_-12px_rgba(15,23,42,0.35)] backdrop-blur-xl transition-all",
+          dragging
+            ? "border-indigo-500 ring-4 ring-indigo-500/20"
+            : "border-slate-200/90",
+        )}
+      >
+        {/* 边缘隐形缩放热区 + 右下角斜纹缩放手柄 */}
+        <div
+          onMouseDown={() => void getCurrentWindow().startResizeDragging("West")}
+          className="absolute bottom-3 left-0 top-3 z-20 w-1.5 cursor-ew-resize"
+        />
+        <div
+          onMouseDown={() => void getCurrentWindow().startResizeDragging("East")}
+          className="absolute bottom-3 right-0 top-3 z-20 w-1.5 cursor-ew-resize"
+        />
+        <div
+          onMouseDown={() => void getCurrentWindow().startResizeDragging("South")}
+          className="absolute bottom-0 left-3 right-3 z-20 h-1.5 cursor-ns-resize"
+        />
+        <div
+          onMouseDown={() => void getCurrentWindow().startResizeDragging("SouthEast")}
+          title="拖拽调整悬浮窗大小"
+          className="absolute bottom-0 right-0 z-30 flex h-4 w-4 cursor-nwse-resize items-end justify-end p-0.5 text-slate-400/80 hover:text-indigo-600"
+        >
+          <svg viewBox="0 0 10 10" className="h-2.5 w-2.5" aria-hidden="true">
+            <path
+              d="M9 1L1 9M9 5L5 9M9 8.5L8.5 9"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
+
+        {/* 顶部拖拽栏 + 模式切换 */}
+        <div
+          data-tauri-drag-region
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 bg-gradient-to-r from-slate-50/90 via-white to-indigo-50/40 px-4 py-2.5 cursor-grab active:cursor-grabbing"
+        >
+          <div className="flex items-center gap-2" data-tauri-drag-region>
+            <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-sm">
+              <Sparkles size={14} />
+            </div>
+            <span className="text-xs font-semibold tracking-tight text-slate-900">
+              WorkSinan 悬浮助手
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 rounded-xl bg-slate-100/90 p-0.5">
+            <button
+              type="button"
+              onClick={() => setPanelMode("chat")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition",
+                panelMode === "chat"
+                  ? "bg-white text-indigo-700 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900",
+              )}
+            >
+              <MessageSquare size={12} /> AI 快捷对话
+            </button>
+            <button
+              type="button"
+              onClick={() => setPanelMode("todo")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition",
+                panelMode === "todo"
+                  ? "bg-white text-indigo-700 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900",
+              )}
+            >
+              <ClipboardCheck size={12} /> 随手记待办
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1">
+            {panelMode === "chat" && messages.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeRequestId) void handleAbort();
+                  setMessages([]);
+                  setToast(null);
+                }}
+                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                title="清空当前对话，开启新会话"
+              >
+                <Trash2 size={14} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void api.hideQuickCapture()}
+              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+              title="隐藏悬浮窗 (Esc)"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+
+        {/* 主体区域 */}
+        {panelMode === "chat" ? (
+          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
+            {messages.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center text-center px-6">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 text-indigo-600 ring-1 ring-indigo-100">
+                  <Sparkles size={20} />
+                </div>
+                <p className="mt-3 text-sm font-semibold text-slate-800">
+                  直连 AI 实时对话，不产生待办污染
+                </p>
+                <p className="mt-1 max-w-md text-[11.5px] leading-relaxed text-slate-500">
+                  在下方选好 Claude Code / Codex / 云端大模型 / 桌面 AI 应用或 @数字员工，直接粘贴截图或拖入附件提问，回复实时展示在这里。
+                </p>
+              </div>
+            ) : (
+              messages.map((msg) =>
+                msg.role === "user" ? (
+                  <div key={msg.id} className="flex justify-end">
+                    <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-indigo-600 px-3.5 py-2.5 text-xs leading-relaxed text-white shadow-sm">
+                      {msg.attachments && msg.attachments.length > 0 ? (
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {msg.attachments.map((att, idx) =>
+                            att.kind === "image" && att.previewUrl ? (
+                              <img
+                                key={idx}
+                                src={att.previewUrl}
+                                alt={att.name}
+                                className="h-14 w-16 rounded-lg border border-white/25 object-cover"
+                              />
+                            ) : (
+                              <span
+                                key={idx}
+                                className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[10.5px]"
+                              >
+                                <FileText size={11} /> {att.name}
+                              </span>
+                            ),
+                          )}
+                        </div>
+                      ) : null}
+                      <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={msg.id} className="flex justify-start">
+                    <div className="w-full max-w-[92%] rounded-2xl rounded-tl-sm border border-slate-200/90 bg-slate-50/80 px-3.5 py-2.5 shadow-sm">
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 font-medium text-indigo-600">
+                          <Sparkles size={11} />
+                          {msg.engineLabel ?? "AI"}
+                        </span>
+                        {msg.status === "streaming" ? (
+                          <span className="inline-flex items-center gap-1 text-slate-400">
+                            <Loader2 size={11} className="animate-spin" /> 思考与输出中…
+                          </span>
+                        ) : msg.status === "error" ? (
+                          <span className="text-rose-500">执行出错</span>
+                        ) : null}
+                      </div>
+
+                      {msg.content ? (
+                        <div
+                          className={cn(
+                            "prose prose-xs max-w-none break-words text-xs leading-relaxed",
+                            msg.status === "error" ? "text-rose-700" : "text-slate-700",
+                          )}
+                        >
+                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                            {msg.content}
+                          </ReactMarkdown>
+                        </div>
+                      ) : (
+                        <p className="text-[11.5px] text-slate-400">正在等待回复…</p>
+                      )}
+
+                      {msg.status === "done" && msg.content ? (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyReply(msg)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                          >
+                            {copiedId === msg.id ? (
+                              <>
+                                <Check size={11} className="text-emerald-600" /> 已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy size={11} /> 复制回复
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleConvertReplyToTask(msg)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                          >
+                            <ListPlus size={11} /> 转存为待办
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveReplyToKnowledge(msg)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                          >
+                            <BookOpen size={11} /> 存入知识库
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                ),
+              )
+            )}
+            <div ref={chatEndRef} />
+          </div>
+        ) : (
+          <div className="flex-1 flex flex-col justify-center px-5 py-4 text-xs text-slate-500">
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+              <p className="font-medium text-slate-800">随手记待办模式</p>
+              <p className="text-[11.5px] leading-relaxed text-slate-500">
+                在下方输入内容、粘贴截图或附件，点击「保存待办」后将直接写入任务列表（不自动执行）。第一行自动作为待办标题。
+              </p>
+              <div className="flex items-center gap-2 pt-1">
+                <span className="text-[11px] font-medium text-slate-600">优先级：</span>
+                {[
+                  { value: 0, label: "普通" },
+                  { value: 1, label: "高优" },
+                  { value: 2, label: "紧急" },
+                ].map((p) => (
+                  <button
+                    key={p.value}
+                    type="button"
+                    onClick={() => setPriority(p.value)}
+                    className={cn(
+                      "rounded-lg border px-2.5 py-0.5 text-[11px] font-medium transition",
+                      priority === p.value
+                        ? "border-indigo-500 bg-indigo-50 text-indigo-700"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-slate-300",
+                    )}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Toast 反馈条 */}
+        {toast ? (
+          <div
+            className={cn(
+              "mx-4 mb-1.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px]",
+              toast.tone === "error"
+                ? "border-rose-200 bg-rose-50 text-rose-700"
+                : toast.tone === "success"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-indigo-200 bg-indigo-50 text-indigo-700",
+            )}
+          >
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <CheckCircle2 size={12} />
+              {toast.text}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {toast.taskId ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void api.focusMainWindow("tasks", toast.taskId ?? null);
+                    void api.hideQuickCapture();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-emerald-700"
+                >
+                  去主窗口查看 <ExternalLink size={10} />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="opacity-60 hover:opacity-100"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* 底部控制与可拖拽输入区 */}
+        <div className="shrink-0 border-t border-slate-200/80 bg-slate-50/75 px-4 pb-3 pt-1">
+          {/* 拖拽调节输入框高低手柄 */}
+          <div
+            onMouseDown={startResizeInput}
+            onDoubleClick={() => {
+              setInputHeight(78);
+              window.localStorage.setItem("ws.quick.inputHeight", "78");
+            }}
+            title="上下拖拽调整输入框高度（双击恢复默认）"
+            className="group mb-1 flex h-2.5 cursor-ns-resize items-center justify-center"
+          >
+            <span className="h-1 w-10 rounded-full bg-slate-200 transition group-hover:bg-indigo-400" />
+          </div>
+
+          {/* AI 引擎 / 数字员工选择栏（对话模式） */}
+          {panelMode === "chat" ? (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-lg bg-slate-200/70 p-0.5 text-[10.5px]">
+                <button
+                  type="button"
+                  onClick={() => setEngineGroup("tools")}
+                  className={cn(
+                    "rounded-md px-2 py-0.5 font-medium transition",
+                    engineGroup === "tools"
+                      ? "bg-white text-indigo-700 shadow-sm"
+                      : "text-slate-600",
+                  )}
+                >
+                  AI / CLI
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEngineGroup("employees")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition",
+                    engineGroup === "employees"
+                      ? "bg-white text-indigo-700 shadow-sm"
+                      : "text-slate-600",
+                  )}
+                >
+                  <Bot size={10} /> 数字员工
+                </button>
+              </div>
+
+              {engineGroup === "tools" ? (
+                <>
+                  {!hasCloudTool ? (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTool("cloud_llm")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition",
+                        selectedTool === "cloud_llm"
+                          ? "border-indigo-500 bg-indigo-600 text-white"
+                          : "border-slate-200 bg-white text-slate-700 hover:border-indigo-300",
+                      )}
+                    >
+                      <Cloud size={11} /> 云端大模型
+                    </button>
+                  ) : null}
+                  {tools.map((tool) => {
+                    const active = selectedTool === tool.key;
+                    const meta = toolBadgeMeta(tool);
+                    const BadgeIcon = meta.icon;
+                    return (
+                      <button
+                        key={tool.key}
+                        type="button"
+                        onClick={() => setSelectedTool(tool.key)}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition",
+                          active
+                            ? "border-indigo-500 bg-indigo-600 text-white shadow-sm"
+                            : "border-slate-200 bg-white text-slate-700 hover:border-indigo-300",
+                        )}
+                      >
+                        <BadgeIcon size={11} />
+                        <span>{tool.name}</span>
+                        <span
+                          className={cn(
+                            "rounded px-1 text-[9px] border",
+                            active
+                              ? "border-white/30 bg-white/15 text-white"
+                              : meta.color,
+                          )}
+                        >
+                          {meta.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : (
+                employees.map((emp) => {
+                  const active = (activeEmployee?.id ?? "") === emp.id;
+                  return (
+                    <button
+                      key={emp.id}
+                      type="button"
+                      onClick={() => setSelectedEmployeeId(emp.id)}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition",
+                        active
+                          ? "border-indigo-500 bg-indigo-600 text-white shadow-sm"
+                          : "border-slate-200 bg-white text-slate-700 hover:border-indigo-300",
+                      )}
+                    >
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full"
+                        style={{
+                          backgroundColor: active
+                            ? "#ffffff"
+                            : emp.avatarColor || "#6366f1",
+                        }}
+                      />
+                      @{emp.name}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          ) : null}
+
+          {/* 已附加的图片/文件预览 */}
+          {attachments.length > 0 ? (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 max-h-24 overflow-y-auto">
+              {attachments.map((att) =>
+                att.kind === "image" && att.previewUrl ? (
+                  <div
+                    key={att.id}
+                    className="relative h-12 w-14 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm"
+                  >
+                    <img
+                      src={att.previewUrl}
+                      alt={att.name}
+                      className="h-full w-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                      }
+                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/75 text-white hover:bg-rose-600"
+                    >
+                      <X size={9} />
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                  >
+                    <FileText size={12} className="text-indigo-500" />
+                    <span className="max-w-[130px] truncate">{att.name}</span>
+                    {att.size ? (
+                      <span className="text-[9.5px] text-slate-400">
+                        {formatBytes(att.size)}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                      }
+                      className="text-slate-400 hover:text-rose-600"
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ),
+              )}
+            </div>
+          ) : null}
+
+          {/* 输入框 */}
+          <div className="rounded-xl border border-slate-200 bg-white p-2 focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-100 select-text">
+            <textarea
+              ref={textareaRef}
+              autoFocus
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              onPaste={(e) => void handlePaste(e)}
+              onKeyDown={handleTextareaKeyDown}
+              style={{ height: `${inputHeight}px` }}
+              placeholder={
+                panelMode === "chat"
+                  ? `直接向 ${currentEngineLabel} 提问…（⌘/Ctrl+V 粘贴截图/文件，⌘/Ctrl+Enter 发送）`
+                  : "随手记待办，第一行作为标题…（支持粘贴截图或附件，⌘/Ctrl+Enter 保存）"
+              }
+              className="w-full resize-none overflow-y-auto bg-transparent text-xs leading-relaxed text-slate-800 placeholder:text-slate-400 outline-none"
+            />
+
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1.5">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void pickLocalFiles()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                >
+                  <ImagePlus size={12} /> 图片 / 附件
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void pickWorkDir()}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition",
+                    workDir
+                      ? "border-indigo-200 bg-indigo-50 text-indigo-700"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300",
+                  )}
+                  title={workDir || "可选：绑定代码或资料目录"}
+                >
+                  <FolderOpen size={12} />
+                  <span className="max-w-[110px] truncate">
+                    {workDir ? workDir.split(/[\\/]/).pop() : "目录"}
+                  </span>
+                </button>
+                {workDir ? (
+                  <button
+                    type="button"
+                    onClick={() => setWorkDir("")}
+                    className="rounded p-0.5 text-slate-400 hover:text-slate-600"
+                  >
+                    <X size={11} />
+                  </button>
+                ) : null}
+              </div>
+
+              {panelMode === "chat" ? (
+                activeRequestId ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleAbort()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1 text-[11.5px] font-medium text-white shadow-sm hover:bg-rose-700"
+                  >
+                    <Square size={11} /> 停止生成
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleAskDirect()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 px-3.5 py-1 text-[11.5px] font-medium text-white shadow-sm hover:from-indigo-500 hover:to-violet-500"
+                  >
+                    <Send size={12} /> 问 {currentEngineLabel}
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  disabled={savingTodo}
+                  onClick={() => void handleSaveTodoOnly()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1 text-[11.5px] font-medium text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {savingTodo ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <ClipboardCheck size={12} />
+                  )}
+                  保存待办
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {dragging ? (
+          <div className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-xl border-2 border-dashed border-indigo-400 bg-indigo-50/90 text-xs font-medium text-indigo-700 backdrop-blur-sm">
+            松开鼠标即可附加图片或文件
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

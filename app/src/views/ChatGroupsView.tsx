@@ -136,6 +136,30 @@ export default function ChatGroupsView({
   const [queuedMessageIds, setQueuedMessageIds] = useState<Set<string>>(() => new Set());
   const [abortingIds, setAbortingIds] = useState<Set<string>>(() => new Set());
   const [draft, setDraft] = useState("");
+  const [composerHeight, setComposerHeight] = useState<number>(() => {
+    const saved = Number(window.localStorage.getItem("ws.chat.composerHeight"));
+    return Number.isFinite(saved) && saved >= 72 && saved <= 420 ? saved : 88;
+  });
+  const startResizeComposer = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = composerHeight;
+      let latestH = startH;
+      const onMove = (ev: MouseEvent) => {
+        latestH = Math.min(420, Math.max(72, startH + (startY - ev.clientY)));
+        setComposerHeight(latestH);
+      };
+      const onUp = () => {
+        window.localStorage.setItem("ws.chat.composerHeight", String(Math.round(latestH)));
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [composerHeight],
+  );
   const [sending, setSending] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
   // 正在重新编辑的用户消息 ID（发送后替换原消息并重新触发相关员工）
@@ -1527,6 +1551,17 @@ export default function ChatGroupsView({
                 </div>
               ) : null}
 
+              <div
+                onMouseDown={startResizeComposer}
+                onDoubleClick={() => {
+                  setComposerHeight(88);
+                  window.localStorage.setItem("ws.chat.composerHeight", "88");
+                }}
+                title="上下拖拽调整输入框高度（双击恢复默认）"
+                className="group -mt-1 mb-1.5 flex h-2.5 cursor-ns-resize items-center justify-center"
+              >
+                <span className="h-1 w-10 rounded-full bg-slate-200 transition group-hover:bg-indigo-400" />
+              </div>
               <div className="flex items-end gap-2">
                 <textarea
                   ref={inputRef}
@@ -1534,13 +1569,13 @@ export default function ChatGroupsView({
                   onChange={(e) => handleDraftChange(e.target.value, e.target.selectionStart)}
                   onKeyDown={handleKeyDown}
                   onPaste={handleDraftPaste}
-                  rows={2}
+                  style={{ height: `${composerHeight}px` }}
                   placeholder={
                     editingMessageId
                       ? "编辑消息内容后按 Enter 重新发送（Shift+Enter 换行）…"
                       : "输入指令并 @员工名（支持粘贴截图 / 拖拽 PDF、Word、Excel、图片；Enter 发送，Shift+Enter 换行）…"
                   }
-                  className="max-h-36 flex-1 resize-y rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-5 text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
+                  className="flex-1 resize-none overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-5 text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
                 />
                 <PrimaryButton
                   onClick={() => void handleSend()}

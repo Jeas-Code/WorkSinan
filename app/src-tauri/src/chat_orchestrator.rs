@@ -428,7 +428,10 @@ fn resolve_cli_tool(
     Err("当前没有可用的 CLI 模式 AI 工具，请先检查 tools.yaml 配置与额度".to_string())
 }
 
-fn extract_cli_reply_opt(reply_path: &Path, raw_stdout_lines: &[String]) -> Option<String> {
+pub(crate) fn extract_cli_reply_opt(
+    reply_path: &Path,
+    raw_stdout_lines: &[String],
+) -> Option<String> {
     if let Ok(text) = fs::read_to_string(reply_path) {
         let trimmed = text.trim();
         if !trimmed.is_empty() {

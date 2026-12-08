@@ -34,6 +34,8 @@ import { DesktopAutomationSection } from "./settings/DesktopAutomationSection";
 import { ImPushSection } from "./settings/ImPushSection";
 import { WatchFoldersSection } from "./settings/WatchFoldersSection";
 import { WorkspaceSyncSection } from "./settings/WorkspaceSyncSection";
+import { QuickCaptureSection } from "./settings/QuickCaptureSection";
+import { UpdateSection } from "./settings/UpdateSection";
 
 interface Props {
   bootstrap: Bootstrap;
@@ -227,6 +229,18 @@ export default function SettingsView({
               </div>
             </div>
           </SectionCard>
+
+          <QuickCaptureSection
+            bootstrap={bootstrap}
+            refreshBootstrap={refreshBootstrap}
+            notify={notify}
+          />
+
+          <UpdateSection
+            bootstrap={bootstrap}
+            refreshBootstrap={refreshBootstrap}
+            notify={notify}
+          />
 
           <CloudLlmSection notify={notify} />
 

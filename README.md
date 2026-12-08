@@ -38,16 +38,16 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **主动工作引擎与定时触发器**：
   - 按设定间隔自动扫描定时触发器与待办任务，按优先级、前置依赖链与并发上限自动派发；桌面与 MCP 外部任务同样占用并发位，且对**同一本地工作目录自动执行并发互斥**（不同项目目录可并行，同目录自动串行排队，防止多 CLI 任务互相覆盖仓库文件）。支持配置 **自动召回文档数**（派发与群聊编排前按任务/消息内容自动补全相关知识/会议文档，配置云端向量模型后自动升级为 **FTS5 + 语义向量混合检索**，文档新增或更新后在后台静默增量同步向量，默认 3 篇）、**历史同类成功案例自动召回**（按同工作目录、共享标签与标题关键词自动检索最多 2 份已完成的 `RESULT.md` 作为 Few-Shot 参考注入上下文）、**CLI 默认超时熔断**（默认 1800 秒，防止子进程无限挂起，可按工具覆盖）与**新会议纪要自动提取 `- [ ]` 待办**。巡检同时内置低频自动维护：每 6 小时自动运行零 Token 司南规则体检（发现遗漏待办/异常重试并推送建议），每 24 小时自动执行记忆库去重合并与陈旧归档。设置页展示上次巡检、派发数量、跳过原因与下次巡检时间。
   - **定时触发器（周期自动建单 / 定时流水线）**：在「系统设置」页创建每日固定时刻（`daily`，`HH:MM`）、每周指定星期/工作日/周末（`weekly`，如 `workdays 09:00`、`1,3,5 18:00`）或固定间隔（`interval`，5–10080 分钟）触发器，支持生成单个待办（可指派数字员工 `employee_id` 自动继承其工具、工作目录与验收命令）或直接绑定 Playbook 流水线模板（`playbook_id`），任务标题/流水线主题与描述支持 `{date}` 占位符，可绑定关联知识库 / 会议文档（`context_doc_ids`），配置自动派发、验收命令与自动完成，也支持「立即试跑」随时验证。
-- **知识库（FTS5 + 语义向量混合检索与上下文预算）**：以 Markdown + YAML Frontmatter 沉淀资料，全文检索采用 **SQLite FTS5 + BM25 相关性排序**（内置纯 Rust CJK 预处理，零词典依赖支持单字 / 双字 / 中英混排短语检索，标题 / 标签 / 摘要 / 正文加权排序，无命中时自动回退 `LIKE`），配置云端向量模型后前端搜索栏与 MCP 自动升级为 **FTS5 + 语义向量 RRF 混合检索**，新建、保存、导入与群聊沉淀的文档均在后台静默增量同步向量索引。支持标签筛选、文档重命名（自动同步更新已关联任务的文档引用 ID）、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图（支持 HTML / SVG 代码块沙箱实时预览与源码切换，内置页签状态、正文与资源 LRU 缓存实现页面秒切，且后端文档读写均异步化并按文件 mtime 增量同步），有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（支持 md / txt / csv / Word / Excel / PowerPoint / PDF / ZIP 压缩包 / 结构化文本转 Markdown，以及图片与音视频资源归档至 `data/assets/` 并通过 `worksinan-asset://` 内嵌预览或播放）。派发生成上下文文件时内置**字符预算保护**（总预算 36,000 字符、单篇上限 12,000 字符），超限自动保留标题大纲与截断摘要或降级为索引卡片，引导 AI 通过 MCP 按需精读全文。
+- **知识库（FTS5 + 语义向量混合检索、跨文档问答与上下文预算）**：以 Markdown + YAML Frontmatter 沉淀资料，全文检索采用 **SQLite FTS5 + BM25 相关性排序**（内置纯 Rust CJK 预处理，零词典依赖支持单字 / 双字 / 中英混排短语检索，标题 / 标签 / 摘要 / 正文加权排序，无命中时自动回退 `LIKE`），配置云端向量模型后前端搜索栏与 MCP 自动升级为 **FTS5 + 语义向量 RRF 混合检索**，新建、保存、导入与群聊沉淀的文档均在后台静默增量同步向量索引；内置**知识库跨文档问答抽屉**，可按文档类型、标签或指定文档范围发起问答，已配置云端模型时生成带 `[1]`/`[2]` 原文引用的综合回答，未配置时自动降级返回相关原文摘录。支持标签筛选、文档重命名（自动同步更新已关联任务的文档引用 ID）、标签编辑、保存历史版本（保留最近 20 份，可先预览再一键恢复）、系统编辑器打开；编辑器提供「编辑 / 分屏 / 预览」三种视图（支持 HTML / SVG 代码块沙箱实时预览与源码切换，内置页签状态、正文与资源 LRU 缓存实现页面秒切，且后端文档读写均异步化并按文件 mtime 增量同步），有未保存修改时切换文档、重命名或恢复版本都会先确认。工具栏的「导入文件 / 导入目录」可把本地资料批量导入（支持 md / txt / csv / Word / Excel / PowerPoint / PDF / ZIP 压缩包 / 结构化文本转 Markdown，以及图片与音视频资源归档至 `data/assets/` 并通过 `worksinan-asset://` 内嵌预览或播放）。派发生成上下文文件时内置**字符预算保护**（总预算 36,000 字符、单篇上限 12,000 字符），超限自动保留标题大纲与截断摘要或降级为索引卡片，引导 AI 通过 MCP 按需精读全文。
 - **会议中心、智能提炼与双目录实时监听**：记录会议纪要，支持一键「智能提炼」（优先调用云端模型、未配置或离线时自动回退零 Token 规则引擎），结构化输出**核心结论摘要、关键决策、风险卡点与显性/隐性行动项**，可一键将摘要插入纪要顶部、将关键决策沉淀为长期记忆，或批量创建带会议上下文的任务；同时保留「提取待办」快速转换 `- [ ]` 与「导入文件 / 导入目录」批量导入。`data/meetings/` 与 `data/knowledge/` 两个目录均被实时监听，外部新增或编辑 Markdown 文件会自动同步入库（会议纪要新增时弹出通知并自动提取隐性决策与风险，开启 `auto_extract_meeting_todos` 后还会自动提取 `- [ ]` 生成带「会议待办」标签的任务）。
 - **外部监控目录（Watch Folders）**：在「系统设置」页可添加只读外部监控目录（例如微信 / 飞书的本地文件下载目录），内置一键探测本机常见微信（Windows/macOS 3.x 与 4.x）及飞书下载路径，并强制阻止与工作区重叠避免死循环。实时监听经 1500ms 防抖、写入稳定性校验并自动忽略临时/隐藏/Office 锁文件后，自动将 `.md` / `.txt` / `.csv` / `.docx` / `.xlsx` / `.pdf` 转为 Markdown 入库；支持指定目标分类（`knowledge` / `meeting` / `auto` 按文件名会议关键词自动分流）、目标子目录与自动标签。采用 **SHA-256 内容哈希全局去重**（避免多群转发副本重复入库），同路径文件更新时自动覆写原目标文档并在 `document_versions` 留存历史快照，同时支持手动立即扫描与查看同步记录。
 - **额度与工具监控**：内置 Codex CLI、Claude Code、Antigravity CLI、Codex Desktop、Antigravity IDE、Claude Desktop、Gemini Desktop、WorkBuddy、TRAE CN、Cursor 十个工具预设；按系统 PATH 探测可执行文件路径与版本并显示在线状态。统计近 5 小时 / 今日 / 本月的调用量与月度 Token、费用，按阈值分为「正常 / 接近上限（默认 80%）/ 已超限」，超限时若配置了 `fallback_tools` 会**自动降级切换**至可用备用 CLI 并通知，否则拒绝派发；结构化用量解析失败时显式标注「未取到」，达到阈值触发系统通知。支持人工校准 Token 与费用、重置单个或全部工具统计，并按条查看最近 120 条消耗流水。
 - **云端大模型直跑与桌面应用自动化**：配置云端 OpenAI 兼容模型后，任务工作台与主动巡检可直接选择 `cloud_llm` 后台直跑模式（复用数字员工权限边界、进程内 MCP 工具调用与多模态图片附件，直接生成 `RESULT.md`）；在「系统设置」可为每个桌面 AI 应用独立配置唤起后自动粘贴（`auto_paste`，默认延迟 1800ms）、自动发送（`auto_submit`）与 MCP 精简领取口令（`mcp_short_prompt`）。
 - **图片与扫描件 OCR 识字**：导入图片/扫描件 PDF 时若本机已安装 `tesseract`（及可选 `pdftoppm`）会自动离线提取中英文文字进入 FTS5 索引；知识库与会议编辑器也支持一键「OCR 识字」（本地优先，云端视觉模型兜底）。
-- **外部 IM 双向触达与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知，配合 `POST /webhook/task/reply` 接口实现远程回复与审批；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。
-- **本地 MCP Server 与 Webhook 双向接口**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **18 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问与参谋建议回写；同端口提供 `POST /webhook/task` 自动建单与 `POST /webhook/task/reply` 远程澄清/审批接口（支持 Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **外部 IM 双向触达、内网穿透与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知（飞书配置公网回调后自动升级为带审批按钮的交互卡片），并通过 `/webhook/im/feishu`、`/webhook/im/dingtalk`、`/webhook/im/wecom` 及 `POST /webhook/task/reply` 接收手机端远程审批、回复澄清与文本指令；内置本机 `cloudflared`（一键启停 Cloudflare Quick Tunnel）与 `tailscale` 探测辅助打通公网回调；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。
+- **本地 MCP Server 与 Webhook 双向接口**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **18 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问与参谋建议回写；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
-- **多主题外观、自定义壁纸与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
+- **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（不建待办直接向 AI CLI、云端模型、桌面 AI 或数字员工发起带附件多轮流式对话，也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
 ## 界面导览
 
@@ -125,7 +125,7 @@ Windows 使用 `--no-bundle`，只更新 release 目录下的 exe，不生成安
 
 Windows 安装器默认使用简体中文（WiX `zh-CN`、NSIS `SimpChinese`），配置见 `app/src-tauri/tauri.conf.json` 的 `bundle.windows`。正式分发前建议配置 Windows 代码签名证书（`tauri.conf.json` 的 `bundle.windows.certificateThumbprint` + `digestAlgorithm`，或 CI 中注入对应证书环境变量），否则 SmartScreen 会提示未知发布者；仓库中不保存任何证书。
 
-> 当前版本**未接入自动更新**：`Cargo.toml` 中没有 `tauri-plugin-updater`，`tauri.conf.json` 也未开启 `bundle.createUpdaterArtifacts`，因此 `TAURI_SIGNING_PRIVATE_KEY` 这类**更新签名**密钥对本项目无效，升级方式为重新下载安装包覆盖安装。如需自动更新，需先加入 updater 插件、配置 `plugins.updater.pubkey` 与更新端点，再启用上面两个开关。
+> 自动更新说明：项目已集成 `tauri-plugin-updater`，可在「系统设置 -> 应用更新」配置更新清单端点（`endpoint`）与签名公钥（`pubkey`）并执行在线检查与安装更新；默认仓库配置中 `plugins.updater.pubkey` 与 `endpoints` 留空，未配置私有发布源时仍可通过重新下载安装包覆盖升级。
 
 ## 工作区结构
 
@@ -335,21 +335,24 @@ app/src/
 └── views/
     ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片
     ├── EmployeesView.tsx          # 数字员工管理：人设、技能 SOP、执行模式与权限白名单
+    ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与直连 AI 快捷多轮对话
     ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 导入导出弹窗、详情抽屉与表单字段
     ├── board/                     # 任务看板：KPI 指标、趋势图与状态环形图、多维效率矩阵、明细与耗时排行
     ├── monitor/                   # 工具探测、额度卡片与消耗流水
-    └── settings/                  # 外观与主题壁纸、外部监控目录、桌面应用自动化、外部 IM 推送、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
+    └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
 ├── db/                            # SQLite 模块：migrations(v19) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / watch_folders
-├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr 解析转 Markdown
-├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、18 个 tools 与 Webhook 自动建单/远程回复
+├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
+├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、18 个 tools 与 Webhook 自动建单/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
 ├── attachments.rs                 # 任务附件：落盘、文件名净化、预览读取、写系统剪贴板（CF_HDROP）
 ├── chat_orchestrator.rs           # 多数字员工群聊编排器：@ 解析、可控并行与同目录写锁、串行接力、Cloud LLM 批量并行派发与保序回填、后台任务进度反馈与日志流
 ├── cloud_llm.rs                   # OpenAI 兼容云端模型：配置脱敏、对话 / Function Calling 与向量请求
-├── im_push.rs                     # 外部 IM 双向触达：飞书 / 企微 / 钉钉 / 自定义 Webhook 通知推送
+├── im_push.rs                     # 外部 IM 双向触达：飞书交互卡片 / 企微 / 钉钉 / 自定义 Webhook 通知推送与回调验签
+├── quick_chat.rs                  # 悬浮助手直连 AI 快捷对话引擎（支持 CLI / 云端模型 / 桌面 AI / 数字员工流式输出与中止）
+├── tunnel.rs                      # 内网穿透辅助：cloudflared 临时公网隧道启停与 Tailscale Funnel 探测
 ├── memory.rs                      # 项目长期记忆卡（MEMORY.md）与全局个人工作画像
 ├── task_io.rs                     # 任务 JSON / CSV / Markdown 导入导出
 ├── watch_folders.rs               # 外部监控目录引擎：目录探测、防抖、稳定性校验与 SHA-256 去重导入

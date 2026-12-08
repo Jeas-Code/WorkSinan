@@ -114,6 +114,18 @@ pub async fn serve_with_ready<F>(
             "/webhook/task/reply",
             post(handle_webhook_task_reply).options(handle_options),
         )
+        .route(
+            "/webhook/im/feishu",
+            post(handle_webhook_im_feishu).options(handle_options),
+        )
+        .route(
+            "/webhook/im/dingtalk",
+            post(handle_webhook_im_dingtalk).options(handle_options),
+        )
+        .route(
+            "/webhook/im/wecom",
+            post(handle_webhook_im_wecom).options(handle_options),
+        )
         .route("/health", get(handle_health))
         .with_state(shared);
 
@@ -588,79 +600,452 @@ async fn handle_webhook_task_reply(
     let action = payload.action.trim().to_ascii_lowercase();
     let note = payload.message.unwrap_or_default().trim().to_string();
 
+    match apply_remote_task_action(&state, &task_id, &action, &note) {
+        Ok((_title, new_status)) => json_response(
+            json!({
+                "ok": true,
+                "taskId": task_id,
+                "action": action,
+                "status": new_status
+            }),
+            origin_ref,
+        ),
+        Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+fn apply_remote_task_action(
+    state: &McpShared,
+    task_id: &str,
+    action: &str,
+    note: &str,
+) -> Result<(String, &'static str), (StatusCode, String)> {
     let (title, new_status) = {
-        let Ok(conn) = state.db.lock() else {
-            return (
+        let conn = state.db.lock().map_err(|_| {
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "数据库不可用" })),
+                "数据库不可用".to_string(),
             )
-                .into_response();
-        };
-        let Ok(Some(task)) = db::get_task(&conn, &task_id) else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("任务不存在: {task_id}") })),
-            )
-                .into_response();
-        };
-        let res = match action.as_str() {
+        })?;
+        let task = db::get_task(&conn, task_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("任务不存在: {task_id}")))?;
+        let res = match action {
             "clarify" => {
-                if note.is_empty() {
-                    return (
+                if note.trim().is_empty() {
+                    return Err((
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "clarify 动作必须提供 message" })),
-                    )
-                        .into_response();
+                        "clarify 动作必须提供回复内容".to_string(),
+                    ));
                 }
-                db::answer_task_clarification(&conn, &task_id, &note).map(|()| "todo")
+                db::answer_task_clarification(&conn, task_id, note.trim()).map(|()| "todo")
             }
             "approve" => {
-                let text = if note.is_empty() {
+                let text = if note.trim().is_empty() {
                     "远程审核通过"
                 } else {
-                    &note
+                    note.trim()
                 };
-                db::apply_review(&conn, &task_id, true, text).map(|()| "done")
+                db::apply_review(&conn, task_id, true, text).map(|()| "done")
             }
             "reject" => {
-                let text = if note.is_empty() {
+                let text = if note.trim().is_empty() {
                     "远程打回重做"
                 } else {
-                    &note
+                    note.trim()
                 };
-                db::apply_review(&conn, &task_id, false, text).map(|()| "todo")
+                db::apply_review(&conn, task_id, false, text).map(|()| "todo")
             }
             other => {
-                let msg = format!("不支持的 action: {other}（可选 clarify / approve / reject）");
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("不支持的 action: {other}（可选 clarify / approve / reject）"),
+                ));
             }
         };
-        if let Err(e) = res {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-                .into_response();
-        }
-        (task.title, res.unwrap_or("todo"))
+        let new_status = res.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        (task.title, new_status)
     };
 
     let progress = if new_status == "done" { 100 } else { 0 };
-    state.sink.status(&task_id, new_status, progress);
+    state.sink.status(task_id, new_status, progress);
     state.sink.notify(
         "收到远程回复",
         &format!("任务「{title}」已执行远程操作：{action}"),
     );
+    Ok((title, new_status))
+}
 
-    json_response(
-        json!({
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+}
+
+/// 飞书原生事件/交互卡片回调：`POST /webhook/im/feishu`
+async fn handle_webhook_im_feishu(
+    State(state): State<Arc<McpShared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let im_cfg = match state.cfg.read() {
+        Ok(b) => b.tools.im_push.clone(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "读取配置失败" })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(encrypt_key) = im_cfg
+        .feishu_encrypt_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ts = header_str(&headers, "x-lark-request-timestamp");
+        let nonce = header_str(&headers, "x-lark-request-nonce");
+        let sig = header_str(&headers, "x-lark-signature");
+        if !crate::im_push::verify_feishu_signature(ts, nonce, encrypt_key, &body, sig) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "飞书回调签名校验失败" })),
+            )
+                .into_response();
+        }
+    }
+
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("飞书回调 JSON 解析失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if v.get("type").and_then(Value::as_str) == Some("url_verification") {
+        if let Some(expected_tok) = im_cfg
+            .feishu_verification_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let provided = v.get("token").and_then(Value::as_str).unwrap_or("");
+            if !crate::im_push::constant_time_eq(expected_tok, provided) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "飞书 verification_token 不匹配" })),
+                )
+                    .into_response();
+            }
+        }
+        let challenge = v.get("challenge").and_then(Value::as_str).unwrap_or("");
+        return Json(json!({ "challenge": challenge })).into_response();
+    }
+
+    if let Some(expected_tok) = im_cfg
+        .feishu_verification_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let provided = v
+            .get("token")
+            .or_else(|| v.get("header").and_then(|h| h.get("token")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !crate::im_push::constant_time_eq(expected_tok, provided) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "飞书 token 校验失败" })),
+            )
+                .into_response();
+        }
+    }
+
+    let action_obj = v
+        .get("action")
+        .or_else(|| v.get("event").and_then(|e| e.get("action")));
+    let extracted = if let Some(act) = action_obj {
+        let val = act.get("value").unwrap_or(act);
+        let tid = val
+            .get("task_id")
+            .or_else(|| val.get("taskId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let op = val
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let form_note = act
+            .get("form_value")
+            .and_then(|f| f.get("note").or_else(|| f.get("message")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let val_note = val
+            .get("note")
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let note = if !form_note.trim().is_empty() {
+            form_note.trim().to_string()
+        } else {
+            val_note.trim().to_string()
+        };
+        if !tid.is_empty() && !op.is_empty() {
+            Some((tid, op, note))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let parsed = extracted.or_else(|| {
+        let text_raw = v
+            .get("event")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .and_then(|s| {
+                serde_json::from_str::<Value>(s)
+                    .ok()
+                    .and_then(|inner| inner.get("text").and_then(Value::as_str).map(String::from))
+                    .or_else(|| Some(s.to_string()))
+            })
+            .or_else(|| v.get("text").and_then(Value::as_str).map(String::from))?;
+        crate::im_push::parse_im_text_command(&text_raw)
+    });
+
+    let Some((task_id, action, note)) = parsed else {
+        return Json(json!({
+            "toast": { "type": "info", "content": "未识别到任务操作指令" }
+        }))
+        .into_response();
+    };
+
+    match apply_remote_task_action(&state, &task_id, &action, &note) {
+        Ok((title, new_status)) => Json(json!({
             "ok": true,
             "taskId": task_id,
-            "action": action,
-            "status": new_status
-        }),
-        origin_ref,
-    )
+            "status": new_status,
+            "toast": {
+                "type": "success",
+                "content": format!("任务「{title}」已更新为 {new_status}")
+            }
+        }))
+        .into_response(),
+        Err((status, msg)) => (
+            status,
+            Json(json!({
+                "error": msg,
+                "toast": { "type": "error", "content": msg }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// 钉钉原生机器人/卡片回调：`POST /webhook/im/dingtalk`
+async fn handle_webhook_im_dingtalk(
+    State(state): State<Arc<McpShared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let im_cfg = match state.cfg.read() {
+        Ok(b) => b.tools.im_push.clone(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "读取配置失败" })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(secret) = im_cfg
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ts = header_str(&headers, "timestamp");
+        let sign = header_str(&headers, "sign");
+        if ts.is_empty()
+            || sign.is_empty()
+            || !crate::im_push::verify_dingtalk_signature(ts, secret, sign)
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "钉钉回调签名校验失败" })),
+            )
+                .into_response();
+        }
+    }
+
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("钉钉回调 JSON 解析失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let parsed = v
+        .get("task_id")
+        .or_else(|| v.get("taskId"))
+        .and_then(Value::as_str)
+        .zip(v.get("action").and_then(Value::as_str))
+        .map(|(tid, op)| {
+            let note = v
+                .get("note")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (tid.trim().to_string(), op.trim().to_ascii_lowercase(), note)
+        })
+        .or_else(|| {
+            let text = v
+                .get("text")
+                .and_then(|t| t.get("content").or(Some(t)))
+                .and_then(Value::as_str)?;
+            crate::im_push::parse_im_text_command(text)
+        });
+
+    let Some((task_id, action, note)) = parsed else {
+        return Json(json!({
+            "msgtype": "text",
+            "text": { "content": "用法：批准 <任务ID> / 驳回 <任务ID> <原因> / 回复 <任务ID> <内容>" }
+        }))
+        .into_response();
+    };
+
+    match apply_remote_task_action(&state, &task_id, &action, &note) {
+        Ok((title, new_status)) => Json(json!({
+            "ok": true,
+            "taskId": task_id,
+            "status": new_status,
+            "msgtype": "text",
+            "text": { "content": format!("已处理任务「{title}」，当前状态：{new_status}") }
+        }))
+        .into_response(),
+        Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// 企业微信原生回调：`POST /webhook/im/wecom`
+async fn handle_webhook_im_wecom(
+    State(state): State<Arc<McpShared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (webhook_token, im_secret) = match state.cfg.read() {
+        Ok(b) => (
+            b.tools.mcp_server.webhook_token.clone(),
+            b.tools.im_push.secret.clone(),
+        ),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "读取配置失败" })),
+            )
+                .into_response();
+        }
+    };
+
+    let expected = im_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            webhook_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(tok) = expected {
+        let bearer = header_str(&headers, "authorization")
+            .strip_prefix("Bearer ")
+            .unwrap_or("");
+        let alt = header_str(&headers, "x-worksinan-token");
+        let provided = if !bearer.is_empty() { bearer } else { alt };
+        if !crate::im_push::constant_time_eq(tok, provided) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "企业微信回调鉴权失败" })),
+            )
+                .into_response();
+        }
+    }
+
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("企业微信回调 JSON 解析失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let parsed = v
+        .get("task_id")
+        .or_else(|| v.get("taskId"))
+        .and_then(Value::as_str)
+        .zip(v.get("action").and_then(Value::as_str))
+        .map(|(tid, op)| {
+            let note = v
+                .get("note")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (tid.trim().to_string(), op.trim().to_ascii_lowercase(), note)
+        })
+        .or_else(|| {
+            let text = v
+                .get("content")
+                .or_else(|| v.get("text").and_then(|t| t.get("content").or(Some(t))))
+                .and_then(Value::as_str)?;
+            crate::im_push::parse_im_text_command(text)
+        });
+
+    let Some((task_id, action, note)) = parsed else {
+        return Json(json!({
+            "ok": false,
+            "message": "未识别到任务指令，请发送：批准 <任务ID> / 驳回 <任务ID> <原因> / 回复 <任务ID> <内容>"
+        }))
+        .into_response();
+    };
+
+    match apply_remote_task_action(&state, &task_id, &action, &note) {
+        Ok((title, new_status)) => Json(json!({
+            "ok": true,
+            "taskId": task_id,
+            "status": new_status,
+            "message": format!("已处理任务「{title}」，当前状态：{new_status}")
+        }))
+        .into_response(),
+        Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
+    }
 }
 
 #[cfg(test)]

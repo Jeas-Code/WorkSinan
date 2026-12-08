@@ -1,9 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AdvisorScanResult,
+  AppUpdateCheck,
   ArtifactListing,
   AttachmentInput,
   Bootstrap,
+  KnowledgeQaResult,
+  QuickCaptureConfig,
+  TunnelStatus,
+  UpdaterConfig,
   ChatGroup,
   ChatGroupInput,
   ChatMessage,
@@ -476,4 +481,49 @@ export const api = {
     }),
   detectCommonWatchDirs: () =>
     invoke<DetectedWatchDir[]>("detect_common_watch_dirs"),
+
+  saveQuickCaptureConfig: (cfg: QuickCaptureConfig) =>
+    invoke<QuickCaptureConfig>("save_quick_capture_config", { cfg }),
+  toggleQuickCapture: () => invoke<boolean>("toggle_quick_capture"),
+  hideQuickCapture: () => invoke<void>("hide_quick_capture"),
+  focusMainWindow: (tab?: string | null, taskId?: string | null) =>
+    invoke<void>("focus_main_window", {
+      tab: tab ?? null,
+      taskId: taskId ?? null,
+    }),
+  quickChatAsk: (req: {
+    requestId: string;
+    prompt: string;
+    toolKey?: string | null;
+    employeeId?: string | null;
+    history?: Array<{ role: string; content: string }>;
+    attachments?: AttachmentInput[];
+    workDir?: string | null;
+  }) => invoke<void>("quick_chat_ask", { req }),
+  quickChatAbort: (requestId: string) =>
+    invoke<boolean>("quick_chat_abort", { requestId }),
+
+  getTunnelStatus: () => invoke<TunnelStatus>("get_tunnel_status"),
+  startCloudflareTunnel: () => invoke<TunnelStatus>("start_cloudflare_tunnel"),
+  stopCloudflareTunnel: () => invoke<TunnelStatus>("stop_cloudflare_tunnel"),
+
+  saveUpdaterConfig: (cfg: UpdaterConfig) =>
+    invoke<UpdaterConfig>("save_updater_config", { cfg }),
+  checkAppUpdate: () => invoke<AppUpdateCheck>("check_app_update"),
+  installAppUpdate: () => invoke<void>("install_app_update"),
+
+  askKnowledgeBase: (params: {
+    question: string;
+    docType?: string | null;
+    tag?: string | null;
+    docIds?: string[] | null;
+    limit?: number | null;
+  }) =>
+    invoke<KnowledgeQaResult>("ask_knowledge_base", {
+      question: params.question,
+      docType: params.docType ?? null,
+      tag: params.tag ?? null,
+      docIds: params.docIds ?? null,
+      limit: params.limit ?? null,
+    }),
 };

@@ -67,9 +67,65 @@ export interface ImPushConfig {
   provider: "feishu" | "wecom" | "dingtalk" | "custom" | string;
   webhookUrl: string;
   secret?: string | null;
+  publicCallbackUrl?: string | null;
+  feishuVerificationToken?: string | null;
+  feishuEncryptKey?: string | null;
   notifyOnClarification: boolean;
   notifyOnWaitingReview: boolean;
   notifyOnFailed: boolean;
+}
+
+export interface QuickCaptureConfig {
+  enabled: boolean;
+  shortcut: string;
+  defaultTool?: string | null;
+  hideOnBlur: boolean;
+}
+
+export interface UpdaterConfig {
+  endpoint?: string | null;
+  pubkey?: string | null;
+  autoCheck: boolean;
+}
+
+export interface TunnelStatus {
+  cloudflaredAvailable: boolean;
+  cloudflaredVersion?: string | null;
+  tailscaleAvailable: boolean;
+  tailscaleDomain?: string | null;
+  running: boolean;
+  publicUrl?: string | null;
+  localPort: number;
+  message: string;
+}
+
+export interface AppUpdateCheck {
+  configured: boolean;
+  available: boolean;
+  currentVersion: string;
+  version?: string | null;
+  pubDate?: string | null;
+  notes?: string | null;
+  endpoint?: string | null;
+  message: string;
+}
+
+export interface KnowledgeCitation {
+  index: number;
+  docId: string;
+  docType: string;
+  title: string;
+  relPath: string;
+  tags: string;
+  excerpt: string;
+}
+
+export interface KnowledgeQaResult {
+  answer: string;
+  mode: "cloud_llm" | "local_extract" | string;
+  model?: string | null;
+  citations: KnowledgeCitation[];
+  searchedCount: number;
 }
 
 export interface GitSyncStatus {
@@ -106,6 +162,8 @@ export interface Bootstrap {
   scheduler: SchedulerConfig;
   mcp: McpConfig;
   imPush: ImPushConfig;
+  quickCapture: QuickCaptureConfig;
+  updater: UpdaterConfig;
   tools: ToolInfo[];
   mcpStatus: McpStatus;
   appVersion: string;

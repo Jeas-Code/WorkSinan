@@ -153,6 +153,12 @@ pub struct ImPushConfig {
     pub webhook_url: String,
     #[serde(default)]
     pub secret: Option<String>,
+    #[serde(default)]
+    pub public_callback_url: Option<String>,
+    #[serde(default)]
+    pub feishu_verification_token: Option<String>,
+    #[serde(default)]
+    pub feishu_encrypt_key: Option<String>,
     #[serde(default = "default_enabled")]
     pub notify_on_clarification: bool,
     #[serde(default = "default_enabled")]
@@ -172,11 +178,53 @@ impl Default for ImPushConfig {
             provider: default_im_provider(),
             webhook_url: String::new(),
             secret: None,
+            public_callback_url: None,
+            feishu_verification_token: None,
+            feishu_encrypt_key: None,
             notify_on_clarification: true,
             notify_on_waiting_review: true,
             notify_on_failed: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickCaptureConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_quick_capture_shortcut")]
+    pub shortcut: String,
+    #[serde(default)]
+    pub default_tool: Option<String>,
+    #[serde(default)]
+    pub hide_on_blur: bool,
+}
+
+fn default_quick_capture_shortcut() -> String {
+    "CommandOrControl+Shift+Space".to_string()
+}
+
+impl Default for QuickCaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shortcut: default_quick_capture_shortcut(),
+            default_tool: None,
+            hide_on_blur: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterConfig {
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub pubkey: Option<String>,
+    #[serde(default)]
+    pub auto_check: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -189,6 +237,10 @@ pub struct ToolsConfig {
     pub mcp_server: McpServerConfig,
     #[serde(default)]
     pub im_push: ImPushConfig,
+    #[serde(default)]
+    pub quick_capture: QuickCaptureConfig,
+    #[serde(default)]
+    pub updater: UpdaterConfig,
     #[serde(default)]
     pub tools: HashMap<String, ToolDef>,
 }
@@ -769,6 +821,29 @@ pub fn update_im_push(root: &Path, im: &ImPushConfig) -> Result<ConfigBundle, St
     let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))?;
     load_config(root)
+}
+
+pub fn save_tools_config(root: &Path, tools: &ToolsConfig) -> Result<(), String> {
+    let path = root.join("config").join("tools.yaml");
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取 tools.yaml 失败: {e}"))?;
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&raw).map_err(|e| format!("解析 tools.yaml 失败: {e}"))?;
+    if let serde_yaml::Value::Mapping(map) = &mut value {
+        map.insert(
+            serde_yaml::Value::String("im_push".into()),
+            serde_yaml::to_value(&tools.im_push).map_err(|e| e.to_string())?,
+        );
+        map.insert(
+            serde_yaml::Value::String("quick_capture".into()),
+            serde_yaml::to_value(&tools.quick_capture).map_err(|e| e.to_string())?,
+        );
+        map.insert(
+            serde_yaml::Value::String("updater".into()),
+            serde_yaml::to_value(&tools.updater).map_err(|e| e.to_string())?,
+        );
+    }
+    let text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("写入 tools.yaml 失败: {e}"))
 }
 
 pub fn sanitize_mcp_host(host: &str) -> String {

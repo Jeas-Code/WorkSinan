@@ -1,7 +1,22 @@
-import { useEffect, useState } from "react";
-import { BellRing, Loader2, Save, Send } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  BellRing,
+  Copy,
+  Globe,
+  Loader2,
+  Play,
+  RefreshCw,
+  Save,
+  Send,
+  Square,
+} from "lucide-react";
 import { api } from "../../lib/api";
-import type { Bootstrap, ImPushConfig, ToastTone } from "../../lib/types";
+import type {
+  Bootstrap,
+  ImPushConfig,
+  ToastTone,
+  TunnelStatus,
+} from "../../lib/types";
 import { errText } from "../../lib/utils";
 import {
   inputClass,
@@ -18,29 +33,47 @@ interface Props {
 }
 
 const PROVIDERS = [
-  { value: "feishu", label: "飞书机器人" },
-  { value: "wecom", label: "企业微信机器人" },
-  { value: "dingtalk", label: "钉钉机器人" },
-  { value: "custom", label: "自定义 Webhook" },
-] as const;
+  { key: "feishu", label: "飞书机器人（支持交互卡片审批）" },
+  { key: "dingtalk", label: "钉钉机器人（支持 HMAC 验签）" },
+  { key: "wecom", label: "企业微信机器人" },
+  { key: "custom", label: "自定义 JSON Webhook" },
+];
 
-export function ImPushSection({ bootstrap, refreshBootstrap, notify }: Props) {
-  const [form, setForm] = useState<ImPushConfig>(() => ({
-    ...bootstrap.imPush,
-  }));
+export function ImPushSection({
+  bootstrap,
+  refreshBootstrap,
+  notify,
+}: Props) {
+  const [cfg, setCfg] = useState<ImPushConfig>(bootstrap.imPush);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [tunnel, setTunnel] = useState<TunnelStatus | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
 
   useEffect(() => {
-    setForm({ ...bootstrap.imPush });
+    setCfg(bootstrap.imPush);
   }, [bootstrap.imPush]);
 
-  const saveConfig = async () => {
+  const loadTunnel = useCallback(async () => {
+    try {
+      const status = await api.getTunnelStatus();
+      setTunnel(status);
+    } catch {
+      // ignore probe failures
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTunnel();
+  }, [loadTunnel]);
+
+  const handleSave = async () => {
     setSaving(true);
     try {
-      await api.saveImPushConfig(form);
+      const saved = await api.saveImPushConfig(cfg);
+      setCfg(saved.imPush);
       await refreshBootstrap();
-      notify("外部 IM 推送配置已保存", "success");
+      notify("外部 IM 双向推送与回调配置已保存", "success");
     } catch (error) {
       notify(errText(error), "error");
     } finally {
@@ -48,15 +81,11 @@ export function ImPushSection({ bootstrap, refreshBootstrap, notify }: Props) {
     }
   };
 
-  const sendTest = async () => {
-    if (!form.webhookUrl.trim()) {
-      notify("请先填写机器人 Webhook 地址", "error");
-      return;
-    }
+  const handleTest = async () => {
     setTesting(true);
     try {
-      await api.testImPush(form);
-      notify("测试消息已发送，请查看目标群聊", "success");
+      await api.testImPush(cfg);
+      notify("测试通知已发送，请在对应 IM 群内查收", "success");
     } catch (error) {
       notify(errText(error), "error");
     } finally {
@@ -64,108 +93,309 @@ export function ImPushSection({ bootstrap, refreshBootstrap, notify }: Props) {
     }
   };
 
-  const replyEndpoint = `http://${bootstrap.mcp.host}:${bootstrap.mcp.port}/webhook/task/reply`;
+  const handleStartTunnel = async () => {
+    setTunnelBusy(true);
+    try {
+      const next = await api.startCloudflareTunnel();
+      setTunnel(next);
+      if (next.publicUrl) {
+        setCfg((prev) => ({ ...prev, publicCallbackUrl: next.publicUrl }));
+      }
+      await refreshBootstrap();
+      notify(`已开启公网回调隧道：${next.publicUrl ?? ""}`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStopTunnel = async () => {
+    setTunnelBusy(true);
+    try {
+      const next = await api.stopCloudflareTunnel();
+      setTunnel(next);
+      notify("已停止 Cloudflare 临时隧道", "info");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const copyText = (text: string, label: string) => {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => notify(`已复制 ${label}`, "success"))
+      .catch(() => notify("复制失败，请手动复制", "error"));
+  };
+
+  const callbackBase =
+    cfg.publicCallbackUrl?.trim().replace(/\/+$/, "") ||
+    tunnel?.publicUrl?.replace(/\/+$/, "") ||
+    `http://${bootstrap.mcp.host}:${bootstrap.mcp.port}`;
+
+  const callbackEndpoints = [
+    { label: "飞书卡片/事件回调", url: `${callbackBase}/webhook/im/feishu` },
+    { label: "钉钉机器人回调", url: `${callbackBase}/webhook/im/dingtalk` },
+    { label: "企业微信回调", url: `${callbackBase}/webhook/im/wecom` },
+    { label: "通用远程回复接口", url: `${callbackBase}/webhook/task/reply` },
+  ];
 
   return (
     <SectionCard
-      title="外部 IM 双向触达（飞书 / 企微 / 钉钉）"
-      description="AI 发起澄清提问或任务进入待审核时，自动推送提醒到手机端群机器人；配合下方远程回复接口可直接审批或回复澄清"
+      title="外部 IM 双向触达与内网穿透"
+      description="支持飞书交互卡片一键审批、钉钉/企微原生签名回调，以及 Cloudflare Tunnel / Tailscale 外网穿透接入"
       actions={
-        <Toggle
-          checked={form.enabled}
-          onChange={(enabled) => setForm((prev) => ({ ...prev, enabled }))}
-          label={form.enabled ? "已开启" : "已关闭"}
-        />
+        <div className="flex items-center gap-2">
+          <BellRing size={14} className="text-indigo-500" />
+          <Toggle
+            checked={cfg.enabled}
+            onChange={(enabled) => setCfg((prev) => ({ ...prev, enabled }))}
+            label={cfg.enabled ? "已开启" : "已关闭"}
+          />
+        </div>
       }
     >
-      <div className="space-y-3">
-        <div className="grid gap-3 md:grid-cols-3">
+      <div className="space-y-4">
+        <div className="grid gap-3 md:grid-cols-2">
           <div>
             <label className="mb-1 block text-[11px] font-medium text-slate-600">
-              机器人平台
+              IM 平台类型
             </label>
             <select
-              value={form.provider}
+              value={cfg.provider}
               onChange={(e) =>
-                setForm((prev) => ({ ...prev, provider: e.target.value }))
+                setCfg((prev) => ({ ...prev, provider: e.target.value }))
               }
               className={inputClass}
             >
               {PROVIDERS.map((p) => (
-                <option key={p.value} value={p.value}>
+                <option key={p.key} value={p.key}>
                   {p.label}
                 </option>
               ))}
             </select>
           </div>
-          <div className="md:col-span-2">
+
+          <div>
             <label className="mb-1 block text-[11px] font-medium text-slate-600">
-              机器人 Webhook 地址
+              加签密钥 Secret（飞书/钉钉签名校验，可选）
             </label>
             <input
-              type="url"
-              value={form.webhookUrl}
+              type="password"
+              value={cfg.secret ?? ""}
               onChange={(e) =>
-                setForm((prev) => ({ ...prev, webhookUrl: e.target.value }))
+                setCfg((prev) => ({
+                  ...prev,
+                  secret: e.target.value || null,
+                }))
               }
-              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+              placeholder="SEC... 或飞书机器人签名密钥"
               className={inputClass}
             />
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-5 rounded-2xl border border-slate-200 bg-slate-50/60 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <BellRing size={13} className="text-indigo-500" />
-            <span className="text-xs font-medium text-slate-700">推送触发时机：</span>
+        <div>
+          <label className="mb-1 block text-[11px] font-medium text-slate-600">
+            群机器人 Webhook 地址
+          </label>
+          <input
+            value={cfg.webhookUrl}
+            onChange={(e) =>
+              setCfg((prev) => ({ ...prev, webhookUrl: e.target.value }))
+            }
+            placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+            className={inputClass}
+          />
+        </div>
+
+        {cfg.provider === "feishu" ? (
+          <div className="grid gap-3 md:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                飞书 Verification Token（回调握手校验，可选）
+              </label>
+              <input
+                type="password"
+                value={cfg.feishuVerificationToken ?? ""}
+                onChange={(e) =>
+                  setCfg((prev) => ({
+                    ...prev,
+                    feishuVerificationToken: e.target.value || null,
+                  }))
+                }
+                placeholder="飞书开放平台事件订阅 Verification Token"
+                className={inputClass}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                飞书 Encrypt Key（X-Lark-Signature 验签，可选）
+              </label>
+              <input
+                type="password"
+                value={cfg.feishuEncryptKey ?? ""}
+                onChange={(e) =>
+                  setCfg((prev) => ({
+                    ...prev,
+                    feishuEncryptKey: e.target.value || null,
+                  }))
+                }
+                placeholder="飞书开放平台 Encrypt Key"
+                className={inputClass}
+              />
+            </div>
           </div>
-          <Toggle
-            checked={form.notifyOnClarification}
-            onChange={(v) =>
-              setForm((prev) => ({ ...prev, notifyOnClarification: v }))
-            }
-            label="AI 请求澄清"
-          />
-          <Toggle
-            checked={form.notifyOnWaitingReview}
-            onChange={(v) =>
-              setForm((prev) => ({ ...prev, notifyOnWaitingReview: v }))
-            }
-            label="任务待审核 / 已完成"
-          />
-          <Toggle
-            checked={form.notifyOnFailed}
-            onChange={(v) => setForm((prev) => ({ ...prev, notifyOnFailed: v }))}
-            label="执行失败"
-          />
+        ) : null}
+
+        {/* 触发事件开关 */}
+        <div className="grid gap-2 sm:grid-cols-3">
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2">
+            <span className="text-xs text-slate-700">AI 发起澄清提问</span>
+            <Toggle
+              checked={cfg.notifyOnClarification}
+              onChange={(notifyOnClarification) =>
+                setCfg((prev) => ({ ...prev, notifyOnClarification }))
+              }
+            />
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2">
+            <span className="text-xs text-slate-700">任务完成待审核</span>
+            <Toggle
+              checked={cfg.notifyOnWaitingReview}
+              onChange={(notifyOnWaitingReview) =>
+                setCfg((prev) => ({ ...prev, notifyOnWaitingReview }))
+              }
+            />
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2">
+            <span className="text-xs text-slate-700">任务执行失败/超限</span>
+            <Toggle
+              checked={cfg.notifyOnFailed}
+              onChange={(notifyOnFailed) =>
+                setCfg((prev) => ({ ...prev, notifyOnFailed }))
+              }
+            />
+          </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] text-slate-600">
-          <p className="font-medium text-slate-700">远程回复 / 审批回调接口</p>
-          <p className="mt-1 font-mono text-[10.5px] text-slate-500">
-            POST {replyEndpoint} · JSON: {"{"} "taskId": "...", "action": "clarify | approve | reject", "message": "..." {"}"}
-          </p>
-          <p className="mt-0.5 text-[10.5px] text-slate-400">
-            提示：若机器人开启了「自定义关键词」安全策略，请添加关键词 <code className="text-slate-600">WorkSinan</code>；远程回调需携带下方 MCP Webhook Token。
-          </p>
+        {/* 内网穿透与公网回调 */}
+        <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Globe size={14} className="text-indigo-500" />
+              <span className="text-xs font-medium text-slate-800">
+                公网回调隧道（内网穿透）
+              </span>
+              {tunnel?.running ? (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                  隧道运行中
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <SecondaryButton onClick={() => void loadTunnel()}>
+                <RefreshCw size={12} /> 探测工具
+              </SecondaryButton>
+              {tunnel?.running ? (
+                <SecondaryButton
+                  onClick={() => void handleStopTunnel()}
+                  disabled={tunnelBusy}
+                >
+                  {tunnelBusy ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Square size={12} />
+                  )}
+                  停止隧道
+                </SecondaryButton>
+              ) : (
+                <SecondaryButton
+                  onClick={() => void handleStartTunnel()}
+                  disabled={tunnelBusy || !tunnel?.cloudflaredAvailable}
+                  title={
+                    tunnel?.cloudflaredAvailable
+                      ? "通过 cloudflared 一键暴露本地 MCP 端口供手机 IM 回调"
+                      : "请先安装 cloudflared（brew install cloudflared）"
+                  }
+                >
+                  {tunnelBusy ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Play size={12} />
+                  )}
+                  一键开启 Cloudflare 隧道
+                </SecondaryButton>
+              )}
+            </div>
+          </div>
+
+          {tunnel ? (
+            <p className="text-[11px] text-slate-500">{tunnel.message}</p>
+          ) : null}
+
+          <div>
+            <label className="mb-1 block text-[11px] font-medium text-slate-600">
+              公网回调根地址（填写后飞书推送将自动附带「通过审核 / 打回重做」交互按钮）
+            </label>
+            <input
+              value={cfg.publicCallbackUrl ?? ""}
+              onChange={(e) =>
+                setCfg((prev) => ({
+                  ...prev,
+                  publicCallbackUrl: e.target.value || null,
+                }))
+              }
+              placeholder="https://xxxx.trycloudflare.com 或 https://your-host.ts.net"
+              className={inputClass}
+            />
+          </div>
+
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            {callbackEndpoints.map((ep) => (
+              <div
+                key={ep.label}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5"
+              >
+                <div className="min-w-0">
+                  <p className="text-[10.5px] font-medium text-slate-600">
+                    {ep.label}
+                  </p>
+                  <p className="truncate font-mono text-[10px] text-slate-400">
+                    {ep.url}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(ep.url, ep.label)}
+                  className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-indigo-600"
+                  title="复制回调地址"
+                >
+                  <Copy size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2">
-          <SecondaryButton onClick={() => void sendTest()} disabled={testing}>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <SecondaryButton onClick={() => void handleTest()} disabled={testing}>
             {testing ? (
               <Loader2 size={13} className="animate-spin" />
             ) : (
               <Send size={13} />
             )}
-            发送测试消息
+            发送测试通知
           </SecondaryButton>
-          <PrimaryButton onClick={() => void saveConfig()} disabled={saving}>
+          <PrimaryButton onClick={() => void handleSave()} disabled={saving}>
             {saving ? (
               <Loader2 size={13} className="animate-spin" />
             ) : (
               <Save size={13} />
             )}
-            保存 IM 推送
+            保存配置
           </PrimaryButton>
         </div>
       </div>

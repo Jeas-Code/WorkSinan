@@ -146,13 +146,41 @@ export interface ImportResult {
   scanned: number;
   imported: DocumentItem[];
   skipped: ImportSkippedFile[];
+  deduplicated?: number;
+  extractedArchives?: number;
   targetDir: string;
   cancelled?: boolean;
 }
 
+export interface DuplicateDocItem {
+  relPath: string;
+  title: string;
+  updatedAt: string;
+  sizeBytes: number;
+  keep: boolean;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  reason: string;
+  items: DuplicateDocItem[];
+}
+
+export interface DuplicateScanResult {
+  totalScanned: number;
+  groups: DuplicateGroup[];
+  removableCount: number;
+}
+
+export interface DeduplicateResult {
+  removedCount: number;
+  removedPaths: string[];
+  failed: ImportSkippedFile[];
+}
+
 export interface ImportProgress {
   jobId: string;
-  stage: "scanning" | "importing" | "indexing" | "done" | "cancelled" | string;
+  stage: "scanning" | "extracting" | "importing" | "indexing" | "done" | "cancelled" | string;
   scannedEntries: number;
   total: number;
   processed: number;

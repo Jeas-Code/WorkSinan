@@ -1,4 +1,6 @@
+use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
 
@@ -7,8 +9,10 @@ pub(super) const DEFAULT_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct ZipEntry {
     pub(crate) name: String,
+    pub(super) flags: u16,
     pub(super) method: u16,
     pub(super) compressed_size: usize,
+    pub(super) uncompressed_size: usize,
     pub(super) local_offset: usize,
 }
 
@@ -50,8 +54,10 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         if read_u32(bytes, offset) != Some(0x0201_4b50) {
             break;
         }
+        let flags = read_u16(bytes, offset + 8).unwrap_or(0);
         let method = read_u16(bytes, offset + 10).unwrap_or(0);
         let compressed = read_u32(bytes, offset + 20).unwrap_or(0) as usize;
+        let uncompressed = read_u32(bytes, offset + 24).unwrap_or(0) as usize;
         let name_len = read_u16(bytes, offset + 28).unwrap_or(0) as usize;
         let extra_len = read_u16(bytes, offset + 30).unwrap_or(0) as usize;
         let comment_len = read_u16(bytes, offset + 32).unwrap_or(0) as usize;
@@ -68,8 +74,10 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
             .unwrap_or_default();
         entries.push(ZipEntry {
             name,
+            flags,
             method,
             compressed_size: compressed,
+            uncompressed_size: uncompressed,
             local_offset,
         });
         let Some(next_offset) = name_end
@@ -212,6 +220,202 @@ pub(super) fn unescape_xml(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+pub(crate) struct ZipExtractLimits {
+    pub max_entry_bytes: usize,
+    pub max_media_entry_bytes: usize,
+    pub max_total_bytes: u64,
+    pub max_files: usize,
+}
+
+pub(crate) struct ExtractedZipEntry {
+    pub path: PathBuf,
+    pub display_source: String,
+}
+
+pub(crate) struct ZipExtractOutput {
+    pub extracted: Vec<ExtractedZipEntry>,
+    pub skipped: Vec<(String, String)>,
+}
+
+fn should_skip_zip_entry(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    if normalized.is_empty() || normalized.ends_with('/') {
+        return true;
+    }
+    for seg in normalized.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        if lower == "__macosx" || lower == ".ds_store" || lower == "thumbs.db" {
+            return true;
+        }
+    }
+    if let Some(file_name) = normalized.rsplit('/').next() {
+        if file_name.starts_with("._") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 净化压缩包内相对路径，拦截 Zip Slip (`../`、绝对路径、盘符、空字符)
+fn sanitize_zip_rel_path(name: &str) -> Option<PathBuf> {
+    let cleaned = name.replace('\\', "/").replace('\0', "");
+    let mut rel = PathBuf::new();
+    for seg in cleaned.split('/') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            continue;
+        }
+        // 过滤 Windows 盘符如 C:
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            continue;
+        }
+        let safe_seg = crate::attachments::sanitize_file_name(trimmed);
+        if safe_seg.is_empty() || safe_seg == "." || safe_seg == ".." {
+            continue;
+        }
+        rel.push(safe_seg);
+    }
+    if rel.as_os_str().is_empty() {
+        None
+    } else {
+        Some(rel)
+    }
+}
+
+fn unique_extract_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for idx in 2..10_000 {
+        let cand = if ext.is_empty() {
+            parent.join(format!("{stem}-{idx}"))
+        } else {
+            parent.join(format!("{stem}-{idx}.{ext}"))
+        };
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    path
+}
+
+/// 将 ZIP 压缩包安全解压到临时目录，返回每个解压文件的本地路径与逻辑来源描述
+pub(crate) fn extract_zip_to_dir(
+    bytes: &[u8],
+    dest_dir: &Path,
+    zip_label: &str,
+    limits: ZipExtractLimits,
+    is_media_or_zip: impl Fn(&str) -> bool,
+) -> Result<ZipExtractOutput, String> {
+    let entries = read_zip_entries(bytes)?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    let mut extracted = Vec::new();
+    let mut skipped = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in &entries {
+        if should_skip_zip_entry(&entry.name) {
+            continue;
+        }
+        let display_source = format!("{zip_label}!{}", entry.name);
+        if extracted.len() >= limits.max_files {
+            skipped.push((
+                display_source,
+                format!(
+                    "单次解压文件数超过上限（{}），其余条目已跳过",
+                    limits.max_files
+                ),
+            ));
+            break;
+        }
+        if (entry.flags & 0x0001) != 0 {
+            skipped.push((display_source, "压缩包条目已加密，无法自动解压".to_string()));
+            continue;
+        }
+        if entry.compressed_size == 0xFFFF_FFFF
+            || entry.uncompressed_size == 0xFFFF_FFFF
+            || entry.local_offset == 0xFFFF_FFFF
+        {
+            skipped.push((
+                display_source,
+                "暂不支持 ZIP64 超大条目自动解压，请先在本地解压后导入".to_string(),
+            ));
+            continue;
+        }
+        let Some(rel_path) = sanitize_zip_rel_path(&entry.name) else {
+            skipped.push((display_source, "压缩包条目路径非法，已跳过".to_string()));
+            continue;
+        };
+        let ext = rel_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let entry_limit = if is_media_or_zip(&ext) {
+            limits.max_media_entry_bytes
+        } else {
+            limits.max_entry_bytes
+        };
+        if entry.uncompressed_size > entry_limit {
+            let limit_mb = (entry_limit / (1024 * 1024)).max(1);
+            skipped.push((
+                display_source,
+                format!("压缩包内文件超过 {limit_mb} MB 上限，已跳过"),
+            ));
+            continue;
+        }
+        if total_bytes.saturating_add(entry.uncompressed_size as u64) > limits.max_total_bytes {
+            skipped.push((
+                display_source,
+                "压缩包解压总大小超过安全上限（1 GB），已停止继续解压".to_string(),
+            ));
+            break;
+        }
+        let data = match read_zip_entry_limited(bytes, entry, entry_limit) {
+            Ok(data) => data,
+            Err(reason) => {
+                skipped.push((display_source, reason));
+                continue;
+            }
+        };
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+        if total_bytes > limits.max_total_bytes {
+            skipped.push((
+                display_source,
+                "压缩包解压总大小超过安全上限（1 GB），已停止继续解压".to_string(),
+            ));
+            break;
+        }
+
+        let target = unique_extract_path(dest_dir.join(&rel_path));
+        if let Some(parent) = target.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                skipped.push((display_source, format!("创建解压子目录失败: {e}")));
+                continue;
+            }
+        }
+        if let Err(e) = fs::write(&target, &data) {
+            skipped.push((display_source, format!("写入解压文件失败: {e}")));
+            continue;
+        }
+        extracted.push(ExtractedZipEntry {
+            path: target,
+            display_source,
+        });
+    }
+
+    Ok(ZipExtractOutput { extracted, skipped })
 }
 
 #[cfg(test)]

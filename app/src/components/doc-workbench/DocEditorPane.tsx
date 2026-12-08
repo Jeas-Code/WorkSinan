@@ -7,6 +7,7 @@ import type {
 import {
   Columns2,
   Eye,
+  FolderArchive,
   History,
   ListChecks,
   Loader2,
@@ -44,6 +45,8 @@ interface DocEditorPaneProps {
   onDistillMeeting?: () => void;
   ocring?: boolean;
   onOcrDoc?: () => void;
+  extractingArchive?: boolean;
+  onExtractArchive?: () => void;
   onSave: () => void;
   onRename: () => void;
   onEditTags: () => void;
@@ -70,6 +73,8 @@ export function DocEditorPane({
   onDistillMeeting,
   ocring,
   onOcrDoc,
+  extractingArchive,
+  onExtractArchive,
   onSave,
   onRename,
   onEditTags,
@@ -179,6 +184,20 @@ export function DocEditorPane({
                 <ListChecks size={13} />
               )}
               提取待办
+            </SecondaryButton>
+          ) : null}
+          {onExtractArchive && /worksinan-asset:\/\/[^\s)>"']+\.zip\b/i.test(content) ? (
+            <SecondaryButton
+              onClick={onExtractArchive}
+              disabled={extractingArchive}
+              title="将此压缩包内的受支持文件自动解压并去重导入为独立文档"
+            >
+              {extractingArchive ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <FolderArchive size={13} className="text-indigo-600" />
+              )}
+              解压入库
             </SecondaryButton>
           ) : null}
           {onOcrDoc && content.includes("worksinan-asset://") ? (

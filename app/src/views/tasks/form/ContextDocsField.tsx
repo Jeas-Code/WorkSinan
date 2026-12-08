@@ -160,9 +160,11 @@ export function ContextDocsField({
             <span className="truncate font-medium text-indigo-900">
               {importProgress.stage === "scanning"
                 ? `扫描目录中（已扫描 ${importProgress.scannedEntries} 项，匹配 ${importProgress.total} 个）`
-                : importProgress.stage === "indexing"
-                  ? "正在写入全文索引…"
-                  : `正在导入 ${importProgress.processed}/${Math.max(importProgress.total, 1)} · ${importProgress.currentFile}`}
+                : importProgress.stage === "extracting"
+                  ? `正在解压压缩包（已展开 ${importProgress.total} 个文件）`
+                  : importProgress.stage === "indexing"
+                    ? "正在写入全文索引…"
+                    : `正在导入 ${importProgress.processed}/${Math.max(importProgress.total, 1)} · ${importProgress.currentFile}`}
             </span>
             <button
               type="button"

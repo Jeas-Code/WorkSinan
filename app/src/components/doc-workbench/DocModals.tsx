@@ -3,16 +3,19 @@ import {
   AlertTriangle,
   Brain,
   CheckSquare,
+  CopyCheck,
   FilePlus2,
   Loader2,
   Plus,
   RotateCcw,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   Bootstrap,
   DocumentVersion,
+  DuplicateScanResult,
   MeetingDistillResult,
   ToastTone,
   TodoItem,
@@ -737,6 +740,161 @@ export function DistillMeetingModal({
             </div>
           </div>
         ) : null}
+      </div>
+    </Modal>
+  );
+}
+
+function formatFileBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+export function DeduplicateModal({
+  open,
+  scan,
+  cleaning,
+  onClose,
+  onConfirm,
+}: {
+  open: boolean;
+  scan: DuplicateScanResult | null;
+  cleaning: boolean;
+  onClose: () => void;
+  onConfirm: (relPaths: string[]) => void;
+}) {
+  const [selected, setSelected] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!open || !scan) {
+      setSelected([]);
+      return;
+    }
+    const defaults = scan.groups.flatMap((group) =>
+      group.items.filter((item) => !item.keep).map((item) => item.relPath),
+    );
+    setSelected(defaults);
+  }, [open, scan]);
+
+  if (!open || !scan) return null;
+
+  const togglePath = (relPath: string) => {
+    setSelected((prev) =>
+      prev.includes(relPath) ? prev.filter((p) => p !== relPath) : [...prev, relPath],
+    );
+  };
+
+  const allRemovable = scan.groups.flatMap((group) =>
+    group.items.filter((item) => !item.keep).map((item) => item.relPath),
+  );
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="文件去重"
+      description={`共扫描 ${scan.totalScanned} 篇文档，发现 ${scan.groups.length} 组重复（建议清理 ${scan.removableCount} 篇，清理后会安全移入 Trash 可随时恢复）`}
+      width="max-w-2xl"
+      footer={
+        <>
+          <SecondaryButton onClick={onClose} disabled={cleaning}>
+            取消
+          </SecondaryButton>
+          <PrimaryButton
+            onClick={() => onConfirm(selected)}
+            disabled={cleaning || selected.length === 0}
+          >
+            {cleaning ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <Trash2 size={14} />
+            )}
+            清理选中的 {selected.length} 篇重复文档
+          </PrimaryButton>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="flex items-center justify-between text-xs text-slate-500">
+          <span className="inline-flex items-center gap-1.5">
+            <CopyCheck size={14} className="text-indigo-600" />
+            每组默认保留最早/最规范的 1 份，勾选其余冗余副本
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelected(allRemovable)}
+              className="text-indigo-600 hover:underline"
+            >
+              全选建议项
+            </button>
+            <span className="text-slate-300">|</span>
+            <button
+              type="button"
+              onClick={() => setSelected([])}
+              className="text-slate-500 hover:underline"
+            >
+              清空选择
+            </button>
+          </div>
+        </div>
+
+        <div className="max-h-[420px] space-y-3 overflow-y-auto pr-1">
+          {scan.groups.map((group) => (
+            <div
+              key={group.key}
+              className="rounded-xl border border-slate-200 bg-slate-50/60 p-3"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-800">
+                  {group.items[0]?.title ?? "重复文档组"}
+                </span>
+                <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-inset ring-amber-200">
+                  {group.reason} · 共 {group.items.length} 份
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {group.items.map((item) => {
+                  const checked = selected.includes(item.relPath);
+                  return (
+                    <label
+                      key={item.relPath}
+                      className={cn(
+                        "flex items-start gap-2.5 rounded-lg border px-2.5 py-2 text-xs transition",
+                        item.keep
+                          ? "border-emerald-200 bg-emerald-50/50"
+                          : checked
+                            ? "cursor-pointer border-rose-200 bg-rose-50/40"
+                            : "cursor-pointer border-slate-200 bg-white hover:border-slate-300",
+                      )}
+                    >
+                      {item.keep ? (
+                        <span className="mt-0.5 shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                          保留
+                        </span>
+                      ) : (
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => togglePath(item.relPath)}
+                          className="mt-0.5 accent-rose-600"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium text-slate-800">{item.title}</p>
+                        <p className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400">
+                          {item.relPath} · {formatFileBytes(item.sizeBytes)}
+                          {item.updatedAt ? ` · ${item.updatedAt}` : ""}
+                        </p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
     </Modal>
   );

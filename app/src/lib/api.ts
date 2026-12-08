@@ -11,11 +11,13 @@ import type {
   CloudLlmTestResult,
   CloudReflectionResult,
   DailyDigest,
+  DeduplicateResult,
   DigitalEmployee,
   DocumentHit,
   EmployeeInput,
   DocumentItem,
   DocumentVersion,
+  DuplicateScanResult,
   EmbeddingIndexStatus,
   EmbeddingSyncResult,
   ExecuteInsightResult,
@@ -112,6 +114,12 @@ export const api = {
       jobId: jobId ?? null,
     }),
   cancelImport: (jobId: string) => invoke<boolean>("cancel_import", { jobId }),
+  scanDuplicateDocuments: (docType: "knowledge" | "meeting") =>
+    invoke<DuplicateScanResult>("scan_duplicate_documents", { docType }),
+  deduplicateDocuments: (docType: "knowledge" | "meeting", relPaths: string[]) =>
+    invoke<DeduplicateResult>("deduplicate_documents", { docType, relPaths }),
+  extractArchiveDocument: (relPath: string, removeArchiveDoc = false) =>
+    invoke<ImportResult>("extract_archive_document", { relPath, removeArchiveDoc }),
   readWorkspaceAsset: (relPath: string) =>
     invoke<WorkspaceAssetInfo>("read_workspace_asset", { relPath }),
   openWorkspaceAsset: (relPath: string) =>

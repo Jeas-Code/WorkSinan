@@ -876,3 +876,111 @@ pub async fn ocr_workspace_doc(
     );
     Ok(doc)
 }
+
+/// 扫描知识库或会议中心中的重复文档（只读预览，按原文件/附件哈希与正文哈希分组）
+#[tauri::command]
+pub async fn scan_duplicate_documents(
+    state: State<'_, AppState>,
+    doc_type: String,
+) -> Result<import::DuplicateScanResult, String> {
+    let root = task_root(&state)?;
+    tokio::task::spawn_blocking(move || import::scan_duplicate_documents(&root, &doc_type))
+        .await
+        .map_err(|e| format!("扫描重复文档失败: {e}"))?
+}
+
+/// 批量清理选中的重复文档（安全移入 Trash 并同步删除索引）
+#[tauri::command]
+pub async fn deduplicate_documents(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_type: String,
+    rel_paths: Vec<String>,
+) -> Result<import::DeduplicateResult, String> {
+    let root = task_root(&state)?;
+    let db = state.db.clone();
+    let doc_type_for_task = doc_type.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        import::deduplicate_documents(&conn, &root, &doc_type_for_task, &rel_paths)
+    })
+    .await
+    .map_err(|e| format!("清理重复文档失败: {e}"))??;
+
+    if result.removed_count > 0 {
+        let _ = app.emit(
+            "documents-changed",
+            json!({
+                "reason": "deduplicated",
+                "docType": doc_type,
+                "count": result.removed_count
+            }),
+        );
+    }
+    Ok(result)
+}
+
+/// 将已归档为单篇「压缩包」文档的 ZIP 原文件一键解压展开为独立文档并去重入库
+#[tauri::command]
+pub async fn extract_archive_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rel_path: String,
+    remove_archive_doc: Option<bool>,
+) -> Result<import::ImportResult, String> {
+    let root = task_root(&state)?;
+    let doc_type = doc_type_from_rel(&rel_path).to_string();
+    let db = state.db.clone();
+    let root_for_task = root.clone();
+    let doc_type_for_task = doc_type.clone();
+    let rel_for_task = rel_path.clone();
+    let should_remove = remove_archive_doc.unwrap_or(false);
+
+    let result = tokio::task::spawn_blocking(move || {
+        let raw_md = workspace::read_document(&root_for_task, &rel_for_task)?;
+        let asset_rel = extract_first_asset_rel(&raw_md)
+            .ok_or_else(|| "当前文档未关联可解压的压缩包资源".to_string())?;
+        let (_, abs) = resolve_safe_asset_path(&root_for_task, &asset_rel)?;
+        let is_zip = abs
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip"))
+            .unwrap_or(false);
+        if !is_zip {
+            return Err("当前文档关联的资源不是 .zip 压缩包".to_string());
+        }
+
+        let paths = vec![abs.to_string_lossy().to_string()];
+        let batch = import::run_import_files(
+            &root_for_task,
+            &doc_type_for_task,
+            &paths,
+            &[],
+            "",
+            None,
+            |_| {},
+        )?;
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let res = import::index_import_batch(&conn, &root_for_task, batch)?;
+
+        if should_remove && (!res.imported.is_empty() || res.deduplicated > 0) {
+            let _ = workspace::delete_document(&root_for_task, &rel_for_task);
+            let _ = db::delete_document_by_rel(&conn, &rel_for_task);
+        }
+        Ok::<import::ImportResult, String>(res)
+    })
+    .await
+    .map_err(|e| format!("解压压缩包文档失败: {e}"))??;
+
+    if !result.imported.is_empty() || should_remove {
+        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
+        let _ = app.emit(
+            "documents-changed",
+            json!({
+                "reason": "extracted",
+                "docType": doc_type,
+                "count": result.imported.len()
+            }),
+        );
+    }
+    Ok(result)
+}

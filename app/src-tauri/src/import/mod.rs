@@ -5,11 +5,17 @@
 //! 可靠提取文本，这里明确跳过并给出可执行的建议，避免悄悄丢内容。
 
 mod csv;
+mod dedup;
 mod docx;
 pub(crate) mod ocr;
 mod pdf;
 mod xlsx;
 pub(crate) mod zip;
+
+pub use dedup::{
+    deduplicate_documents, scan_duplicate_documents, DeduplicateResult, DuplicateDocItem,
+    DuplicateGroup, DuplicateScanResult,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,10 +39,16 @@ use self::xlsx::xlsx_to_markdown;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// 媒体 / 压缩包类文件最大处理体积（200 MB）
 const MAX_MEDIA_FILE_BYTES: u64 = 200 * 1024 * 1024;
-/// ZIP 压缩包在内存展开正文的最大体积（50 MB），更大压缩包仅归档原文件
+/// ZIP 压缩包自动解压允许的最大原包体积（500 MB）
+const MAX_ZIP_ARCHIVE_BYTES: u64 = 500 * 1024 * 1024;
+/// 单个 ZIP 压缩包累计解压总字节上限（1 GB，防压缩炸弹）
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+/// 嵌套 ZIP 压缩包最大自动递归解压层数
+const MAX_ZIP_DEPTH: usize = 3;
+/// ZIP 压缩包在内存展开正文的最大体积（50 MB，供回退单文档模式使用）
 const MAX_ZIP_INSPECT_BYTES: u64 = 50 * 1024 * 1024;
 /// 单次导入最多处理的文件数
-const MAX_FILES: usize = 300;
+const MAX_FILES: usize = 500;
 /// 目录遍历最大扫描条目数（避免超大代码/环境树无限扫描）
 const MAX_SCAN_ENTRIES: usize = 20_000;
 /// 最多记录的不支持文件明细条数（超出部分合并计数）
@@ -60,10 +72,14 @@ pub struct SkippedFile {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportResult {
-    /// 实际扫描到的受支持文件数
+    /// 实际扫描到的受支持文件数（含自动解压展开后的文件）
     pub scanned: usize,
     pub imported: Vec<Document>,
     pub skipped: Vec<SkippedFile>,
+    /// 本次导入中因内容重复自动跳过的数量
+    pub deduplicated: usize,
+    /// 本次导入中自动解压展开的压缩包数量
+    pub extracted_archives: usize,
     /// 目标目录（knowledge / meetings 的绝对路径），便于界面提示
     pub target_dir: String,
     /// 是否由用户中途取消
@@ -74,7 +90,7 @@ pub struct ImportResult {
 #[serde(rename_all = "camelCase")]
 pub struct ImportProgress {
     pub job_id: String,
-    /// scanning | importing | indexing | done | cancelled
+    /// scanning | extracting | importing | indexing | done | cancelled
     pub stage: String,
     pub scanned_entries: usize,
     pub total: usize,
@@ -90,6 +106,8 @@ pub struct ImportBatchOutput {
     pub scanned: usize,
     pub written: Vec<String>,
     pub skipped: Vec<SkippedFile>,
+    pub deduplicated: usize,
+    pub extracted_archives: usize,
     pub target_dir: String,
     pub cancelled: bool,
 }
@@ -1011,6 +1029,7 @@ fn frontmatter(
     summary: &str,
     source: &str,
     asset_path: Option<&str>,
+    source_hash: Option<&str>,
 ) -> String {
     let mut map = serde_yaml::Mapping::new();
     map.insert(
@@ -1041,6 +1060,12 @@ fn frontmatter(
             serde_yaml::Value::String(asset.to_string()),
         );
     }
+    if let Some(hash) = source_hash {
+        map.insert(
+            serde_yaml::Value::String("sourceHash".into()),
+            serde_yaml::Value::String(hash.to_string()),
+        );
+    }
     map.insert(
         serde_yaml::Value::String("importedAt".into()),
         serde_yaml::Value::String(db::now_string()),
@@ -1069,6 +1094,25 @@ pub(crate) struct SingleImportOutput {
     pub rel_path: String,
 }
 
+enum SingleImportOutcome {
+    Imported(SingleImportOutput),
+    Duplicate(String),
+}
+
+/// 临时解压目录 RAII 守卫：无论正常结束、报错还是中途取消都会自动清理临时文件
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct PendingImportFile {
+    path: PathBuf,
+    display_source: String,
+}
+
 /// 将单个受支持文件转换为带 Frontmatter 的 Markdown 并写入目标目录。
 /// - `subdir` 为可选子目录（例如 `inbox/wechat`），会先净化防止越权路径；
 /// - `overwrite_rel_path` 若提供（例如 `knowledge/inbox/foo.md`），则直接覆写该目标路径而非生成重名后缀。
@@ -1080,6 +1124,32 @@ pub(crate) fn import_single_file(
     extra_tags: &[String],
     overwrite_rel_path: Option<&str>,
 ) -> Result<SingleImportOutput, String> {
+    match import_single_file_inner(
+        root,
+        doc_type,
+        subdir,
+        source_path,
+        None,
+        extra_tags,
+        overwrite_rel_path,
+        None,
+    )? {
+        SingleImportOutcome::Imported(out) => Ok(out),
+        SingleImportOutcome::Duplicate(reason) => Err(reason),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_single_file_inner(
+    root: &Path,
+    doc_type: &str,
+    subdir: Option<&str>,
+    source_path: &Path,
+    source_display_override: Option<&str>,
+    extra_tags: &[String],
+    overwrite_rel_path: Option<&str>,
+    dedup: Option<&mut dedup::DedupIndex>,
+) -> Result<SingleImportOutcome, String> {
     let (folder, prefix) = folder_for(doc_type)?;
     let ext = source_path
         .extension()
@@ -1093,6 +1163,15 @@ pub(crate) fn import_single_file(
         });
     }
 
+    let source_hash = dedup::sha256_file(source_path).ok();
+    if let (Some(index), Some(hash)) = (dedup.as_deref(), source_hash.as_deref()) {
+        if let Some(existing_title) = index.find_by_source_hash(hash) {
+            return Ok(SingleImportOutcome::Duplicate(format!(
+                "重复文件（与已有文档「{existing_title}」原文件完全相同）"
+            )));
+        }
+    }
+
     let converted = convert_file(root, doc_type, source_path)?;
     let mut doc_tags = extra_tags.to_vec();
     for tag in &converted.tags {
@@ -1101,14 +1180,18 @@ pub(crate) fn import_single_file(
         }
     }
     let body = converted.body.trim();
+    let source_label = source_display_override
+        .map(ToString::to_string)
+        .unwrap_or_else(|| source_path.to_string_lossy().to_string());
     let content = format!(
         "---\n{}---\n\n# {}\n\n{}\n",
         frontmatter(
             &converted.title,
             &doc_tags,
             &converted.summary,
-            &source_path.to_string_lossy(),
-            converted.asset_rel_path.as_deref()
+            &source_label,
+            converted.asset_rel_path.as_deref(),
+            source_hash.as_deref(),
         ),
         converted.title,
         if body.is_empty() {
@@ -1117,6 +1200,19 @@ pub(crate) fn import_single_file(
             body
         }
     );
+
+    let body_hash = dedup::normalize_body_for_hash(&content);
+    if let (Some(index), Some(hash)) = (dedup.as_deref(), body_hash.as_deref()) {
+        if let Some(existing_title) = index.find_by_body_hash(hash) {
+            // 若刚刚为这份重复文档复制了资源文件，立即回滚清理避免产生孤立资源
+            if let Some(asset_rel) = converted.asset_rel_path.as_deref() {
+                let _ = fs::remove_file(root.join("data").join(asset_rel));
+            }
+            return Ok(SingleImportOutcome::Duplicate(format!(
+                "重复内容（与已有文档「{existing_title}」正文完全一致）"
+            )));
+        }
+    }
 
     let (dest, rel_path) =
         if let Some(rel) = overwrite_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1163,10 +1259,190 @@ pub(crate) fn import_single_file(
         };
 
     fs::write(&dest, &content).map_err(|e| format!("写入失败: {e}"))?;
-    Ok(SingleImportOutput { rel_path })
+    if let Some(index) = dedup {
+        index.register(converted.title, source_hash, body_hash);
+    }
+    Ok(SingleImportOutcome::Imported(SingleImportOutput {
+        rel_path,
+    }))
 }
 
-/// 阶段 1（无数据库锁）：扫描并转换文件写盘到目标目录，实时回调进度并响应取消信号
+/// 递归展开单个 ZIP 压缩包到临时目录，输出其中的受支持文件列表
+#[allow(clippy::too_many_arguments)]
+fn expand_zip_archive<F>(
+    zip_path: &Path,
+    zip_display_source: &str,
+    temp_root: &Path,
+    depth: usize,
+    pending: &mut Vec<PendingImportFile>,
+    skipped: &mut Vec<SkippedFile>,
+    extracted_archives: &mut usize,
+    cancel: Option<&AtomicBool>,
+    job_id: &str,
+    scanned_entries: usize,
+    on_progress: &mut F,
+) where
+    F: FnMut(ImportProgress),
+{
+    if is_cancelled(cancel) {
+        return;
+    }
+    if depth > MAX_ZIP_DEPTH {
+        skipped.push(SkippedFile {
+            path: zip_display_source.to_string(),
+            reason: format!("嵌套压缩包层级超过 {MAX_ZIP_DEPTH} 层，已跳过"),
+        });
+        return;
+    }
+    let meta = match fs::metadata(zip_path) {
+        Ok(m) => m,
+        Err(e) => {
+            skipped.push(SkippedFile {
+                path: zip_display_source.to_string(),
+                reason: format!("读取压缩包属性失败: {e}"),
+            });
+            return;
+        }
+    };
+    if meta.len() > MAX_ZIP_ARCHIVE_BYTES {
+        skipped.push(SkippedFile {
+            path: zip_display_source.to_string(),
+            reason: format!(
+                "压缩包超过 {} MB 自动解压上限，请先在本地解压后再导入",
+                MAX_ZIP_ARCHIVE_BYTES / 1024 / 1024
+            ),
+        });
+        return;
+    }
+
+    let zip_label = zip_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| zip_display_source.to_string());
+    on_progress(ImportProgress {
+        job_id: job_id.to_string(),
+        stage: "extracting".to_string(),
+        scanned_entries,
+        total: pending.len(),
+        processed: 0,
+        imported: 0,
+        skipped: skipped.len(),
+        current_file: zip_label.clone(),
+        cancelled: false,
+    });
+
+    let bytes = match fs::read(zip_path) {
+        Ok(b) => b,
+        Err(e) => {
+            skipped.push(SkippedFile {
+                path: zip_display_source.to_string(),
+                reason: format!("读取压缩包失败: {e}"),
+            });
+            return;
+        }
+    };
+
+    let remaining_quota = MAX_FILES.saturating_sub(pending.len());
+    if remaining_quota == 0 {
+        skipped.push(SkippedFile {
+            path: zip_display_source.to_string(),
+            reason: format!("单次最多导入 {MAX_FILES} 个受支持文件，其余已跳过"),
+        });
+        return;
+    }
+
+    let dest_dir = temp_root.join(format!("zip-{}", uuid::Uuid::new_v4()));
+    let limits = zip::ZipExtractLimits {
+        max_entry_bytes: MAX_FILE_BYTES as usize,
+        max_media_entry_bytes: MAX_MEDIA_FILE_BYTES as usize,
+        max_total_bytes: MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+        max_files: remaining_quota,
+    };
+    let extracted =
+        match zip::extract_zip_to_dir(&bytes, &dest_dir, zip_display_source, limits, |ext| {
+            is_image_ext(ext)
+                || is_video_ext(ext)
+                || is_audio_ext(ext)
+                || ext == "zip"
+                || ext == "pptx"
+                || ext == "pdf"
+        }) {
+            Ok(out) => out,
+            Err(reason) => {
+                skipped.push(SkippedFile {
+                    path: zip_display_source.to_string(),
+                    reason: format!("自动解压失败: {reason}"),
+                });
+                return;
+            }
+        };
+
+    for (entry_path, reason) in extracted.skipped {
+        skipped.push(SkippedFile {
+            path: entry_path,
+            reason,
+        });
+    }
+
+    let before_count = pending.len();
+    for item in extracted.extracted {
+        if is_cancelled(cancel) {
+            return;
+        }
+        if pending.len() >= MAX_FILES {
+            skipped.push(SkippedFile {
+                path: item.display_source,
+                reason: format!("单次最多导入 {MAX_FILES} 个受支持文件，其余已跳过"),
+            });
+            break;
+        }
+        let ext = item
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "zip" {
+            expand_zip_archive(
+                &item.path,
+                &item.display_source,
+                temp_root,
+                depth + 1,
+                pending,
+                skipped,
+                extracted_archives,
+                cancel,
+                job_id,
+                scanned_entries,
+                on_progress,
+            );
+        } else if supported_ext(&ext) {
+            pending.push(PendingImportFile {
+                path: item.path,
+                display_source: item.display_source,
+            });
+        } else {
+            skipped.push(SkippedFile {
+                path: item.display_source,
+                reason: if ext.is_empty() {
+                    "没有扩展名，无法判断类型".to_string()
+                } else {
+                    format!("不支持的文件类型: .{ext}")
+                },
+            });
+        }
+    }
+
+    if pending.len() > before_count {
+        *extracted_archives += 1;
+    } else if !is_cancelled(cancel) {
+        skipped.push(SkippedFile {
+            path: zip_display_source.to_string(),
+            reason: "压缩包内没有可导入的受支持文件".to_string(),
+        });
+    }
+}
+
+/// 阶段 1（无数据库锁）：扫描、自动解压 ZIP 并去重转换写盘到目标目录，实时回调进度并响应取消信号
 pub fn run_import_files<F>(
     root: &Path,
     doc_type: &str,
@@ -1202,21 +1478,77 @@ where
     }
 
     let mut skipped = collected.skipped;
-    let total = collected.files.len();
-    let mut written: Vec<String> = Vec::new();
-    let mut processed = 0usize;
     let mut cancelled = collected.cancelled;
-    let mut last_emit: Option<Instant> = None;
+    let mut extracted_archives = 0usize;
+    let mut temp_guard: Option<TempDirGuard> = None;
+    let mut pending_files: Vec<PendingImportFile> = Vec::new();
 
+    // 自动展开扫描到的 .zip 压缩包（支持嵌套压缩包），将包内每个受支持文件独立入库
     for path in &collected.files {
         if is_cancelled(cancel) {
             cancelled = true;
             break;
         }
-        let file_label = path
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "zip" {
+            let temp_root = temp_guard
+                .get_or_insert_with(|| {
+                    TempDirGuard(
+                        std::env::temp_dir()
+                            .join(format!("worksinan-import-{}", uuid::Uuid::new_v4())),
+                    )
+                })
+                .0
+                .clone();
+            let display = path.to_string_lossy().to_string();
+            expand_zip_archive(
+                path,
+                &display,
+                &temp_root,
+                0,
+                &mut pending_files,
+                &mut skipped,
+                &mut extracted_archives,
+                cancel,
+                job_id,
+                collected.scanned_entries,
+                &mut on_progress,
+            );
+        } else {
+            if pending_files.len() >= MAX_FILES {
+                skipped.push(SkippedFile {
+                    path: path.to_string_lossy().to_string(),
+                    reason: format!("单次最多导入 {MAX_FILES} 个受支持文件，其余已跳过"),
+                });
+                continue;
+            }
+            pending_files.push(PendingImportFile {
+                path: path.clone(),
+                display_source: path.to_string_lossy().to_string(),
+            });
+        }
+    }
+
+    let mut dedup_index = dedup::DedupIndex::from_workspace(root, doc_type);
+    let total = pending_files.len();
+    let mut written: Vec<String> = Vec::new();
+    let mut deduplicated = 0usize;
+    let mut processed = 0usize;
+    let mut last_emit: Option<Instant> = None;
+
+    for item in &pending_files {
+        if is_cancelled(cancel) {
+            cancelled = true;
+            break;
+        }
+        let file_label = item
+            .path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
+            .unwrap_or_else(|| item.display_source.clone());
         // 大文件/PDF 转换前先推送当前正在处理的文件名，避免界面显示停在上一篇
         if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) || processed == 0 {
             on_progress(ImportProgress {
@@ -1232,10 +1564,26 @@ where
             });
             last_emit = Some(Instant::now());
         }
-        match import_single_file(root, doc_type, None, path, tags, None) {
-            Ok(output) => written.push(output.rel_path),
+        match import_single_file_inner(
+            root,
+            doc_type,
+            None,
+            &item.path,
+            Some(&item.display_source),
+            tags,
+            None,
+            Some(&mut dedup_index),
+        ) {
+            Ok(SingleImportOutcome::Imported(output)) => written.push(output.rel_path),
+            Ok(SingleImportOutcome::Duplicate(reason)) => {
+                deduplicated += 1;
+                skipped.push(SkippedFile {
+                    path: item.display_source.clone(),
+                    reason,
+                });
+            }
             Err(reason) => skipped.push(SkippedFile {
-                path: path.to_string_lossy().to_string(),
+                path: item.display_source.clone(),
                 reason,
             }),
         }
@@ -1259,10 +1607,14 @@ where
         }
     }
 
+    drop(temp_guard);
+
     Ok(ImportBatchOutput {
         scanned: total,
         written,
         skipped,
+        deduplicated,
+        extracted_archives,
         target_dir: target.to_string_lossy().to_string(),
         cancelled,
     })
@@ -1279,6 +1631,8 @@ pub fn index_import_batch(
         scanned: batch.scanned,
         imported,
         skipped: batch.skipped,
+        deduplicated: batch.deduplicated,
+        extracted_archives: batch.extracted_archives,
         target_dir: batch.target_dir,
         cancelled: batch.cancelled,
     })

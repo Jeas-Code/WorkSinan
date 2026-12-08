@@ -280,3 +280,161 @@ fn run_import_files_supports_cancellation_and_incremental_indexing() {
     let hits = db::search_documents(&conn, "正文关键词批次", Some("knowledge")).unwrap();
     assert_eq!(hits.len(), expected_count);
 }
+
+fn build_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut local: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in files {
+        let offset = local.len() as u32;
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&20u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u32.to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = local.len() as u32;
+    let mut out = local;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn auto_extracts_zip_archive_with_nested_zip_and_deduplication() {
+    let (dir, conn) = setup();
+    let inner_zip = build_stored_zip(&[
+        (
+            "nested/纪要A.md",
+            "# 纪要A\n\n嵌套压缩包内的会议结论。\n".as_bytes(),
+        ),
+        // 与外层重复的文件，应自动去重
+        ("nested/重复说明.txt", "完全一致的发票说明内容".as_bytes()),
+    ]);
+    let outer_zip = build_stored_zip(&[
+        ("invoices/说明.txt", "完全一致的发票说明内容".as_bytes()),
+        ("invoices/清单.csv", "编号,金额\nINV-1,100\n".as_bytes()),
+        ("__MACOSX/invoices/._说明.txt", b"mac-junk"),
+        (
+            "../escape/安全测试.md",
+            "# 安全测试\n\n路径遍历应被净化到临时目录内。\n".as_bytes(),
+        ),
+        ("sub/inner.zip", &inner_zip),
+    ]);
+
+    let zip_path = dir.path().join("tiktok_invoices.zip");
+    fs::write(&zip_path, &outer_zip).unwrap();
+
+    let result = import::import_documents(
+        &conn,
+        dir.path(),
+        "meeting",
+        &[zip_path.to_string_lossy().to_string()],
+        &["发票".to_string()],
+    )
+    .expect("自动解压压缩包并导入应成功");
+
+    assert_eq!(result.extracted_archives, 2, "外层与嵌套 zip 均应自动解压");
+    assert_eq!(
+        result.imported.len(),
+        4,
+        "应解压导入 说明.txt、清单.csv、安全测试.md、纪要A.md 四篇独立文档"
+    );
+    assert_eq!(result.deduplicated, 1, "嵌套包内的重复文件应自动去重跳过");
+    assert!(
+        !dir.path().join("escape/安全测试.md").exists(),
+        "Zip Slip 路径遍历不得写入工作区外部"
+    );
+
+    // 再次导入同一个压缩包，所有条目均应被去重拦截
+    let second = import::import_documents(
+        &conn,
+        dir.path(),
+        "meeting",
+        &[zip_path.to_string_lossy().to_string()],
+        &[],
+    )
+    .expect("重复导入不应报错");
+    assert!(
+        second.imported.is_empty(),
+        "重复导入同一压缩包不应产生新文档"
+    );
+    assert_eq!(second.deduplicated, 5, "包内全部 5 个文件应全部命中去重");
+}
+
+#[test]
+fn scans_and_cleans_existing_duplicate_documents() {
+    let (dir, conn) = setup();
+    let kdir = dir.path().join("data/knowledge");
+    write(
+        &kdir.join("规范.md"),
+        "---\ntitle: 归档规范\nsourceHash: deadbeef\n---\n\n# 归档规范\n\n核心内容。\n",
+    );
+    write(
+        &kdir.join("规范-2.md"),
+        "---\ntitle: 归档规范副本\nsourceHash: deadbeef\n---\n\n# 归档规范副本\n\n核心内容。\n",
+    );
+    write(
+        &kdir.join("独立文档.md"),
+        "---\ntitle: 独立文档\n---\n\n# 独立文档\n\n互不相同的内容。\n",
+    );
+    worksinan_lib::workspace::sync_documents_force(&conn, dir.path()).unwrap();
+
+    let scan = import::scan_duplicate_documents(dir.path(), "knowledge").unwrap();
+    assert_eq!(scan.total_scanned, 3);
+    assert_eq!(scan.groups.len(), 1);
+    assert_eq!(scan.removable_count, 1);
+    let kept = scan.groups[0].items.iter().find(|i| i.keep).unwrap();
+    let removable: Vec<String> = scan.groups[0]
+        .items
+        .iter()
+        .filter(|i| !i.keep)
+        .map(|i| i.rel_path.clone())
+        .collect();
+    assert_eq!(kept.rel_path, "knowledge/规范.md");
+    assert_eq!(removable, vec!["knowledge/规范-2.md".to_string()]);
+
+    let cleaned =
+        import::deduplicate_documents(&conn, dir.path(), "knowledge", &removable).unwrap();
+    assert_eq!(cleaned.removed_count, 1);
+    assert!(cleaned.failed.is_empty());
+    assert!(kdir.join("规范.md").is_file());
+    assert!(!kdir.join("规范-2.md").exists());
+    assert_eq!(
+        db::list_documents(&conn, Some("knowledge")).unwrap().len(),
+        2
+    );
+}

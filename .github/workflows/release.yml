@@ -46,19 +46,20 @@ jobs:
           node-version: 20
           registry-url: "https://npm.pkg.github.com"
           scope: "@jeas-code"
-      - name: Sync package version with tag
+      - name: Sync package version & publish if needed
         working-directory: packages/worksinan-mcp
+        shell: bash
         env:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           export VERSION="${TAG_NAME#v}"
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version=process.env.VERSION;fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');"
-        shell: bash
-      - name: Publish package to GitHub Packages
-        working-directory: packages/worksinan-mcp
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm publish --ignore-scripts
+          if npm view "@jeas-code/worksinan-mcp@${VERSION}" version >/dev/null 2>&1; then
+            echo "Package @jeas-code/worksinan-mcp@${VERSION} already published, skipping."
+          else
+            npm publish --ignore-scripts
+          fi
 
   publish-tauri:
     name: Build & Publish Desktop Release (${{ matrix.platform }})
@@ -100,18 +101,47 @@ jobs:
         working-directory: app/src-tauri
         run: cargo test
 
+      - name: Configure optional signing environment
+        shell: bash
+        env:
+          _TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          _TAURI_PASS: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          _APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASS: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$_TAURI_KEY" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY=$_TAURI_KEY" >> "$GITHUB_ENV"
+            if [ -n "$_TAURI_PASS" ]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$_TAURI_PASS" >> "$GITHUB_ENV"
+            fi
+          fi
+          if [ -n "$_APPLE_CERT" ]; then
+            echo "APPLE_CERTIFICATE=$_APPLE_CERT" >> "$GITHUB_ENV"
+            if [ -n "$_APPLE_CERT_PASS" ]; then
+              echo "APPLE_CERTIFICATE_PASSWORD=$_APPLE_CERT_PASS" >> "$GITHUB_ENV"
+            fi
+            if [ -n "$_APPLE_SIGN_ID" ]; then
+              echo "APPLE_SIGNING_IDENTITY=$_APPLE_SIGN_ID" >> "$GITHUB_ENV"
+            fi
+            if [ -n "$_APPLE_ID" ]; then
+              echo "APPLE_ID=$_APPLE_ID" >> "$GITHUB_ENV"
+            fi
+            if [ -n "$_APPLE_PASS" ]; then
+              echo "APPLE_PASSWORD=$_APPLE_PASS" >> "$GITHUB_ENV"
+            fi
+            if [ -n "$_APPLE_TEAM" ]; then
+              echo "APPLE_TEAM_ID=$_APPLE_TEAM" >> "$GITHUB_ENV"
+            fi
+          fi
+
       - name: Build and publish Tauri bundle & Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: app
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}

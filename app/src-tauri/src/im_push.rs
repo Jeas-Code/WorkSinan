@@ -104,6 +104,20 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// 校验回调时间戳是否在允许的时间窗口内（防止重放攻击，默认 ±300 秒）
+pub(crate) fn is_timestamp_within_window(
+    ts_str: &str,
+    is_millis: bool,
+    max_skew_secs: u64,
+) -> bool {
+    let Ok(parsed) = ts_str.trim().parse::<u64>() else {
+        return false;
+    };
+    let ts_secs = if is_millis { parsed / 1000 } else { parsed };
+    let now_secs = unix_timestamp_secs();
+    now_secs.abs_diff(ts_secs) <= max_skew_secs
+}
+
 /// 校验飞书事件/卡片回调签名：`sha256(timestamp + nonce + encrypt_key + raw_body)`
 pub(crate) fn verify_feishu_signature(
     timestamp: &str,

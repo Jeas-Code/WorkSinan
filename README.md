@@ -356,7 +356,7 @@ app/src-tauri/src/
 ├── memory.rs                      # 项目长期记忆卡（MEMORY.md）与全局个人工作画像
 ├── task_io.rs                     # 任务 JSON / CSV / Markdown 导入导出
 ├── watch_folders.rs               # 外部监控目录引擎：目录探测、防抖、稳定性校验与 SHA-256 去重导入
-├── workspace_sync.rs              # Windows / macOS 双机同步（Git 同步）与纯 Rust ZIP 工作区快照
+├── workspace_sync.rs              # Windows / macOS 双机同步（Git 同步 + 冲突恢复点回退）与纯 Rust ZIP 文档及脱敏配置快照
 ├── config.rs                      # tools.yaml 加载、字段级校验与工作区管理
 ├── logging.rs                     # 应用日志写入与轮转
 ├── scheduler.rs                   # 主动工作引擎（定时触发器、优先级/依赖调度）与双目录文件监听
@@ -367,6 +367,7 @@ app/src-tauri/src/
 
 ## 质量与回归
 
+- 发布与包分发（`.github/workflows/release.yml` & `docs/RELEASE_CHECKLIST.md`）：推送 `v*.*.*` 标签后自动构建 macOS（Apple Silicon / Intel）与 Windows（NSIS / MSI）安装包并发布 GitHub Release，同时将 `packages/worksinan-mcp`（`@jeas-code/worksinan-mcp` Stdio-to-HTTP MCP 桥接与健康检查 CLI）发布至 GitHub Packages；支持在设置页开启启动自动检查更新并一键验签升级。
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
 - Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
@@ -391,7 +392,7 @@ app/src-tauri/src/
 
 ## 数据与隐私
 
-任务、文档、日志与产物都保存在本地工作区。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。界面偏好与状态（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录、群聊未读红点记录）只写入本机 `localStorage`，自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
+任务、文档、日志与产物都保存在本地工作区。Git 双机同步与离线「文档与脱敏配置快照」默认自动排除 `config/cloud_llm.json`、敏感密钥文件与 `work_assistant.db` 并对 `tools.yaml` 脱敏，同步前自动保存本地恢复点以便冲突时一键回退；外部 IM 原生回调（`/webhook/im/{feishu,dingtalk,wecom}`）默认强制鉴权并校验 ±300 秒时间戳窗口防重放，未配置密钥时禁止开启 Cloudflare 公网隧道，并支持在设置页一键撤销全部外部回调凭据。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。界面偏好与状态（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录、群聊未读红点记录）只写入本机 `localStorage`，自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
 
 ## 许可证
 

@@ -19,6 +19,7 @@ import { api } from "./lib/api";
 import { useTauriEvent } from "./lib/useTauriEvent";
 import type {
   AppearanceConfig,
+  AppUpdateCheck,
   Bootstrap,
   ChatMessage,
   McpStatus,
@@ -112,6 +113,8 @@ export default function App() {
   const [appearance, setAppearance] = useState<AppearanceConfig>(readAppearance);
   const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
   const [showThemeModal, setShowThemeModal] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateCheck | null>(null);
+  const [autoCheckDone, setAutoCheckDone] = useState(false);
 
   // 应用主题皮肤与毛玻璃参数，并在跟随系统时监听系统明暗变化
   useEffect(() => {
@@ -222,6 +225,22 @@ export default function App() {
       setView(payload.tab as (typeof allowed)[number]);
     }
   });
+
+  // 启动自动检查更新闭环：仅在用户开启 autoCheck 且已配置更新源与公钥时静默执行一次
+  useEffect(() => {
+    if (autoCheckDone || !bootstrap) return;
+    const u = bootstrap.updater;
+    if (!u?.autoCheck || !u.endpoint || !u.pubkey) return;
+    setAutoCheckDone(true);
+    api
+      .checkAppUpdate()
+      .then((res) => {
+        if (res.available) {
+          setAvailableUpdate(res);
+        }
+      })
+      .catch(() => undefined);
+  }, [autoCheckDone, bootstrap]);
 
   // 持久化群聊未读红点，并在切入当前群组时自动清零
   useEffect(() => {
@@ -477,7 +496,34 @@ export default function App() {
         </aside>
 
         {/* 与 macOS 窗口圆角统一的浮动毛玻璃主舞台 */}
-        <main className="ws-main-stage m-2.5 min-w-0 flex-1 overflow-hidden rounded-xl transition-all duration-300">
+        <main className="ws-main-stage m-2.5 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl transition-all duration-300">
+          {availableUpdate?.available ? (
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-emerald-200 bg-emerald-50/95 px-5 py-2 text-xs text-emerald-900">
+              <span>
+                发现新版本 <strong>v{availableUpdate.version}</strong>（当前 v{availableUpdate.currentVersion}），可一键验签升级。
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setView("settings");
+                    setAvailableUpdate(null);
+                  }}
+                  className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                >
+                  前往升级
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAvailableUpdate(null)}
+                  className="rounded-lg px-2 py-1 text-[11px] text-emerald-700 hover:bg-emerald-100"
+                >
+                  稍后
+                </button>
+              </div>
+            </div>
+          ) : null}
+          <div className="min-h-0 flex-1">
           <ErrorBoundary
             key={view}
             scope={NAV_ITEMS.find((item) => item.key === view)?.label}
@@ -541,6 +587,7 @@ export default function App() {
               )}
             </Suspense>
           </ErrorBoundary>
+          </div>
         </main>
 
         <ThemeQuickModal

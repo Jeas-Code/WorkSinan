@@ -525,6 +525,8 @@ pub fn run() {
             commands::system::get_tunnel_status,
             commands::system::start_cloudflare_tunnel,
             commands::system::stop_cloudflare_tunnel,
+            commands::system::revoke_all_external_credentials,
+            commands::system::abort_and_rollback_git_sync,
             commands::system::save_updater_config,
             commands::system::check_app_update,
             commands::system::install_app_update,

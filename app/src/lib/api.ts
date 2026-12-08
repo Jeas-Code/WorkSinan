@@ -506,6 +506,10 @@ export const api = {
   getTunnelStatus: () => invoke<TunnelStatus>("get_tunnel_status"),
   startCloudflareTunnel: () => invoke<TunnelStatus>("start_cloudflare_tunnel"),
   stopCloudflareTunnel: () => invoke<TunnelStatus>("stop_cloudflare_tunnel"),
+  revokeAllExternalCredentials: () =>
+    invoke<Bootstrap>("revoke_all_external_credentials"),
+  abortAndRollbackGitSync: () =>
+    invoke<GitSyncStatus>("abort_and_rollback_git_sync"),
 
   saveUpdaterConfig: (cfg: UpdaterConfig) =>
     invoke<UpdaterConfig>("save_updater_config", { cfg }),

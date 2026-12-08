@@ -823,13 +823,46 @@ pub async fn get_tunnel_status(
 pub async fn start_cloudflare_tunnel(
     state: State<'_, AppState>,
 ) -> Result<crate::tunnel::TunnelStatusDto, String> {
-    let (root, port) = {
+    let (root, port, has_any_secret) = {
         let guard = state
             .config
             .read()
             .map_err(|_| "读取配置失败".to_string())?;
-        (guard.workspace_root.clone(), guard.tools.mcp_server.port)
+        let im = &guard.tools.im_push;
+        let any_secret = im
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || im
+                .feishu_verification_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            || im
+                .feishu_encrypt_key
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            || guard
+                .tools
+                .mcp_server
+                .webhook_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        (
+            guard.workspace_root.clone(),
+            guard.tools.mcp_server.port,
+            any_secret,
+        )
     };
+    if !has_any_secret {
+        return Err(
+            "安全拦截：请先配置加签密钥 Secret、飞书校验 Token/Encrypt Key 或 Webhook Token 后再开启公网回调隧道"
+                .to_string(),
+        );
+    }
     let runtime = state.tunnel.clone();
     let url =
         tokio::task::spawn_blocking(move || crate::tunnel::start_cloudflare_tunnel(&runtime, port))
@@ -876,6 +909,82 @@ pub async fn stop_cloudflare_tunnel(
     })
     .await
     .map_err(|e| format!("停止隧道失败: {e}"))
+}
+
+/// 一键撤销全部外部回调凭据并停止公网隧道
+#[tauri::command]
+pub async fn revoke_all_external_credentials(
+    state: State<'_, AppState>,
+) -> Result<BootstrapDto, String> {
+    let runtime = state.tunnel.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || crate::tunnel::stop_cloudflare_tunnel(&runtime)).await;
+
+    let (root, tools_cfg) = {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "写入配置失败".to_string())?;
+        guard.tools.mcp_server.webhook_token = None;
+        guard.tools.im_push.enabled = false;
+        guard.tools.im_push.secret = None;
+        guard.tools.im_push.public_callback_url = None;
+        guard.tools.im_push.feishu_verification_token = None;
+        guard.tools.im_push.feishu_encrypt_key = None;
+        (guard.workspace_root.clone(), guard.tools.clone())
+    };
+    config::save_tools_config(&root, &tools_cfg)?;
+    let path = root.join("config").join("tools.yaml");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(mut value) = serde_yaml::from_str::<serde_yaml::Value>(&raw) {
+            if let serde_yaml::Value::Mapping(root_map) = &mut value {
+                if let Some(serde_yaml::Value::Mapping(mcp)) =
+                    root_map.get_mut(serde_yaml::Value::String("mcp_server".into()))
+                {
+                    mcp.remove(serde_yaml::Value::String("webhook_token".into()));
+                }
+            }
+            if let Ok(text) = serde_yaml::to_string(&value) {
+                let _ = fs::write(&path, text);
+            }
+        }
+    }
+    if let Ok(reloaded) = config::load_config(&root) {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = reloaded;
+        }
+    }
+    build_bootstrap(&state)
+}
+
+/// 中止冲突中的 Git 同步并回退到同步前恢复点
+#[tauri::command]
+pub async fn abort_and_rollback_git_sync(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::workspace_sync::GitSyncStatus, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let root_for_task = root.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        crate::workspace_sync::abort_and_rollback_git_sync(&root_for_task)
+    })
+    .await
+    .map_err(|e| format!("回退 Git 同步失败: {e}"))??;
+    let db = state.db.clone();
+    let root_sync = root.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(conn) = db.lock() {
+            let _ = workspace::sync_documents_force(&conn, &root_sync);
+        }
+    })
+    .await;
+    let _ = app.emit("documents-changed", json!({ "reason": "git-rollback" }));
+    Ok(status)
 }
 
 // ------------------------------------------------------------------ 应用自动更新（tauri-plugin-updater）

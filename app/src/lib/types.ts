@@ -134,6 +134,10 @@ export interface GitSyncStatus {
   branch: string;
   remoteUrl: string;
   dirtyCount: number;
+  changedFiles?: string[];
+  hasConflict?: boolean;
+  conflictFiles?: string[];
+  recoveryRef?: string | null;
   message: string;
 }
 
@@ -142,6 +146,7 @@ export interface GitSyncResult {
   committed: boolean;
   pulled: boolean;
   pushed: boolean;
+  recoveryRef?: string | null;
   message: string;
 }
 
@@ -149,10 +154,15 @@ export interface SnapshotExportResult {
   path: string;
   fileCount: number;
   totalBytes: number;
+  scope?: string;
+  includesDatabase?: boolean;
+  sanitizedFiles?: string[];
+  excludedSecrets?: string[];
 }
 
 export interface SnapshotImportResult {
   restoredFiles: number;
+  skippedSensitive?: string[];
 }
 
 export interface Bootstrap {

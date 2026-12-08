@@ -8,9 +8,11 @@ import {
   RefreshCw,
   Save,
   Send,
+  ShieldAlert,
   Square,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { useConfirm } from "../../lib/confirm";
 import type {
   Bootstrap,
   ImPushConfig,
@@ -44,9 +46,11 @@ export function ImPushSection({
   refreshBootstrap,
   notify,
 }: Props) {
+  const confirm = useConfirm();
   const [cfg, setCfg] = useState<ImPushConfig>(bootstrap.imPush);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [revoking, setRevoking] = useState(false);
   const [tunnel, setTunnel] = useState<TunnelStatus | null>(null);
   const [tunnelBusy, setTunnelBusy] = useState(false);
 
@@ -120,6 +124,30 @@ export function ImPushSection({
       notify(errText(error), "error");
     } finally {
       setTunnelBusy(false);
+    }
+  };
+
+  const handleRevokeAll = async () => {
+    if (
+      !(await confirm({
+        title: "撤销全部外部回调凭据",
+        message:
+          "将立即清空 Webhook Token、IM 加签密钥、飞书校验 Token / Encrypt Key 与公网回调地址，并停止运行中的 Cloudflare 临时隧道。确定继续吗？",
+      }))
+    ) {
+      return;
+    }
+    setRevoking(true);
+    try {
+      const next = await api.revokeAllExternalCredentials();
+      setCfg(next.imPush);
+      await refreshBootstrap();
+      await loadTunnel();
+      notify("已撤销全部外部回调凭据并关闭公网隧道", "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -380,23 +408,37 @@ export function ImPushSection({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <SecondaryButton onClick={() => void handleTest()} disabled={testing}>
-            {testing ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SecondaryButton
+            onClick={() => void handleRevokeAll()}
+            disabled={revoking}
+            title="一键清空 Webhook Token、IM 密钥与公网隧道"
+          >
+            {revoking ? (
               <Loader2 size={13} className="animate-spin" />
             ) : (
-              <Send size={13} />
+              <ShieldAlert size={13} className="text-rose-500" />
             )}
-            发送测试通知
+            撤销全部外部凭据
           </SecondaryButton>
-          <PrimaryButton onClick={() => void handleSave()} disabled={saving}>
-            {saving ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <Save size={13} />
-            )}
-            保存配置
-          </PrimaryButton>
+          <div className="flex flex-wrap items-center gap-2">
+            <SecondaryButton onClick={() => void handleTest()} disabled={testing}>
+              {testing ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Send size={13} />
+              )}
+              发送测试通知
+            </SecondaryButton>
+            <PrimaryButton onClick={() => void handleSave()} disabled={saving}>
+              {saving ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Save size={13} />
+              )}
+              保存配置
+            </PrimaryButton>
+          </div>
         </div>
       </div>
     </SectionCard>

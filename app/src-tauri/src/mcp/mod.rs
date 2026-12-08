@@ -701,6 +701,26 @@ async fn handle_webhook_im_feishu(
         }
     };
 
+    let has_encrypt_key = im_cfg
+        .feishu_encrypt_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_verify_token = im_cfg
+        .feishu_verification_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_encrypt_key && !has_verify_token {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "未配置飞书 Encrypt Key 或 Verification Token，已拒绝无鉴权回调"
+            })),
+        )
+            .into_response();
+    }
+
     if let Some(encrypt_key) = im_cfg
         .feishu_encrypt_key
         .as_deref()
@@ -710,10 +730,12 @@ async fn handle_webhook_im_feishu(
         let ts = header_str(&headers, "x-lark-request-timestamp");
         let nonce = header_str(&headers, "x-lark-request-nonce");
         let sig = header_str(&headers, "x-lark-signature");
-        if !crate::im_push::verify_feishu_signature(ts, nonce, encrypt_key, &body, sig) {
+        if !crate::im_push::is_timestamp_within_window(ts, false, 300)
+            || !crate::im_push::verify_feishu_signature(ts, nonce, encrypt_key, &body, sig)
+        {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "飞书回调签名校验失败" })),
+                Json(json!({ "error": "飞书回调签名或时间戳校验失败" })),
             )
                 .into_response();
         }
@@ -874,24 +896,30 @@ async fn handle_webhook_im_dingtalk(
         }
     };
 
-    if let Some(secret) = im_cfg
+    let Some(secret) = im_cfg
         .secret
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "未配置钉钉加签密钥 Secret，已拒绝无鉴权回调" })),
+        )
+            .into_response();
+    };
+    let ts = header_str(&headers, "timestamp");
+    let sign = header_str(&headers, "sign");
+    if ts.is_empty()
+        || sign.is_empty()
+        || !crate::im_push::is_timestamp_within_window(ts, true, 300)
+        || !crate::im_push::verify_dingtalk_signature(ts, secret, sign)
     {
-        let ts = header_str(&headers, "timestamp");
-        let sign = header_str(&headers, "sign");
-        if ts.is_empty()
-            || sign.is_empty()
-            || !crate::im_push::verify_dingtalk_signature(ts, secret, sign)
-        {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "钉钉回调签名校验失败" })),
-            )
-                .into_response();
-        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "钉钉回调签名或时间戳校验失败" })),
+        )
+            .into_response();
     }
 
     let v: Value = match serde_json::from_slice(&body) {
@@ -979,19 +1007,26 @@ async fn handle_webhook_im_wecom(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
-    if let Some(tok) = expected {
-        let bearer = header_str(&headers, "authorization")
-            .strip_prefix("Bearer ")
-            .unwrap_or("");
-        let alt = header_str(&headers, "x-worksinan-token");
-        let provided = if !bearer.is_empty() { bearer } else { alt };
-        if !crate::im_push::constant_time_eq(tok, provided) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "企业微信回调鉴权失败" })),
-            )
-                .into_response();
-        }
+    let Some(tok) = expected else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "未配置企业微信密钥或 Webhook Token，已拒绝无鉴权回调"
+            })),
+        )
+            .into_response();
+    };
+    let bearer = header_str(&headers, "authorization")
+        .strip_prefix("Bearer ")
+        .unwrap_or("");
+    let alt = header_str(&headers, "x-worksinan-token");
+    let provided = if !bearer.is_empty() { bearer } else { alt };
+    if !crate::im_push::constant_time_eq(tok, provided) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "企业微信回调鉴权失败" })),
+        )
+            .into_response();
     }
 
     let v: Value = match serde_json::from_slice(&body) {

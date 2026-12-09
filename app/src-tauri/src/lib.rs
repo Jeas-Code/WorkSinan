@@ -14,6 +14,8 @@ pub mod quick_chat;
 pub mod runner;
 pub mod scheduler;
 pub mod task_io;
+pub mod traffic_gateway;
+pub mod traffic_monitor;
 pub mod tunnel;
 pub mod watch_folders;
 pub mod workspace;
@@ -113,6 +115,12 @@ pub struct AppState {
     pub(crate) active_imports: Arc<AtomicUsize>,
     pub(crate) tunnel: Arc<Mutex<tunnel::TunnelRuntime>>,
     pub(crate) quick_chat_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    pub(crate) traffic_monitor: Arc<Mutex<traffic_monitor::TrafficMonitorState>>,
+    pub(crate) gateway_config: Arc<RwLock<traffic_gateway::GatewayConfig>>,
+    pub(crate) gateway_runtime: Arc<Mutex<traffic_gateway::GatewayRuntimeState>>,
+    pub(crate) gateway_status: Arc<Mutex<traffic_gateway::GatewayStatusDto>>,
+    pub(crate) gateway_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub(crate) gateway_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
 }
 
 pub(crate) fn toggle_quick_capture_window(app: &AppHandle) -> Result<bool, String> {
@@ -201,6 +209,11 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
             "quit" => {
                 if let Some(st) = app.try_state::<AppState>() {
                     tunnel::stop_cloudflare_tunnel(&st.tunnel);
+                    if let Ok(mut guard) = st.gateway_shutdown.lock() {
+                        if let Some(tx) = guard.take() {
+                            let _ = tx.send(true);
+                        }
+                    }
                 }
                 app.exit(0);
             }
@@ -277,6 +290,65 @@ pub(crate) async fn restart_mcp(app: &AppHandle, state: &AppState) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn launch_traffic_gateway(state: &AppState) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut guard) = state.gateway_shutdown.lock() {
+        *guard = Some(tx);
+    }
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let shared = Arc::new(traffic_gateway::GatewayShared::new(
+        state.gateway_config.clone(),
+        state.gateway_runtime.clone(),
+    ));
+    let status = state.gateway_status.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        traffic_gateway::serve_with_ready(
+            shared,
+            status,
+            async move {
+                let _ = rx.changed().await;
+            },
+            Some(ready_tx),
+        )
+        .await;
+    });
+    if let Ok(mut guard) = state.gateway_task.lock() {
+        *guard = Some(handle);
+    }
+    ready_rx
+}
+
+pub(crate) async fn stop_traffic_gateway_inner(state: &AppState) {
+    if let Ok(mut guard) = state.gateway_shutdown.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(true);
+        }
+    }
+    let old_handle = state
+        .gateway_task
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(handle) = old_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+    if let Ok(mut st) = state.gateway_status.lock() {
+        st.running = false;
+        st.started_at = None;
+    }
+}
+
+pub(crate) async fn restart_traffic_gateway(state: &AppState) -> traffic_gateway::GatewayStatusDto {
+    stop_traffic_gateway_inner(state).await;
+    let ready_rx = launch_traffic_gateway(state);
+    let _ = tokio::time::timeout(Duration::from_secs(5), ready_rx).await;
+    state
+        .gateway_status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
 // ------------------------------------------------------------------ 初始化
 
 fn init_app(app: &AppHandle) -> Result<(), String> {
@@ -341,6 +413,22 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         active_imports: Arc::new(AtomicUsize::new(0)),
         tunnel: Arc::new(Mutex::new(tunnel::TunnelRuntime::default())),
         quick_chat_cancels: Arc::new(Mutex::new(HashMap::new())),
+        traffic_monitor: Arc::new(Mutex::new(traffic_monitor::TrafficMonitorState::default())),
+        gateway_config: Arc::new(RwLock::new(traffic_gateway::load_gateway_config(&root))),
+        gateway_runtime: Arc::new(Mutex::new(traffic_gateway::GatewayRuntimeState::default())),
+        gateway_status: Arc::new(Mutex::new({
+            let gw = traffic_gateway::load_gateway_config(&root);
+            traffic_gateway::GatewayStatusDto {
+                running: false,
+                host: gw.host.clone(),
+                port: gw.port,
+                base_url: format!("http://{}:{}", gw.host, gw.port),
+                error: None,
+                started_at: None,
+            }
+        })),
+        gateway_shutdown: Arc::new(Mutex::new(None)),
+        gateway_task: Arc::new(Mutex::new(None)),
     };
     app.manage(state);
 
@@ -359,6 +447,14 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     }
     setup_tray(app)?;
     drop(launch_mcp(app, &state));
+    let auto_start_gw = state
+        .gateway_config
+        .read()
+        .map(|c| c.auto_start)
+        .unwrap_or(false);
+    if auto_start_gw {
+        drop(launch_traffic_gateway(&state));
+    }
     scheduler::start_scheduler(
         app.clone(),
         state.db.clone(),
@@ -506,6 +602,14 @@ pub fn run() {
             commands::monitor::list_quota_logs,
             commands::monitor::adjust_quota_usage,
             commands::monitor::probe_tools,
+            commands::monitor::get_traffic_monitor,
+            commands::monitor::clear_traffic_logs,
+            commands::monitor::get_traffic_gateway_overview,
+            commands::monitor::save_traffic_gateway_config,
+            commands::monitor::start_traffic_gateway,
+            commands::monitor::stop_traffic_gateway,
+            commands::monitor::scan_local_cli_configs,
+            commands::monitor::clear_gateway_logs,
             commands::system::get_tools_yaml,
             commands::system::save_tools_yaml_text,
             commands::system::update_scheduler_settings,

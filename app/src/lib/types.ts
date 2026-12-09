@@ -535,6 +535,181 @@ export interface QuotaLog {
   recordedAt: string;
 }
 
+export interface LocalInterfaceInfo {
+  name: string;
+  ip: string;
+  isTun: boolean;
+  isLoopback: boolean;
+}
+
+export interface SystemProxyInfo {
+  enabled: boolean;
+  httpProxy?: string | null;
+  httpsProxy?: string | null;
+  socksProxy?: string | null;
+  tunDetected: boolean;
+  tunInterfaces: string[];
+  summary: string;
+}
+
+export interface TrafficSummary {
+  runningToolCount: number;
+  activeConnectionCount: number;
+  totalBytesIn: number;
+  totalBytesOut: number;
+  totalBytes: number;
+  proxyConnectionCount: number;
+  directConnectionCount: number;
+  localConnectionCount: number;
+  bytesAvailable: boolean;
+}
+
+export interface ToolTrafficSummary {
+  toolKey: string;
+  toolName: string;
+  mode: string;
+  pids: number[];
+  processNames: string[];
+  activeConnections: number;
+  bytesIn: number;
+  bytesOut: number;
+  totalBytes: number;
+  proxyConnections: number;
+  directConnections: number;
+  topSites: string[];
+}
+
+export type TrafficRouteType = "proxy" | "tun_proxy" | "direct" | "local" | string;
+
+export interface TrafficLogEntry {
+  id: string;
+  recordedAt: string;
+  toolKey: string;
+  toolName: string;
+  pid: number;
+  processName: string;
+  protocol: string;
+  localIp: string;
+  localPort: number;
+  remoteIp: string;
+  remotePort: number;
+  remoteHost: string;
+  serviceLabel?: string | null;
+  routeType: TrafficRouteType;
+  routeDetail: string;
+  state: string;
+  active: boolean;
+  bytesIn: number;
+  bytesOut: number;
+  totalBytes: number;
+  deltaBytes: number;
+}
+
+export interface TrafficOverview {
+  sampledAt: string;
+  localIps: LocalInterfaceInfo[];
+  systemProxy: SystemProxyInfo;
+  summary: TrafficSummary;
+  tools: ToolTrafficSummary[];
+  logs: TrafficLogEntry[];
+}
+
+export interface GatewayRoute {
+  appKey: string;
+  appName: string;
+  upstreamUrl: string;
+  providerName: string;
+  defaultModel?: string | null;
+  source: "default" | "cli_config" | "manual" | string;
+  enabled: boolean;
+  envVarHint: string;
+}
+
+export interface GatewayConfig {
+  autoStart: boolean;
+  host: string;
+  port: number;
+  scanLocalSessions: boolean;
+  routes: GatewayRoute[];
+}
+
+export interface GatewayStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  baseUrl: string;
+  error?: string | null;
+  startedAt?: string | null;
+}
+
+export type GatewayClientType = "cli" | "desktop" | "web" | string;
+
+export interface GatewayRequestLog {
+  id: string;
+  recordedAt: string;
+  source: "gateway" | "session_log" | "web_ingest" | string;
+  clientType: GatewayClientType;
+  appKey: string;
+  appName: string;
+  providerName: string;
+  model: string;
+  method: string;
+  requestPath: string;
+  upstreamHost: string;
+  upstreamUrl: string;
+  clientIp: string;
+  routeType: TrafficRouteType;
+  routeDetail: string;
+  statusCode: number;
+  stream: boolean;
+  requestBytes: number;
+  responseBytes: number;
+  totalBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd?: number | null;
+  ttftMs?: number | null;
+  durationMs: number;
+  tokensPerSec?: number | null;
+  error?: string | null;
+}
+
+export interface LocalCliDetectedRoute {
+  appKey: string;
+  appName: string;
+  providerName: string;
+  upstreamUrl: string;
+  defaultModel?: string | null;
+  sourceFile: string;
+}
+
+export interface LocalDiscoverySummary {
+  detectedRoutes: LocalCliDetectedRoute[];
+  importedCount: number;
+  sessionSources: string[];
+  sessionLogCount: number;
+}
+
+export interface ActiveModelHint {
+  appKey: string;
+  appName: string;
+  clientType: GatewayClientType;
+  model: string;
+  providerName: string;
+  source: string;
+  lastSeenAt: string;
+}
+
+export interface TrafficGatewayOverview {
+  status: GatewayStatus;
+  config: GatewayConfig;
+  discovery: LocalDiscoverySummary;
+  activeModels: ActiveModelHint[];
+  logs: GatewayRequestLog[];
+}
+
 export interface McpClient {
   key: string;
   name: string;

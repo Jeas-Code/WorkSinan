@@ -348,3 +348,217 @@ pub async fn probe_tools(state: State<'_, AppState>) -> Result<Vec<ToolProbeDto>
     }
     Ok(result)
 }
+
+/// 采集当前正在运行的所有 AI 工具的实时流量与请求连接日志
+#[tauri::command]
+pub async fn get_traffic_monitor(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_monitor::TrafficOverviewDto, String> {
+    let configured_tools = {
+        let bundle = state
+            .config
+            .read()
+            .map_err(|_| "读取配置失败".to_string())?;
+        bundle.tools.tools.clone()
+    };
+
+    let running_pids: std::collections::HashMap<u32, (String, String)> = {
+        let map = state
+            .running
+            .lock()
+            .map_err(|_| "读取运行状态失败".to_string())?;
+        map.values()
+            .filter(|proc| proc.pid > 0)
+            .map(|proc| {
+                let name = configured_tools
+                    .get(&proc.tool_key)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| proc.tool_key.clone());
+                (proc.pid, (proc.tool_key.clone(), name))
+            })
+            .collect()
+    };
+
+    crate::traffic_monitor::collect_traffic_overview(
+        &configured_tools,
+        &running_pids,
+        &state.traffic_monitor,
+    )
+    .await
+}
+
+/// 清空内存中保留的历史流量请求日志
+#[tauri::command]
+pub fn clear_traffic_logs(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state
+        .traffic_monitor
+        .lock()
+        .map_err(|_| "流量监控状态锁不可用".to_string())?;
+    guard.clear_logs();
+    Ok(())
+}
+
+// ------------------------------------------------------------------ 命令：本地流量转发网关 & 原生会话/Web 采集
+
+fn build_gateway_overview(
+    state: &AppState,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    let config = state
+        .gateway_config
+        .read()
+        .map_err(|_| "读取网关配置失败".to_string())?
+        .clone();
+    let status = state
+        .gateway_status
+        .lock()
+        .map_err(|_| "读取网关状态失败".to_string())?
+        .clone();
+    let detected_routes = crate::traffic_gateway::discover_local_cli_routes(config.port);
+
+    let mut logs = state
+        .gateway_runtime
+        .lock()
+        .map_err(|_| "读取网关日志失败".to_string())?
+        .snapshot_logs();
+
+    let (session_sources, session_log_count) = if config.scan_local_sessions {
+        let (session_logs, sources) = crate::traffic_gateway::collect_local_session_logs(100);
+        let count = session_logs.len();
+        logs.extend(session_logs);
+        logs.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at));
+        (sources, count)
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let discovery = crate::traffic_gateway::LocalDiscoverySummaryDto {
+        detected_routes,
+        imported_count: 0,
+        session_sources,
+        session_log_count,
+    };
+
+    let active_models = crate::traffic_gateway::build_active_model_hints(&logs, &config.routes);
+
+    Ok(crate::traffic_gateway::TrafficGatewayOverviewDto {
+        status,
+        config,
+        discovery,
+        active_models,
+        logs,
+    })
+}
+
+/// 获取本地流量转发网关状态、配置、本机 CLI 探测摘要与精确模型请求日志
+#[tauri::command]
+pub fn get_traffic_gateway_overview(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    build_gateway_overview(&state)
+}
+
+/// 保存本地流量转发网关配置（如果网关正在运行且端口/主机变更，自动热重启）
+#[tauri::command]
+pub async fn save_traffic_gateway_config(
+    state: State<'_, AppState>,
+    config: crate::traffic_gateway::GatewayConfig,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    let root = {
+        let bundle = state
+            .config
+            .read()
+            .map_err(|_| "读取工作区配置失败".to_string())?;
+        bundle.workspace_root.clone()
+    };
+    let clean = crate::traffic_gateway::save_gateway_config(&root, &config)?;
+    let need_restart = {
+        let prev = state
+            .gateway_config
+            .read()
+            .map_err(|_| "读取网关配置失败".to_string())?;
+        let was_running = state
+            .gateway_status
+            .lock()
+            .map(|s| s.running)
+            .unwrap_or(false);
+        was_running && (prev.host != clean.host || prev.port != clean.port)
+    };
+    {
+        let mut guard = state
+            .gateway_config
+            .write()
+            .map_err(|_| "写入网关配置失败".to_string())?;
+        *guard = clean.clone();
+    }
+    if let Ok(mut st) = state.gateway_status.lock() {
+        st.host = clean.host.clone();
+        st.port = clean.port;
+        st.base_url = format!("http://{}:{}", clean.host, clean.port);
+    }
+    if need_restart {
+        let _ = crate::restart_traffic_gateway(&state).await;
+    }
+    build_gateway_overview(&state)
+}
+
+/// 启动本地 HTTP API 流量转发网关
+#[tauri::command]
+pub async fn start_traffic_gateway(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    let _ = crate::restart_traffic_gateway(&state).await;
+    build_gateway_overview(&state)
+}
+
+/// 停止本地 HTTP API 流量转发网关
+#[tauri::command]
+pub async fn stop_traffic_gateway(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    crate::stop_traffic_gateway_inner(&state).await;
+    build_gateway_overview(&state)
+}
+
+/// 一键扫描本机主流 AI CLI 配置文件（~/.claude / ~/.codex / ~/.gemini）只读同步上游路由与默认模型（绝不保存 API Key）
+#[tauri::command]
+pub fn scan_local_cli_configs(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    let root = {
+        let bundle = state
+            .config
+            .read()
+            .map_err(|_| "读取工作区配置失败".to_string())?;
+        bundle.workspace_root.clone()
+    };
+    let current_port = state
+        .gateway_config
+        .read()
+        .map(|c| c.port)
+        .unwrap_or(crate::traffic_gateway::DEFAULT_GATEWAY_PORT);
+    let detected = crate::traffic_gateway::discover_local_cli_routes(current_port);
+    let imported = {
+        let mut guard = state
+            .gateway_config
+            .write()
+            .map_err(|_| "写入网关配置失败".to_string())?;
+        let count = crate::traffic_gateway::merge_detected_routes(&mut guard, &detected);
+        let saved = crate::traffic_gateway::save_gateway_config(&root, &guard)?;
+        *guard = saved;
+        count
+    };
+    let mut overview = build_gateway_overview(&state)?;
+    overview.discovery.imported_count = imported;
+    Ok(overview)
+}
+
+/// 清空 WorkSinan 本地网关与 Web 端采集的内存请求日志
+#[tauri::command]
+pub fn clear_gateway_logs(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_gateway::TrafficGatewayOverviewDto, String> {
+    if let Ok(mut rt) = state.gateway_runtime.lock() {
+        rt.clear_logs();
+    }
+    build_gateway_overview(&state)
+}

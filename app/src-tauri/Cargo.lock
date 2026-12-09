@@ -6384,12 +6384,13 @@ dependencies = [
 
 [[package]]
 name = "worksinan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "chrono",
  "dirs 5.0.1",
  "flate2",
+ "futures-core",
  "notify",
  "pdf-extract",
  "reqwest 0.12.28",

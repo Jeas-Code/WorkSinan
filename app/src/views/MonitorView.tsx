@@ -13,6 +13,7 @@ import { errText } from "../lib/utils";
 import { SecondaryButton } from "../components/ui";
 import { useConfirm } from "../lib/confirm";
 import { ToolProbesSection } from "./monitor/ToolProbesSection";
+import { TrafficMonitorSection } from "./monitor/TrafficMonitorSection";
 import { QuotaCardsSection } from "./monitor/QuotaCardsSection";
 import { QuotaLogsSection } from "./monitor/QuotaLogsSection";
 
@@ -95,7 +96,7 @@ export default function MonitorView({ notify }: Props) {
             额度与工具监控
           </h1>
           <p className="mt-1 text-xs text-slate-500">
-            探测本机 AI 工具可用性，聚合调用次数、Token 与费用，超限时及时切换工具
+            探测本机 AI 工具可用性，实时监控运行中 AI 工具流量与代理路由，聚合调用次数、Token 与费用
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -115,6 +116,7 @@ export default function MonitorView({ notify }: Props) {
 
       <div className="flex-1 space-y-5 overflow-y-auto px-8 py-6">
         <ToolProbesSection probes={probes} probing={probing} />
+        <TrafficMonitorSection notify={notify} />
         <QuotaCardsSection
           quotas={quotas}
           loading={loading}

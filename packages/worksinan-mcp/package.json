@@ -1,6 +1,6 @@
 {
   "name": "@jeas-code/worksinan-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Stdio-to-HTTP MCP bridge and health CLI for WorkSinan desktop workbench",
   "type": "module",
   "license": "MIT",

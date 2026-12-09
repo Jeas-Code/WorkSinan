@@ -63,6 +63,9 @@ import type {
   ToolProbe,
   ToolQuota,
   ToolRecommendation,
+  GatewayConfig,
+  TrafficGatewayOverview,
+  TrafficOverview,
   MeetingDistillResult,
   TodoItem,
   TrashItem,
@@ -249,6 +252,20 @@ export const api = {
       costUsd,
     }),
   probeTools: () => invoke<ToolProbe[]>("probe_tools"),
+  getTrafficMonitor: () => invoke<TrafficOverview>("get_traffic_monitor"),
+  clearTrafficLogs: () => invoke<void>("clear_traffic_logs"),
+  getTrafficGatewayOverview: () =>
+    invoke<TrafficGatewayOverview>("get_traffic_gateway_overview"),
+  saveTrafficGatewayConfig: (config: GatewayConfig) =>
+    invoke<TrafficGatewayOverview>("save_traffic_gateway_config", { config }),
+  startTrafficGateway: () =>
+    invoke<TrafficGatewayOverview>("start_traffic_gateway"),
+  stopTrafficGateway: () =>
+    invoke<TrafficGatewayOverview>("stop_traffic_gateway"),
+  scanLocalCliConfigs: () =>
+    invoke<TrafficGatewayOverview>("scan_local_cli_configs"),
+  clearGatewayLogs: () =>
+    invoke<TrafficGatewayOverview>("clear_gateway_logs"),
 
   getToolsYaml: () => invoke<string>("get_tools_yaml"),
   saveToolsYaml: (text: string) =>

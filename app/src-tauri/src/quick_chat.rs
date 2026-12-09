@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -398,6 +398,44 @@ async fn run_cloud_quick_chat(
     }
 }
 
+const QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS: u64 = 180;
+const QUICK_CHAT_CLI_MAX_TIMEOUT_SECS: u64 = 600;
+const QUICK_CHAT_CLI_IDLE_TIMEOUT_SECS: u64 = 120;
+const QUICK_CHAT_CLI_TERMINAL_GRACE_SECS: u64 = 5;
+
+fn resolve_quick_chat_cli_timeout_secs(tool_timeout: Option<u64>) -> u64 {
+    match tool_timeout {
+        Some(secs) if secs > 0 => secs.min(QUICK_CHAT_CLI_MAX_TIMEOUT_SECS),
+        _ => QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS,
+    }
+}
+
+fn build_cli_error_detail(stdout_lines: &[String], stderr_lines: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(json_err) = crate::chat_orchestrator::extract_cli_error_opt(stdout_lines) {
+        parts.push(json_err);
+    }
+    let filtered_stderr: Vec<String> = stderr_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !crate::chat_orchestrator::is_benign_cli_stderr_line(l))
+        .map(ToString::to_string)
+        .collect();
+    if !filtered_stderr.is_empty() {
+        let tail_start = filtered_stderr.len().saturating_sub(10);
+        let tail = filtered_stderr[tail_start..].join("\n");
+        if !parts.iter().any(|p| p == &tail) {
+            parts.push(tail);
+        }
+    }
+    let joined = parts.join("\n").trim().to_string();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_quick_chat(
     app: AppHandle,
@@ -418,6 +456,7 @@ async fn run_cli_quick_chat(
         req.work_dir.as_deref(),
     );
     let reply_path = stage_dir.join("reply.md");
+    let log_path = stage_dir.join("run.log");
     let ctx_path = stage_dir.join(context::context_file_name(&tool));
     let _ = fs::write(&ctx_path, &prompt_text);
 
@@ -453,6 +492,29 @@ async fn run_cli_quick_chat(
         &image_paths,
     );
 
+    let total_timeout_secs = resolve_quick_chat_cli_timeout_secs(tool.timeout_seconds);
+    let idle_timeout_secs = QUICK_CHAT_CLI_IDLE_TIMEOUT_SECS.min(total_timeout_secs);
+    runner::append_log(
+        &log_path,
+        &format!(
+            "========== {} | 快捷对话 | 工具: {} ({}) | 工作目录: {} | 超时: {}s (静默 {}s) ==========",
+            crate::db::now_string(),
+            tool.name,
+            tool.executable,
+            effective_work_dir.display(),
+            total_timeout_secs,
+            idle_timeout_secs
+        ),
+    );
+
+    emit_event(
+        &app,
+        &req.request_id,
+        "status",
+        format!("已启动 {}，正在初始化会话…", tool.name),
+        Some(&engine_label),
+    );
+
     let mut cmd = process::build_cli_command(&tool, &args);
     cmd.current_dir(&effective_work_dir)
         .stdin(Stdio::null())
@@ -462,6 +524,7 @@ async fn run_cli_quick_chat(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            runner::append_log(&log_path, &format!("[WorkSinan] 启动失败: {e}"));
             emit_event(
                 &app,
                 &req.request_id,
@@ -474,61 +537,205 @@ async fn run_cli_quick_chat(
     };
 
     let pid = child.id().unwrap_or(0);
+    runner::append_log(&log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
     let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let (terminal_tx, mut terminal_rx) = tokio::sync::watch::channel(false);
 
     let out_buf = stdout_lines.clone();
     let app_out = app.clone();
     let req_id_out = req.request_id.clone();
     let label_out = engine_label.clone();
     let reply_path_out = reply_path.clone();
+    let log_path_out = log_path.clone();
+    let activity_out = last_activity.clone();
     let out_task = tokio::spawn(async move {
         if let Some(pipe) = stdout {
             let mut reader = BufReader::new(pipe).lines();
+            let mut last_emitted_reply = String::new();
             while let Ok(Some(line)) = reader.next_line().await {
+                if let Ok(mut ts) = activity_out.lock() {
+                    *ts = Instant::now();
+                }
+                runner::append_log(&log_path_out, &line);
                 let preview_opt = {
                     let mut guard = out_buf.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(line);
+                    guard.push(line.clone());
                     crate::chat_orchestrator::extract_cli_reply_opt(&reply_path_out, &guard)
                 };
+                if crate::chat_orchestrator::is_cli_terminal_json_line(&line) {
+                    let _ = terminal_tx.send(true);
+                }
                 if let Some(preview) = preview_opt {
-                    emit_event(&app_out, &req_id_out, "chunk", preview, Some(&label_out));
+                    if preview != last_emitted_reply {
+                        last_emitted_reply = preview.clone();
+                        emit_event(&app_out, &req_id_out, "chunk", preview, Some(&label_out));
+                        continue;
+                    }
+                }
+                if let Some(chunk) = crate::chat_orchestrator::format_cli_stream_chunk(&line, false)
+                {
+                    emit_event(
+                        &app_out,
+                        &req_id_out,
+                        "status",
+                        chunk.line,
+                        Some(&label_out),
+                    );
                 }
             }
         }
     });
 
     let err_buf = stderr_lines.clone();
+    let app_err = app.clone();
+    let req_id_err = req.request_id.clone();
+    let label_err = engine_label.clone();
+    let log_path_err = log_path.clone();
+    let activity_err = last_activity.clone();
     let err_task = tokio::spawn(async move {
         if let Some(pipe) = stderr {
             let mut reader = BufReader::new(pipe).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let mut guard = err_buf.lock().unwrap_or_else(|e| e.into_inner());
-                guard.push(line);
+                if let Ok(mut ts) = activity_err.lock() {
+                    *ts = Instant::now();
+                }
+                runner::append_log(&log_path_err, &format!("[stderr] {line}"));
+                {
+                    let mut guard = err_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push(line.clone());
+                }
+                if !crate::chat_orchestrator::is_benign_cli_stderr_line(&line) {
+                    if let Some(chunk) =
+                        crate::chat_orchestrator::format_cli_stream_chunk(&line, true)
+                    {
+                        emit_event(
+                            &app_err,
+                            &req_id_err,
+                            "status",
+                            chunk.line,
+                            Some(&label_err),
+                        );
+                    }
+                }
             }
         }
     });
 
-    let (aborted, exit_code) = tokio::select! {
-        _ = cancel_rx.changed() => {
-            if pid > 0 {
-                let _ = process::stop_child_process(&mut child, pid).await;
-            } else {
-                let _ = child.kill().await;
+    let started = Instant::now();
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut aborted = false;
+    let mut timeout_reason: Option<String> = None;
+    let mut exit_code: i32 = -1;
+    let mut terminal_open = true;
+
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                aborted = true;
+                runner::append_log(&log_path, "[WorkSinan] 收到停止生成指令，正在回收子进程组…");
+                if pid > 0 {
+                    exit_code = process::stop_child_process(&mut child, pid).await;
+                } else {
+                    let _ = child.kill().await;
+                }
+                break;
             }
-            (true, -1)
+            status = child.wait() => {
+                exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                break;
+            }
+            res = terminal_rx.changed(), if terminal_open => {
+                if res.is_ok() && *terminal_rx.borrow() {
+                    runner::append_log(
+                        &log_path,
+                        &format!("[WorkSinan] 检测到 CLI 终态事件，最多等待 {}s 优雅退出…", QUICK_CHAT_CLI_TERMINAL_GRACE_SECS),
+                    );
+                    let grace = tokio::time::sleep(Duration::from_secs(QUICK_CHAT_CLI_TERMINAL_GRACE_SECS));
+                    tokio::pin!(grace);
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            aborted = true;
+                            if pid > 0 {
+                                exit_code = process::stop_child_process(&mut child, pid).await;
+                            } else {
+                                let _ = child.kill().await;
+                            }
+                        }
+                        status = child.wait() => {
+                            exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                        }
+                        _ = &mut grace => {
+                            runner::append_log(
+                                &log_path,
+                                "[WorkSinan] 子进程在终态事件后仍未退出（常见于 MCP 子进程未释放），已强制回收进程组",
+                            );
+                            if pid > 0 {
+                                let _ = process::stop_child_process(&mut child, pid).await;
+                            } else {
+                                let _ = child.kill().await;
+                            }
+                            let has_cli_error = stdout_lines
+                                .lock()
+                                .ok()
+                                .and_then(|g| crate::chat_orchestrator::extract_cli_error_opt(&g))
+                                .is_some();
+                            exit_code = if has_cli_error { 1 } else { 0 };
+                        }
+                    }
+                    break;
+                } else if res.is_err() {
+                    terminal_open = false;
+                }
+            }
+            _ = ticker.tick() => {
+                let total_elapsed = started.elapsed().as_secs();
+                let idle_elapsed = last_activity
+                    .lock()
+                    .map(|ts| ts.elapsed().as_secs())
+                    .unwrap_or(total_elapsed);
+                if total_elapsed >= total_timeout_secs {
+                    let reason = format!("{} 执行超过 {total_timeout_secs} 秒未完成，已自动超时中止", tool.name);
+                    runner::append_log(&log_path, &format!("[WorkSinan] {reason}"));
+                    if pid > 0 {
+                        let _ = process::stop_child_process(&mut child, pid).await;
+                    } else {
+                        let _ = child.kill().await;
+                    }
+                    timeout_reason = Some(reason);
+                    break;
+                }
+                if idle_elapsed >= idle_timeout_secs {
+                    let reason = format!("{} 连续 {idle_timeout_secs} 秒无输出（可能处于网络重试、鉴权阻塞或卡死），已自动超时中止", tool.name);
+                    runner::append_log(&log_path, &format!("[WorkSinan] {reason}"));
+                    if pid > 0 {
+                        let _ = process::stop_child_process(&mut child, pid).await;
+                    } else {
+                        let _ = child.kill().await;
+                    }
+                    timeout_reason = Some(reason);
+                    break;
+                }
+            }
         }
-        status = child.wait() => {
-            let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-            (false, code)
-        }
-    };
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(2), out_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), err_task).await;
+
+    runner::append_log(
+        &log_path,
+        &format!(
+            "[WorkSinan] 快捷对话结束：exit_code={exit_code}, aborted={aborted}, timed_out={}, elapsed={}s",
+            timeout_reason.is_some(),
+            started.elapsed().as_secs()
+        ),
+    );
 
     if aborted {
         emit_event(
@@ -543,16 +750,19 @@ async fn run_cli_quick_chat(
 
     let out_snapshot = stdout_lines.lock().map(|g| g.clone()).unwrap_or_default();
     let err_snapshot = stderr_lines.lock().map(|g| g.clone()).unwrap_or_default();
-    let err_tail = err_snapshot
-        .iter()
-        .rev()
-        .take(12)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
+    let err_detail = build_cli_error_detail(&out_snapshot, &err_snapshot);
+
+    if let Some(reason) = timeout_reason {
+        let mut msg = reason;
+        if let Some(detail) = err_detail {
+            msg.push_str(&format!(
+                "\n\n最近错误 / 状态输出：\n```text\n{detail}\n```"
+            ));
+        }
+        msg.push_str(&format!("\n\n> 完整运行日志：`{}`", log_path.display()));
+        emit_event(&app, &req.request_id, "error", msg, Some(&engine_label));
+        return;
+    }
 
     if let Some(final_reply) =
         crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &out_snapshot)
@@ -566,13 +776,17 @@ async fn run_cli_quick_chat(
                 Some(&engine_label),
             );
         } else {
-            let suffix = if err_tail.trim().is_empty() {
-                format!("\n\n> {} 退出码异常（{exit_code}）", tool.name)
-            } else {
-                format!(
-                    "\n\n> {} 退出码异常（{exit_code}）：\n{err_tail}",
-                    tool.name
-                )
+            let suffix = match err_detail {
+                Some(detail) => format!(
+                    "\n\n> {} 退出码异常（{exit_code}）：\n{detail}\n> 运行日志：`{}`",
+                    tool.name,
+                    log_path.display()
+                ),
+                None => format!(
+                    "\n\n> {} 退出码异常（{exit_code}），运行日志：`{}`",
+                    tool.name,
+                    log_path.display()
+                ),
             };
             emit_event(
                 &app,
@@ -582,12 +796,16 @@ async fn run_cli_quick_chat(
                 Some(&engine_label),
             );
         }
-    } else if !err_tail.trim().is_empty() {
+    } else if let Some(detail) = err_detail {
         emit_event(
             &app,
             &req.request_id,
             "error",
-            format!("{} 执行结束但未返回正文：\n{err_tail}", tool.name),
+            format!(
+                "{} 执行结束但未返回正文：\n\n```text\n{detail}\n```\n\n> 完整运行日志：`{}`",
+                tool.name,
+                log_path.display()
+            ),
             Some(&engine_label),
         );
     } else if exit_code != 0 {
@@ -595,7 +813,11 @@ async fn run_cli_quick_chat(
             &app,
             &req.request_id,
             "error",
-            format!("{} 执行失败（退出码 {exit_code}），未输出内容", tool.name),
+            format!(
+                "{} 执行失败（退出码 {exit_code}），未输出内容\n\n> 完整运行日志：`{}`",
+                tool.name,
+                log_path.display()
+            ),
             Some(&engine_label),
         );
     } else {
@@ -999,5 +1221,36 @@ mod tests {
         assert!(prompt.contains("代码重构"));
         assert!(prompt.contains("改完运行 cargo test"));
         assert!(prompt.contains("/tmp/default-repo"));
+    }
+
+    #[test]
+    fn resolve_quick_chat_cli_timeout_applies_default_and_upper_bound() {
+        assert_eq!(
+            resolve_quick_chat_cli_timeout_secs(None),
+            QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_quick_chat_cli_timeout_secs(Some(0)),
+            QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS
+        );
+        assert_eq!(resolve_quick_chat_cli_timeout_secs(Some(90)), 90);
+        assert_eq!(
+            resolve_quick_chat_cli_timeout_secs(Some(1800)),
+            QUICK_CHAT_CLI_MAX_TIMEOUT_SECS
+        );
+    }
+
+    #[test]
+    fn build_cli_error_detail_prefers_json_error_and_drops_benign_stdin_notice() {
+        let stdout = vec![
+            r#"{"type":"error","message":"Reconnecting... 1/2 (Selected model is at capacity.)"}"#
+                .to_string(),
+        ];
+        let stderr = vec!["Reading additional input from stdin...".to_string()];
+        let detail = build_cli_error_detail(&stdout, &stderr).unwrap();
+        assert!(detail.contains("Selected model is at capacity"));
+        assert!(!detail.contains("Reading additional input from stdin"));
+
+        assert!(build_cli_error_detail(&[], &stderr).is_none());
     }
 }

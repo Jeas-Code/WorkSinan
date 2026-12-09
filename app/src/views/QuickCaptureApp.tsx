@@ -62,6 +62,7 @@ interface QuickMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  statusText?: string;
   engineLabel?: string;
   status?: "streaming" | "done" | "error" | "aborted";
   attachments?: Array<{ name: string; kind: "image" | "file"; previewUrl?: string }>;
@@ -70,7 +71,7 @@ interface QuickMessage {
 
 interface QuickChatStreamEvent {
   requestId: string;
-  kind: "chunk" | "done" | "error" | "aborted" | string;
+  kind: "status" | "chunk" | "done" | "error" | "aborted" | string;
   content: string;
   engineLabel?: string | null;
 }
@@ -210,7 +211,17 @@ export default function QuickCaptureApp() {
     setMessages((prev) =>
       prev.map((m) => {
         if (m.id !== ev.requestId) return m;
+        if (ev.kind === "status") {
+          if (m.status && m.status !== "streaming") return m;
+          return {
+            ...m,
+            statusText: ev.content,
+            engineLabel: ev.engineLabel ?? m.engineLabel,
+            status: "streaming",
+          };
+        }
         if (ev.kind === "chunk") {
+          if (m.status && m.status !== "streaming") return m;
           return {
             ...m,
             content: ev.content,
@@ -222,6 +233,7 @@ export default function QuickCaptureApp() {
           return {
             ...m,
             content: ev.content,
+            statusText: undefined,
             engineLabel: ev.engineLabel ?? m.engineLabel,
             status: "done",
           };
@@ -230,18 +242,20 @@ export default function QuickCaptureApp() {
           return {
             ...m,
             content: m.content ? `${m.content}\n\n> 已停止生成` : ev.content,
+            statusText: undefined,
             status: "aborted",
           };
         }
         return {
           ...m,
           content: ev.content,
+          statusText: undefined,
           engineLabel: ev.engineLabel ?? m.engineLabel,
           status: "error",
         };
       }),
     );
-    if (ev.kind !== "chunk") {
+    if (ev.kind !== "chunk" && ev.kind !== "status") {
       setActiveRequestId((curr) => (curr === ev.requestId ? null : curr));
     }
   });
@@ -761,8 +775,15 @@ export default function QuickCaptureApp() {
                           </ReactMarkdown>
                         </div>
                       ) : (
-                        <p className="text-[11.5px] text-slate-400">正在等待回复…</p>
+                        <p className="text-[11.5px] text-slate-500 break-words">
+                          {msg.statusText || "正在等待回复…"}
+                        </p>
                       )}
+                      {msg.status === "streaming" && msg.content && msg.statusText ? (
+                        <p className="mt-1.5 text-[10.5px] text-slate-400 break-words">
+                          {msg.statusText}
+                        </p>
+                      ) : null}
 
                       {msg.status === "done" && msg.content ? (
                         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2">

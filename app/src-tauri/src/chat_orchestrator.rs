@@ -499,6 +499,117 @@ pub(crate) fn extract_cli_reply_opt(
     }
 }
 
+/// 过滤 CLI 在非交互管道模式下必然输出的良性提示行（如 Codex 的 stdin 提示），
+/// 避免其掩盖真正的 JSON 错误信息或污染实时状态栏。
+pub(crate) fn is_benign_cli_stderr_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Reading additional input from stdin...")
+}
+
+/// 判断一行 stdout JSON 是否代表本轮 CLI 执行已到达协议终态。
+/// Codex CLI 在接入 stdio MCP 服务或实验特性时，偶发输出 `turn.completed` / `turn.failed` 后
+/// 子进程未及时退出，识别终态事件可避免调用方无限干等。
+pub(crate) fn is_cli_terminal_json_line(raw_line: &str) -> bool {
+    let trimmed = raw_line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if let Some(ev_type) = v.get("type").and_then(Value::as_str) {
+        return matches!(ev_type, "turn.completed" | "turn.failed" | "result");
+    }
+    if let Some(ev) = v.get("event").and_then(Value::as_str) {
+        return ev == "result";
+    }
+    false
+}
+
+/// 从 CLI 的 JSON 事件流（stdout）中提取结构化错误信息。
+/// 优先返回致命错误（`turn.failed`、顶层 `error`、`is_error: true`、`status: ERROR/FAILED`），
+/// 仅在无致命错误时回退到 `item.type == "error"` 提示。
+pub(crate) fn extract_cli_error_opt(raw_stdout_lines: &[String]) -> Option<String> {
+    let mut fatal_error: Option<String> = None;
+    let mut item_error: Option<String> = None;
+    for line in raw_stdout_lines {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(ev_type) = v.get("type").and_then(Value::as_str) {
+            match ev_type {
+                "turn.failed" | "error" => {
+                    if let Some(msg) = v
+                        .pointer("/error/message")
+                        .or_else(|| v.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        fatal_error = Some(msg.to_string());
+                    }
+                }
+                "result" if v.get("is_error").and_then(Value::as_bool) == Some(true) => {
+                    if let Some(msg) = v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        fatal_error = Some(msg.to_string());
+                    } else if let Some(arr) = v.get("errors").and_then(Value::as_array) {
+                        let joined: Vec<&str> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !joined.is_empty() {
+                            fatal_error = Some(joined.join("\n"));
+                        }
+                    }
+                }
+                "item.completed"
+                    if v.pointer("/item/type").and_then(Value::as_str) == Some("error") =>
+                {
+                    if let Some(msg) = v
+                        .pointer("/item/message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        item_error = Some(msg.to_string());
+                    }
+                }
+                _ => {}
+            }
+        } else if v.get("event").and_then(Value::as_str) == Some("result") {
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+            if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
+                if let Some(msg) = [
+                    v.pointer("/error/message"),
+                    v.get("error"),
+                    v.get("message"),
+                    v.get("response"),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                {
+                    fatal_error = Some(msg.to_string());
+                }
+            }
+        }
+    }
+    fatal_error.or(item_error)
+}
+
 #[allow(dead_code)]
 fn extract_cli_reply(reply_path: &Path, raw_stdout_lines: &[String]) -> String {
     extract_cli_reply_opt(reply_path, raw_stdout_lines)
@@ -521,13 +632,21 @@ fn finalize_cli_chat_reply(
         );
     }
 
+    let json_err = extract_cli_error_opt(stdout_lines);
     let non_empty_stderr: Vec<&str> = stderr_lines
         .iter()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !is_benign_cli_stderr_line(l))
         .collect();
     let tail_start = non_empty_stderr.len().saturating_sub(6);
-    let raw_excerpt = non_empty_stderr[tail_start..].join("\n");
+    let mut combined_parts: Vec<String> = Vec::new();
+    if let Some(err) = json_err {
+        combined_parts.push(err);
+    }
+    if !non_empty_stderr.is_empty() {
+        combined_parts.push(non_empty_stderr[tail_start..].join("\n"));
+    }
+    let raw_excerpt = combined_parts.join("\n");
     let stderr_excerpt = if raw_excerpt.chars().count() > 800 {
         let head: String = raw_excerpt.chars().take(800).collect();
         format!("{head}…")
@@ -3853,5 +3972,54 @@ mod tests {
         assert_eq!(err_status, "failed");
         assert!(err_text.contains("jetski: no output produced"));
         assert!(err_text.contains("CLI 退出码异常（2）"));
+
+        // Codex JSON 错误（如 401/限流）应优先透出，并过滤良性 stdin 提示
+        let codex_stdout = vec![
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Under-development features enabled: chronicle"}}"#.to_string(),
+            r#"{"type":"error","message":"Reconnecting... 1/2 (Selected model is at capacity.)"}"#.to_string(),
+            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}"#.to_string(),
+        ];
+        let codex_stderr = vec!["Reading additional input from stdin...".to_string()];
+        let (codex_text, codex_status) =
+            finalize_cli_chat_reply(missing, &codex_stdout, &codex_stderr, 1);
+        assert_eq!(codex_status, "failed");
+        assert!(codex_text.contains("401 Unauthorized"));
+        assert!(!codex_text.contains("Reading additional input from stdin"));
+    }
+
+    #[test]
+    fn detects_cli_terminal_json_events_and_extracts_structured_errors() {
+        assert!(is_cli_terminal_json_line(
+            r#"{"type":"turn.completed","usage":{}}"#
+        ));
+        assert!(is_cli_terminal_json_line(
+            r#"{"type":"turn.failed","error":{"message":"boom"}}"#
+        ));
+        assert!(is_cli_terminal_json_line(
+            r#"{"type":"result","result":"ok"}"#
+        ));
+        assert!(is_cli_terminal_json_line(
+            r#"{"event":"result","status":"SUCCESS"}"#
+        ));
+        assert!(!is_cli_terminal_json_line(r#"{"type":"turn.started"}"#));
+        assert!(!is_cli_terminal_json_line("plain text"));
+
+        let claude_err = vec![
+            r#"{"type":"result","is_error":true,"result":"API Error: 400 invalid model"}"#
+                .to_string(),
+        ];
+        assert_eq!(
+            extract_cli_error_opt(&claude_err).as_deref(),
+            Some("API Error: 400 invalid model")
+        );
+
+        let agy_obj_err = vec![
+            r#"{"event":"result","status":"ERROR","error":{"message":"quota exceeded"}}"#
+                .to_string(),
+        ];
+        assert_eq!(
+            extract_cli_error_opt(&agy_obj_err).as_deref(),
+            Some("quota exceeded")
+        );
     }
 }

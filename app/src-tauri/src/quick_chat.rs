@@ -15,9 +15,9 @@ use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::attachments::{self, AttachmentInput};
-use crate::config::{ConfigBundle, ToolDef};
+use crate::config::{self, ConfigBundle, ToolDef};
 use crate::db::DigitalEmployee;
-use crate::runner::{context, process};
+use crate::runner::{self, context, process};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +147,31 @@ fn stage_quick_attachments(
     Ok((dir, saved))
 }
 
+fn effective_work_dir_str<'a>(
+    req_work_dir: Option<&'a str>,
+    employee: Option<&'a DigitalEmployee>,
+) -> Option<&'a str> {
+    req_work_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            employee
+                .and_then(|e| e.default_work_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn build_employee_prompt_block(emp: &DigitalEmployee) -> String {
+    let section = runner::format_employee_context_section(emp);
+    let trimmed = section.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        emp.persona_prompt.trim().to_string()
+    }
+}
+
 fn build_combined_prompt(
     prompt: &str,
     history: &[QuickChatHistoryItem],
@@ -156,12 +181,12 @@ fn build_combined_prompt(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(emp) = employee {
-        let persona = emp.persona_prompt.trim();
-        if !persona.is_empty() {
-            parts.push(format!("【角色设定：{}】\n{}", emp.name, persona));
+        let block = build_employee_prompt_block(emp);
+        if !block.is_empty() {
+            parts.push(block);
         }
     }
-    if let Some(dir) = work_dir.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(dir) = effective_work_dir_str(work_dir, employee) {
         parts.push(format!("【当前绑定工作目录】\n{dir}"));
     }
     if !history.is_empty() {
@@ -215,7 +240,7 @@ async fn run_cloud_quick_chat(
 
     let system_prompt = employee
         .as_ref()
-        .map(|e| e.persona_prompt.trim().to_string())
+        .map(build_employee_prompt_block)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             "你是 WorkSinan 桌面快捷 AI 助手。请直接、清晰、有条理地回答用户问题，必要时给出可执行步骤或代码。"
@@ -244,12 +269,7 @@ async fn run_cloud_quick_chat(
     }
 
     let mut text_body = req.prompt.trim().to_string();
-    if let Some(dir) = req
-        .work_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(dir) = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref()) {
         text_body.push_str(&format!("\n\n[关联目录] {dir}"));
     }
 
@@ -401,11 +421,7 @@ async fn run_cli_quick_chat(
     let ctx_path = stage_dir.join(context::context_file_name(&tool));
     let _ = fs::write(&ctx_path, &prompt_text);
 
-    let effective_work_dir = req
-        .work_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let effective_work_dir = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref())
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .unwrap_or_else(|| stage_dir.clone());
@@ -425,7 +441,17 @@ async fn run_cli_quick_chat(
         .iter()
         .map(|arg| context::substitute(arg, &vars))
         .collect();
-    let args = process::normalize_cli_args(&tool.executable, &raw_args);
+    let image_paths: Vec<PathBuf> = files
+        .iter()
+        .filter(|f| f.is_image)
+        .map(|f| f.abs_path.clone())
+        .collect();
+    let args = runner::augment_cli_args_with_image_paths(
+        &tool.executable,
+        raw_args,
+        &workspace_root,
+        &image_paths,
+    );
 
     let mut cmd = process::build_cli_command(&tool, &args);
     cmd.current_dir(&effective_work_dir)
@@ -486,17 +512,18 @@ async fn run_cli_quick_chat(
         }
     });
 
-    let aborted = tokio::select! {
+    let (aborted, exit_code) = tokio::select! {
         _ = cancel_rx.changed() => {
             if pid > 0 {
                 let _ = process::stop_child_process(&mut child, pid).await;
             } else {
                 let _ = child.kill().await;
             }
-            true
+            (true, -1)
         }
-        _ = child.wait() => {
-            false
+        status = child.wait() => {
+            let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+            (false, code)
         }
     };
 
@@ -516,33 +543,59 @@ async fn run_cli_quick_chat(
 
     let out_snapshot = stdout_lines.lock().map(|g| g.clone()).unwrap_or_default();
     let err_snapshot = stderr_lines.lock().map(|g| g.clone()).unwrap_or_default();
+    let err_tail = err_snapshot
+        .iter()
+        .rev()
+        .take(12)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
 
     if let Some(final_reply) =
         crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &out_snapshot)
     {
-        emit_event(
-            &app,
-            &req.request_id,
-            "done",
-            final_reply,
-            Some(&engine_label),
-        );
-    } else if !err_snapshot.is_empty() {
-        let tail = err_snapshot
-            .iter()
-            .rev()
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
+        if exit_code == 0 {
+            emit_event(
+                &app,
+                &req.request_id,
+                "done",
+                final_reply,
+                Some(&engine_label),
+            );
+        } else {
+            let suffix = if err_tail.trim().is_empty() {
+                format!("\n\n> {} 退出码异常（{exit_code}）", tool.name)
+            } else {
+                format!(
+                    "\n\n> {} 退出码异常（{exit_code}）：\n{err_tail}",
+                    tool.name
+                )
+            };
+            emit_event(
+                &app,
+                &req.request_id,
+                "error",
+                format!("{final_reply}{suffix}"),
+                Some(&engine_label),
+            );
+        }
+    } else if !err_tail.trim().is_empty() {
         emit_event(
             &app,
             &req.request_id,
             "error",
-            format!("{} 执行结束但未返回正文：\n{tail}", tool.name),
+            format!("{} 执行结束但未返回正文：\n{err_tail}", tool.name),
+            Some(&engine_label),
+        );
+    } else if exit_code != 0 {
+        emit_event(
+            &app,
+            &req.request_id,
+            "error",
+            format!("{} 执行失败（退出码 {exit_code}），未输出内容", tool.name),
             Some(&engine_label),
         );
     } else {
@@ -556,8 +609,11 @@ async fn run_cli_quick_chat(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_desktop_quick_handoff(
     app: &AppHandle,
+    workspace_root: &Path,
+    stage_dir: &Path,
     tool: &ToolDef,
     req: &QuickChatRequest,
     files: &[SavedQuickFile],
@@ -575,33 +631,68 @@ fn run_desktop_quick_handoff(
     );
     let _ = app.clipboard().write_text(&prompt_text);
 
-    // 尝试唤起目标桌面 AI 应用
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        if let Some(bundle) = process::find_macos_app(&tool.executable)
-            .or_else(|| process::find_macos_app(&tool.name))
-        {
-            cmd.arg(bundle);
-        } else {
-            cmd.args(["-a", &tool.executable]);
-        }
-        if let Some(dir) = req
-            .work_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cmd.arg(dir);
-        }
-        let _ = cmd.spawn();
-    }
+    let ctx_path = stage_dir.join(context::context_file_name(tool));
+    let _ = fs::write(&ctx_path, &prompt_text);
 
+    let effective_work_dir = effective_work_dir_str(req.work_dir.as_deref(), employee)
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| stage_dir.to_path_buf());
+
+    let vars = context::TemplateVars {
+        prompt: prompt_text,
+        context_file: ctx_path.to_string_lossy().to_string(),
+        output_dir: stage_dir.to_string_lossy().to_string(),
+        workspace_root: workspace_root.to_string_lossy().to_string(),
+        task_id: req.request_id.clone(),
+        title: "快捷对话".to_string(),
+        work_dir: effective_work_dir.to_string_lossy().to_string(),
+    };
+    let args: Vec<String> = tool
+        .args_template
+        .iter()
+        .map(|arg| context::substitute(arg, &vars))
+        .collect();
+
+    let mut cmd = runner::build_desktop_command(tool, &args);
+    cmd.current_dir(&effective_work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", &tool.executable]);
-        let _ = cmd.spawn();
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0008);
+    }
+
+    let pid = match cmd.spawn() {
+        Ok(child) => child.id(),
+        Err(e) => {
+            emit_event(
+                app,
+                &req.request_id,
+                "error",
+                format!(
+                    "唤起 {} 失败（{}）: {e}；完整提问已复制到剪贴板，请检查 tools.yaml 中 executable 配置或改用完整路径",
+                    tool.name, tool.executable
+                ),
+                Some(engine_label),
+            );
+            return;
+        }
+    };
+
+    if tool.auto_paste {
+        let tool_clone = tool.clone();
+        let delay_ms = tool
+            .auto_paste_delay_ms
+            .unwrap_or(config::DEFAULT_AUTO_PASTE_DELAY_MS)
+            .clamp(300, 15_000);
+        let auto_submit = tool.auto_submit;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let _ = runner::perform_auto_paste(&tool_clone, pid, auto_submit);
+        });
     }
 
     let file_note = if files.is_empty() {
@@ -615,16 +706,89 @@ fn run_desktop_quick_handoff(
         format!("\n\n已暂存附件路径：\n{paths}")
     };
 
+    let paste_hint = if tool.auto_paste {
+        if tool.auto_submit {
+            "应用就绪后将自动粘贴并发送（如未触发也可直接按 `⌘/Ctrl + V` 手动粘贴）。"
+        } else {
+            "应用就绪后将自动粘贴到输入框（如未触发也可直接按 `⌘/Ctrl + V` 手动粘贴）。"
+        }
+    } else {
+        "直接在窗口中按 `⌘/Ctrl + V` 粘贴即可开始对话。"
+    };
+
     emit_event(
         app,
         &req.request_id,
         "done",
         format!(
-            "已将完整提问与上下文复制到剪贴板，并正在唤起 **{}**。\n\n直接在 {} 窗口中按 `⌘/Ctrl + V` 粘贴即可开始对话（桌面应用无终端标准输出，因此不产生待办记录）。{file_note}",
-            tool.name, tool.name
+            "已将完整提问与上下文复制到剪贴板，并正在唤起 **{}**。\n\n{paste_hint}（桌面应用无终端标准输出，因此不产生待办记录）。{file_note}",
+            tool.name
         ),
         Some(engine_label),
     );
+}
+
+#[derive(Debug, Clone)]
+enum QuickChatTarget {
+    Cloud,
+    Tool(Box<ToolDef>),
+}
+
+fn resolve_quick_chat_target(
+    tools: &HashMap<String, ToolDef>,
+    req_tool_key: Option<&str>,
+    employee: Option<&DigitalEmployee>,
+) -> Result<QuickChatTarget, String> {
+    let explicit_key = req_tool_key.map(str::trim).filter(|s| !s.is_empty());
+
+    if explicit_key == Some(config::CLOUD_LLM_TOOL_KEY) {
+        return Ok(QuickChatTarget::Cloud);
+    }
+
+    if let Some(key) = explicit_key {
+        let tool = tools
+            .get(key)
+            .ok_or_else(|| format!("未找到工具配置：{key}"))?;
+        if tool.mode.eq_ignore_ascii_case("cloud") {
+            return Ok(QuickChatTarget::Cloud);
+        }
+        return Ok(QuickChatTarget::Tool(Box::new(tool.clone())));
+    }
+
+    if let Some(emp) = employee {
+        if emp.runtime_mode == "cloud_llm" {
+            return Ok(QuickChatTarget::Cloud);
+        }
+        if let Some(key) = emp
+            .tool_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if key == config::CLOUD_LLM_TOOL_KEY {
+                return Ok(QuickChatTarget::Cloud);
+            }
+            if let Some(tool) = tools.get(key) {
+                if tool.mode.eq_ignore_ascii_case("cloud") {
+                    return Ok(QuickChatTarget::Cloud);
+                }
+                return Ok(QuickChatTarget::Tool(Box::new(tool.clone())));
+            }
+        }
+        for key in config::ordered_tool_keys(tools) {
+            if let Some(tool) = tools.get(&key) {
+                if tool.mode.eq_ignore_ascii_case("cli") {
+                    return Ok(QuickChatTarget::Tool(Box::new(tool.clone())));
+                }
+            }
+        }
+        return Err(format!(
+            "数字员工「{}」为本地 CLI 模式，但当前 tools.yaml 中没有可用的 CLI 工具",
+            emp.name
+        ));
+    }
+
+    Ok(QuickChatTarget::Cloud)
 }
 
 pub fn launch_quick_chat(
@@ -638,6 +802,12 @@ pub fn launch_quick_chat(
         return Err("请输入提问内容或附加图片/文件".to_string());
     }
 
+    let target = resolve_quick_chat_target(
+        &bundle.tools.tools,
+        req.tool_key.as_deref(),
+        employee.as_ref(),
+    )?;
+
     let (stage_dir, files) =
         stage_quick_attachments(&bundle.workspace_root, &req.request_id, &req.attachments)?;
 
@@ -646,84 +816,69 @@ pub fn launch_quick_chat(
         guard.insert(req.request_id.clone(), tx);
     }
 
-    let effective_tool_key = req
-        .tool_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| employee.as_ref().and_then(|e| e.tool_key.clone()));
-
-    let use_cloud = effective_tool_key.as_deref() == Some("cloud_llm")
-        || employee
-            .as_ref()
-            .map(|e| e.runtime_mode == "cloud_llm")
-            .unwrap_or(false)
-        || effective_tool_key
-            .as_deref()
-            .and_then(|k| bundle.tools.tools.get(k))
-            .map(|t| t.mode.eq_ignore_ascii_case("cloud"))
-            .unwrap_or(false);
-
-    let tool_opt = effective_tool_key
-        .as_deref()
-        .and_then(|k| bundle.tools.tools.get(k).cloned());
-
     let engine_label = if let Some(emp) = &employee {
         format!("@{}", emp.name)
-    } else if use_cloud {
-        "云端大模型".to_string()
-    } else if let Some(t) = &tool_opt {
-        t.name.clone()
     } else {
-        "云端大模型".to_string()
+        match &target {
+            QuickChatTarget::Cloud => "云端大模型".to_string(),
+            QuickChatTarget::Tool(t) => t.name.clone(),
+        }
     };
 
     let req_id_cleanup = req.request_id.clone();
     let cancels_cleanup = cancels.clone();
 
-    if use_cloud || tool_opt.is_none() {
-        tauri::async_runtime::spawn(async move {
-            run_cloud_quick_chat(
-                app,
-                bundle.workspace_root,
-                req,
-                files,
-                employee,
-                engine_label,
-                rx,
-            )
-            .await;
-            if let Ok(mut guard) = cancels_cleanup.lock() {
-                guard.remove(&req_id_cleanup);
+    match target {
+        QuickChatTarget::Cloud => {
+            tauri::async_runtime::spawn(async move {
+                run_cloud_quick_chat(
+                    app,
+                    bundle.workspace_root,
+                    req,
+                    files,
+                    employee,
+                    engine_label,
+                    rx,
+                )
+                .await;
+                if let Ok(mut guard) = cancels_cleanup.lock() {
+                    guard.remove(&req_id_cleanup);
+                }
+            });
+        }
+        QuickChatTarget::Tool(tool) if tool.mode.eq_ignore_ascii_case("cli") => {
+            tauri::async_runtime::spawn(async move {
+                run_cli_quick_chat(
+                    app,
+                    bundle.workspace_root,
+                    stage_dir,
+                    *tool,
+                    req,
+                    files,
+                    employee,
+                    engine_label,
+                    rx,
+                )
+                .await;
+                if let Ok(mut guard) = cancels_cleanup.lock() {
+                    guard.remove(&req_id_cleanup);
+                }
+            });
+        }
+        QuickChatTarget::Tool(tool) => {
+            run_desktop_quick_handoff(
+                &app,
+                &bundle.workspace_root,
+                &stage_dir,
+                &tool,
+                &req,
+                &files,
+                employee.as_ref(),
+                &engine_label,
+            );
+            if let Ok(mut guard) = cancels.lock() {
+                guard.remove(&req.request_id);
             }
-        });
-        return Ok(());
-    }
-
-    let tool = tool_opt.unwrap();
-    if tool.mode.eq_ignore_ascii_case("cli") {
-        tauri::async_runtime::spawn(async move {
-            run_cli_quick_chat(
-                app,
-                bundle.workspace_root,
-                stage_dir,
-                tool,
-                req,
-                files,
-                employee,
-                engine_label,
-                rx,
-            )
-            .await;
-            if let Ok(mut guard) = cancels_cleanup.lock() {
-                guard.remove(&req_id_cleanup);
-            }
-        });
-    } else {
-        run_desktop_quick_handoff(&app, &tool, &req, &files, employee.as_ref(), &engine_label);
-        if let Ok(mut guard) = cancels.lock() {
-            guard.remove(&req.request_id);
         }
     }
 
@@ -741,4 +896,108 @@ pub fn abort_quick_chat(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::EmployeeSkill;
+
+    fn sample_tool(name: &str, mode: &str, exe: &str) -> ToolDef {
+        ToolDef {
+            name: name.to_string(),
+            mode: mode.to_string(),
+            executable: exe.to_string(),
+            args_template: vec![],
+            context_file: None,
+            quota: None,
+            mcp_enabled: false,
+            auto_paste: false,
+            auto_submit: false,
+            auto_paste_delay_ms: None,
+            mcp_short_prompt: false,
+            usage_format: None,
+            usage_aggregate: None,
+            fallback_tools: vec![],
+            timeout_seconds: None,
+        }
+    }
+
+    fn sample_employee(runtime_mode: &str, tool_key: Option<&str>) -> DigitalEmployee {
+        DigitalEmployee {
+            id: "emp-1".to_string(),
+            name: "Jase".to_string(),
+            handle: "Jase".to_string(),
+            role: "AI 开发工程师".to_string(),
+            avatar_color: "indigo".to_string(),
+            bio: "全栈研发".to_string(),
+            persona_prompt: "严谨的 Rust 工程师".to_string(),
+            skills: vec![EmployeeSkill {
+                name: "代码重构".to_string(),
+                description: "最小侵入修改".to_string(),
+                instructions: "改完运行 cargo test".to_string(),
+            }],
+            runtime_mode: runtime_mode.to_string(),
+            tool_key: tool_key.map(ToString::to_string),
+            default_work_dir: Some("/tmp/default-repo".to_string()),
+            default_verify_cmd: None,
+            permission_level: "full_local".to_string(),
+            allowed_mcp_tools: vec!["*".to_string()],
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_quick_chat_target_falls_back_to_cli_for_cli_employee_without_tool_key() {
+        let mut tools = HashMap::new();
+        tools.insert(
+            "codex_cli".to_string(),
+            sample_tool("Codex CLI", "cli", "codex"),
+        );
+        tools.insert(
+            "cursor_desktop".to_string(),
+            sample_tool("Cursor", "desktop", "cursor"),
+        );
+
+        // cli_agent 员工未显式绑定 tool_key 时应回退到可用 CLI 工具，而非误走云端大模型
+        let emp_no_tool = sample_employee("cli_agent", None);
+        match resolve_quick_chat_target(&tools, None, Some(&emp_no_tool)).unwrap() {
+            QuickChatTarget::Tool(t) => assert_eq!(t.name, "Codex CLI"),
+            QuickChatTarget::Cloud => panic!("cli_agent 员工不应静默回退到云端大模型"),
+        }
+
+        // cli_agent 员工绑定的工具不存在但仍有其他 CLI 时应回退到可用 CLI
+        let emp_stale = sample_employee("cli_agent", Some("removed_cli"));
+        match resolve_quick_chat_target(&tools, None, Some(&emp_stale)).unwrap() {
+            QuickChatTarget::Tool(t) => assert_eq!(t.name, "Codex CLI"),
+            QuickChatTarget::Cloud => panic!("应回退到可用 CLI 工具"),
+        }
+
+        // 没有任何 CLI 工具时应明确报错，而不是悄悄走云端大模型
+        let mut desktop_only = HashMap::new();
+        desktop_only.insert(
+            "cursor_desktop".to_string(),
+            sample_tool("Cursor", "desktop", "cursor"),
+        );
+        assert!(resolve_quick_chat_target(&desktop_only, None, Some(&emp_no_tool)).is_err());
+
+        // cloud_llm 模式员工应路由到云端大模型
+        let emp_cloud = sample_employee("cloud_llm", None);
+        assert!(matches!(
+            resolve_quick_chat_target(&tools, None, Some(&emp_cloud)).unwrap(),
+            QuickChatTarget::Cloud
+        ));
+    }
+
+    #[test]
+    fn build_combined_prompt_includes_employee_skills_and_default_work_dir() {
+        let emp = sample_employee("cli_agent", Some("codex_cli"));
+        let prompt = build_combined_prompt("帮我看下报错", &[], &[], Some(&emp), None);
+        assert!(prompt.contains("严谨的 Rust 工程师"));
+        assert!(prompt.contains("代码重构"));
+        assert!(prompt.contains("改完运行 cargo test"));
+        assert!(prompt.contains("/tmp/default-repo"));
+    }
 }

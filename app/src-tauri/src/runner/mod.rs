@@ -38,6 +38,7 @@ pub(crate) use context::{
     append_log, build_prompt, context_file_name, format_employee_context_section,
     recall_query_for_task, substitute, TemplateVars,
 };
+pub(crate) use desktop::{build_desktop_command, perform_auto_paste};
 use desktop::{launch_desktop, release_desktop_slot, DesktopLaunchCtx};
 pub(crate) use process::{build_cli_command, stop_child_process, terminate_process_tree};
 use usage::{estimate_progress, parse_progress, publish_progress};
@@ -1251,9 +1252,23 @@ pub(crate) fn notify_quota_threshold(
 /// 2. 对于 `codex exec`，自动以 `-i <path>` 透传存在的图片附件，让模型直接视觉读取截图。
 pub(crate) fn augment_cli_args(
     executable: &str,
-    mut args: Vec<String>,
+    args: Vec<String>,
     workspace_root: &Path,
     attachments: &[db::Attachment],
+) -> Vec<String> {
+    let image_paths: Vec<PathBuf> = attachments
+        .iter()
+        .filter(|att| att.kind == "image")
+        .map(|att| crate::attachments::absolute_path(workspace_root, att))
+        .collect();
+    augment_cli_args_with_image_paths(executable, args, workspace_root, &image_paths)
+}
+
+pub(crate) fn augment_cli_args_with_image_paths(
+    executable: &str,
+    mut args: Vec<String>,
+    workspace_root: &Path,
+    image_paths: &[PathBuf],
 ) -> Vec<String> {
     let data_dir = workspace_root.join("data").to_string_lossy().to_string();
     let data_dir_norm = data_dir.replace('\\', "/");
@@ -1273,16 +1288,14 @@ pub(crate) fn augment_cli_args(
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if exe_stem == "codex" && args.first().map(String::as_str) == Some("exec") {
-        let image_paths: Vec<String> = attachments
+        let existing_images: Vec<String> = image_paths
             .iter()
-            .filter(|att| att.kind == "image")
-            .map(|att| crate::attachments::absolute_path(workspace_root, att))
             .filter(|path| path.is_file())
             .map(|path| path.to_string_lossy().to_string())
             .collect();
-        if !image_paths.is_empty() {
+        if !existing_images.is_empty() {
             let mut insert_at = 1usize;
-            for img in image_paths {
+            for img in existing_images {
                 let already_passed = args
                     .windows(2)
                     .any(|pair| (pair[0] == "-i" || pair[0] == "--image") && pair[1] == img);

@@ -53,7 +53,7 @@ tools:
     executable: "codex"
     # --dangerously-bypass-approvals-and-sandbox 会同时跳过审批确认与沙箱限制（支持后台非交互执行与 MCP 调用）。
     # 只在信任任务来源时使用；需要收紧时换成 -s workspace-write，并只挂载 {work_dir}。
-    args_template: ["exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "{prompt}"]
+    args_template: ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--json", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "{prompt}"]
     context_file: "AGENTS.md"
     usage_format: "json"
     usage_aggregate: "sum"

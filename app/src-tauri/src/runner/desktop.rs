@@ -12,9 +12,9 @@ use crate::config::ToolDef;
 use crate::db::{self, Task};
 
 use super::context::{append_log, clipboard_payload, output_dir_for, substitute, TemplateVars};
-#[cfg(target_os = "macos")]
-use super::process::find_macos_app;
 use super::process::resolve_executable;
+#[cfg(target_os = "macos")]
+use super::process::{app_bundle_from_path, find_macos_app};
 use super::{EventSink, RunKind, RunningProc};
 
 pub(crate) struct DesktopLaunchCtx<'a> {
@@ -30,22 +30,59 @@ pub(crate) struct DesktopLaunchCtx<'a> {
     pub(crate) sink: &'a Arc<dyn EventSink>,
 }
 
-fn build_desktop_command(tool: &ToolDef, args: &[String]) -> std::process::Command {
-    // macOS 的桌面应用通常只能通过 .app 包启动：按名字直接 spawn 会因找不到
-    // 可执行文件而报 os error 2，所以先匹配 .app，再用 open -a 唤起。
-    // 其余平台仍按可执行文件/命令名启动，并把名字解析成真实路径。
+pub(crate) fn build_desktop_command(tool: &ToolDef, args: &[String]) -> std::process::Command {
+    // macOS 的桌面应用通常通过 .app 包启动：兼容应用名、.app 路径以及 .app/Contents/MacOS/... 内部二进制路径。
+    // 像 `codex app <work_dir>` 这类通过 CLI 子命令唤起桌面端的工具，必须直接走 CLI 可执行文件，
+    // 不能当作 `.app` 包交给 `open -a`（否则会把 `app` 当参数误传）。
+    // 当参数全为已存在的本地路径/目录时，直接作为 `open -a <app> <paths...>` 传入，
+    // 这样即使应用已在运行也能把目标目录打开到窗口中（而 `--args` 在应用已运行时会被忽略）。
     #[cfg(target_os = "macos")]
-    if let Some(app) = find_macos_app(&tool.executable) {
-        let mut cmd = std::process::Command::new("/usr/bin/open");
-        cmd.arg("-a").arg(&app);
-        if !args.is_empty() {
-            cmd.arg("--args").args(args);
+    {
+        let is_codex_app_cli = Path::new(tool.executable.trim())
+            .file_stem()
+            .map(|s| s.to_string_lossy().eq_ignore_ascii_case("codex"))
+            .unwrap_or(false)
+            && args.first().map(String::as_str) == Some("app");
+        if !is_codex_app_cli {
+            let bundle = find_macos_app(&tool.executable)
+                .or_else(|| app_bundle_from_path(Path::new(tool.executable.trim())))
+                .or_else(|| find_macos_app(&tool.name));
+            if let Some(app) = bundle {
+                let mut cmd = std::process::Command::new("/usr/bin/open");
+                cmd.arg("-a").arg(&app);
+                if !args.is_empty() {
+                    let all_paths = args
+                        .iter()
+                        .all(|a| !a.starts_with('-') && Path::new(a).exists());
+                    if all_paths {
+                        cmd.args(args);
+                    } else {
+                        cmd.arg("--args").args(args);
+                    }
+                }
+                return cmd;
+            }
         }
-        return cmd;
     }
-    let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
-    cmd.args(args);
-    cmd
+    #[cfg(target_os = "windows")]
+    {
+        let exe = resolve_executable(&tool.executable);
+        let lower = exe.to_ascii_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.arg("/C").arg(&exe).args(args);
+            return cmd;
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(args);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = std::process::Command::new(resolve_executable(&tool.executable));
+        cmd.args(args);
+        cmd
+    }
 }
 
 pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
@@ -303,8 +340,14 @@ fn spawn_auto_paste(
 }
 
 #[cfg(target_os = "macos")]
-fn perform_auto_paste(tool: &ToolDef, _pid: u32, auto_submit: bool) -> Result<(), String> {
+pub(crate) fn perform_auto_paste(
+    tool: &ToolDef,
+    _pid: u32,
+    auto_submit: bool,
+) -> Result<(), String> {
     let app_name = find_macos_app(&tool.executable)
+        .or_else(|| app_bundle_from_path(Path::new(tool.executable.trim())))
+        .or_else(|| find_macos_app(&tool.name))
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
         .unwrap_or_else(|| tool.name.clone());
     let escaped_app = app_name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -342,7 +385,11 @@ fn perform_auto_paste(tool: &ToolDef, _pid: u32, auto_submit: bool) -> Result<()
 }
 
 #[cfg(target_os = "windows")]
-fn perform_auto_paste(_tool: &ToolDef, pid: u32, auto_submit: bool) -> Result<(), String> {
+pub(crate) fn perform_auto_paste(
+    _tool: &ToolDef,
+    pid: u32,
+    auto_submit: bool,
+) -> Result<(), String> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct KeybdInput {
@@ -451,7 +498,11 @@ fn perform_auto_paste(_tool: &ToolDef, pid: u32, auto_submit: bool) -> Result<()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn perform_auto_paste(_tool: &ToolDef, _pid: u32, _auto_submit: bool) -> Result<(), String> {
+pub(crate) fn perform_auto_paste(
+    _tool: &ToolDef,
+    _pid: u32,
+    _auto_submit: bool,
+) -> Result<(), String> {
     Err("当前操作系统暂不支持自动模拟粘贴".to_string())
 }
 

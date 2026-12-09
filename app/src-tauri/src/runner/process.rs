@@ -313,12 +313,15 @@ fn executable_stem(tool_executable: &str) -> String {
 /// 2. 非交互模式（`-p`/`--print`/`--prompt`）若未显式声明权限策略，为 Claude Code 与 Antigravity CLI
 ///    (`agy` / `jetski`) 自动补齐 `--dangerously-skip-permissions`，避免后台无终端审批时 MCP/写文件/终端工具被静默拒绝；
 /// 3. Claude Code 非交互模式若未显式声明 `--model`，补上 `CLAUDE_DEFAULT_MODEL`。否则 CLI 会使用自身默认档位，
-///    在接第三方网关（如 CC Switch 代理）时可能被映射到上游并不支持的模型而返回 400。
+///    在接第三方网关（如 CC Switch 代理）时可能被映射到上游并不支持的模型而返回 400；
+/// 4. Codex CLI 非交互执行（`codex exec`）若未显式指定 `--skip-git-repo-check`，自动补齐该参数，
+///    避免在未绑定 Git 仓库的工作目录（如悬浮助手临时目录、任务产物目录或普通文件夹）下直接报错退出。
 pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<String> {
     let mut out = args.to_vec();
     let exe_stem = executable_stem(tool_executable);
     let is_claude = exe_stem == "claude";
     let is_agy = matches!(exe_stem.as_str(), "agy" | "jetski");
+    let is_codex = exe_stem == "codex";
     let has_print = out
         .iter()
         .any(|a| a == "-p" || a == "--print" || a.starts_with("-p=") || a.starts_with("--print="));
@@ -375,6 +378,12 @@ pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<
             if !has_perm_policy {
                 out.insert(print_pos, "--dangerously-skip-permissions".to_string());
             }
+        }
+    }
+    if is_codex && out.first().map(String::as_str) == Some("exec") {
+        let has_skip_git_check = out.iter().any(|a| a == "--skip-git-repo-check");
+        if !has_skip_git_check {
+            out.insert(1, "--skip-git-repo-check".to_string());
         }
     }
     out
@@ -729,6 +738,42 @@ mod tests {
         assert_eq!(
             super::normalize_cli_args("antigravity", &ide_args),
             ide_args
+        );
+    }
+
+    /// Codex CLI 的 `codex exec` 必须自动补齐 `--skip-git-repo-check`，避免在非 Git 目录（如悬浮助手暂存目录）下失败
+    #[test]
+    fn injects_skip_git_repo_check_for_codex_exec() {
+        let to_vec =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        let base = to_vec(&["exec", "-s", "danger-full-access", "--json", "hello"]);
+        let expected = to_vec(&[
+            "exec",
+            "--skip-git-repo-check",
+            "-s",
+            "danger-full-access",
+            "--json",
+            "hello",
+        ]);
+        assert_eq!(super::normalize_cli_args("codex", &base), expected);
+        assert_eq!(
+            super::normalize_cli_args("/opt/homebrew/bin/codex", &base),
+            expected
+        );
+        assert_eq!(
+            super::normalize_cli_args(r"C:\Users\dev\AppData\Roaming\npm\codex.cmd", &base),
+            expected
+        );
+
+        // 幂等：已显式包含 --skip-git-repo-check 时不重复注入
+        assert_eq!(super::normalize_cli_args("codex", &expected), expected);
+
+        // 非 exec 子命令（如 codex app 唤起桌面端）不应被注入
+        let desktop_args = to_vec(&["app", "/Users/dev/project"]);
+        assert_eq!(
+            super::normalize_cli_args("codex", &desktop_args),
+            desktop_args
         );
     }
 

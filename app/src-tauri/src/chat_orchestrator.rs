@@ -438,6 +438,7 @@ pub(crate) fn extract_cli_reply_opt(
             return Some(trimmed.to_string());
         }
     }
+    let mut final_result: Option<String> = None;
     let mut json_chunks: Vec<String> = Vec::new();
     let mut stream_deltas = String::new();
     let mut plain_lines: Vec<String> = Vec::new();
@@ -450,14 +451,16 @@ pub(crate) fn extract_cli_reply_opt(
             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                 if let Some(text) = v.pointer("/result").and_then(Value::as_str) {
                     if !text.trim().is_empty() {
-                        json_chunks.push(text.trim().to_string());
+                        final_result = Some(text.trim().to_string());
                     }
                 } else if let Some(text) = v.pointer("/response").and_then(Value::as_str) {
                     if !text.trim().is_empty() {
-                        json_chunks.push(text.trim().to_string());
+                        final_result = Some(text.trim().to_string());
                     }
                 } else if let Some(text) = v.pointer("/item/text").and_then(Value::as_str) {
-                    if !text.trim().is_empty() {
+                    let is_reasoning =
+                        v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning");
+                    if !is_reasoning && !text.trim().is_empty() {
                         json_chunks.push(text.trim().to_string());
                     }
                 } else if let Some(delta) =
@@ -477,6 +480,9 @@ pub(crate) fn extract_cli_reply_opt(
             }
         }
         plain_lines.push(line.clone());
+    }
+    if let Some(result) = final_result {
+        return Some(result);
     }
     if !json_chunks.is_empty() {
         return Some(json_chunks.join("\n\n"));
@@ -3735,6 +3741,31 @@ mod tests {
             r#"{"event":"step_update","step_update":{"text_delta":"，第二段"}}"#.to_string(),
         ];
         assert_eq!(extract_cli_reply(missing, &deltas_only), "第一段，第二段");
+    }
+
+    #[test]
+    fn extract_cli_reply_deduplicates_claude_assistant_and_result_and_skips_codex_reasoning() {
+        let missing = Path::new("/nonexistent/REPLY.md");
+
+        // Claude Code stream-json --verbose 同时输出 assistant 文本与最终 result，不应重复拼接
+        let claude_stream = vec![
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"你好，有什么可以帮你？"}]}}"#.to_string(),
+            r#"{"type":"result","result":"你好，有什么可以帮你？"}"#.to_string(),
+        ];
+        assert_eq!(
+            extract_cli_reply(missing, &claude_stream),
+            "你好，有什么可以帮你？"
+        );
+
+        // Codex --json 中的 reasoning 内部思考不应混入最终正文，仅提取 agent_message
+        let codex_stream = vec![
+            r#"{"type":"item.completed","item":{"id":"i0","type":"reasoning","text":"internal thought"}}"#.to_string(),
+            r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Hello! Doing great."}}"#.to_string(),
+        ];
+        assert_eq!(
+            extract_cli_reply(missing, &codex_stream),
+            "Hello! Doing great."
+        );
     }
 
     #[test]

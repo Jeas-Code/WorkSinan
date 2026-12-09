@@ -2306,4 +2306,27 @@ TST=LISTEN
         assert!(match_browser_web_ai_tool("news.ycombinator.com").is_none());
         assert!(match_browser_web_ai_tool("www.bilibili.com").is_none());
     }
+
+    #[test]
+    fn parses_unix_ps_line_with_arguments_and_paths() {
+        let with_args = parse_unix_ps_line(
+            "  1234    1 /Applications/Cursor.app/Contents/MacOS/Cursor /Applications/Cursor.app/Contents/MacOS/Cursor --flag",
+        )
+        .unwrap();
+        assert_eq!(with_args.pid, 1234);
+        assert_eq!(with_args.ppid, 1);
+        assert_eq!(with_args.comm, "Cursor");
+        assert!(with_args
+            .args
+            .starts_with("/Applications/Cursor.app/Contents/MacOS/Cursor --flag"));
+
+        let bare = parse_unix_ps_line("5678 1234 node").unwrap();
+        assert_eq!(bare.pid, 5678);
+        assert_eq!(bare.ppid, 1234);
+        assert_eq!(bare.comm, "node");
+        assert_eq!(bare.args, "");
+
+        assert!(parse_unix_ps_line("").is_none());
+        assert!(parse_unix_ps_line("abc 1 foo").is_none());
+    }
 }

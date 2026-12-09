@@ -1291,6 +1291,7 @@ pub(crate) fn is_tun_interface_name(name: &str) -> bool {
         || lower.contains("wireguard")
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_ifconfig(output: &str) -> Vec<LocalInterfaceDto> {
     let mut result = Vec::new();
     let mut current_iface: Option<String> = None;
@@ -1323,6 +1324,7 @@ pub(crate) fn parse_macos_ifconfig(output: &str) -> Vec<LocalInterfaceDto> {
     result
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_scutil_proxy(output: &str) -> SystemProxyDto {
     let mut kv: HashMap<String, String> = HashMap::new();
     for line in output.lines() {
@@ -1402,6 +1404,7 @@ fn env_proxy_endpoint(keys: &[&str]) -> Option<String> {
 }
 
 /// 解析 macOS `netstat -n -v` 里的地址列（如 `192.168.1.227.61308`、`::1.443`、`*.*`）
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_netstat_addr(addr: &str) -> (String, u16) {
     let trimmed = addr.trim();
     if trimmed == "*.*" || trimmed.is_empty() {
@@ -1418,6 +1421,7 @@ pub(crate) fn parse_macos_netstat_addr(addr: &str) -> (String, u16) {
 }
 
 /// 解析 macOS `netstat -n -v -p tcp` / `-p udp` 输出
+#[cfg(any(target_os = "macos", test))]
 fn parse_macos_netstat_verbose(output: &str) -> Vec<RawSocket> {
     let mut sockets = Vec::new();
     for line in output.lines() {
@@ -1472,6 +1476,7 @@ fn parse_macos_netstat_verbose(output: &str) -> Vec<RawSocket> {
     sockets
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_process_pid(slice: &[&str]) -> Option<(String, u32)> {
     let mut parts: Vec<&str> = Vec::new();
     // 进程名最多跨 6 个空格分词，防止误扫到后面的列
@@ -2004,6 +2009,7 @@ fn parse_macos_lsof_fields(output: &str) -> Vec<RawSocket> {
     sockets
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn split_colon_addr(addr: &str) -> (String, u16) {
     let trimmed = addr.trim();
     if trimmed == "*:*" || trimmed == "*" || trimmed.is_empty() {

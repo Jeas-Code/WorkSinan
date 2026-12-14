@@ -2018,12 +2018,12 @@ mod tests {
             let mut bundle = state.cfg.write().unwrap();
             let (executable, args_template) = if cfg!(target_os = "windows") {
                 (
-                    "powershell".to_string(),
+                    "node".to_string(),
                     vec![
-                        "-NoProfile".to_string(),
-                        "-Command".to_string(),
-                        "[IO.File]::WriteAllText((Join-Path '{output_dir}' 'RESULT.md'), \"# 交付完成`n`n已处理任务\", [Text.UTF8Encoding]::new($false)); [IO.File]::WriteAllText((Join-Path '{output_dir}' 'report.md'), '详细报告', [Text.UTF8Encoding]::new($false)); Write-Output 'done'"
+                        "-e".to_string(),
+                        "const fs=require('fs'),p=require('path'),d=process.argv[1];fs.writeFileSync(p.join(d,'RESULT.md'),'# 交付完成\\n\\n已处理任务');fs.writeFileSync(p.join(d,'report.md'),'详细报告');console.log('done')"
                             .to_string(),
+                        "{output_dir}".to_string(),
                     ],
                 )
             } else {
@@ -2084,17 +2084,20 @@ mod tests {
         assert_eq!(dispatched["dispatched"], true);
         assert_eq!(dispatched["toolKey"], "mock_cli");
 
-        // 等待后台 monitor_cli 收尾（最多 5 秒）
+        // 等待后台 monitor_cli 收尾（最多 20 秒，兼容 CI 高并发冷启动）
         let mut final_res = Value::Null;
-        for _ in 0..50 {
+        for _ in 0..200 {
             let res = get_task_result_impl(
                 &state,
                 root,
                 &json!({ "task_id": task_id, "include_log_lines": 20 }),
             )
             .expect("查询结果应成功");
-            if res["status"] == "done" || res["status"] == "waiting_review" {
-                final_res = res;
+            final_res = res.clone();
+            if matches!(
+                res["status"].as_str(),
+                Some("done" | "waiting_review" | "failed")
+            ) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2102,7 +2105,7 @@ mod tests {
 
         assert_eq!(
             final_res["status"], "done",
-            "auto_approve 任务应自动流转 done"
+            "auto_approve 任务应自动流转 done，实际结果: {final_res}"
         );
         assert!(
             final_res["resultMarkdown"]

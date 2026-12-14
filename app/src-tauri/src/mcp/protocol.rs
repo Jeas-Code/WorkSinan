@@ -63,7 +63,7 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                         "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkSinan 本地任务与知识库服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task），以及向任务回写结构化代码审查结论（post_task_review_note）。"
+                    "instructions": "WorkSinan 本地任务、知识库与应用外观控制服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task）、向任务回写结构化代码审查结论（post_task_review_note）；以及读取或实时修改 WorkSinan 主题皮肤与自定义背景壁纸（get_app_appearance、update_app_appearance）。"
                 }),
             ))
         }
@@ -476,6 +476,61 @@ fn tool_list() -> Value {
                     },
                     "required": ["task_id", "note"]
                 }
+            },
+            {
+                "name": "get_app_appearance",
+                "description": "读取本机 WorkSinan 当前外观主题配置（当前皮肤 skin、明暗模式 mode、是否启用自定义背景图片 hasWallpaper、毛玻璃透明度与模糊参数），并返回全部可用浅色/深色主题皮肤列表",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "update_app_appearance",
+                "description": "实时修改本机 WorkSinan 的主题皮肤、明暗模式、清除自定义背景壁纸或调整毛玻璃/模糊参数，修改后立即热更新到正在运行的 WorkSinan 界面并持久化（无需重启应用或手动改 WebKit 数据库）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "skin": {
+                            "type": "string",
+                            "enum": ["ocean", "maple", "rainforest", "starry", "desert", "sakura", "cyberpunk", "snow_mountain", "racing", "spacex", "classic"],
+                            "description": "可选：目标主题皮肤。浅色皮肤：ocean(海洋)、maple(枫叶)、rainforest(雨林)、desert(沙漠)、sakura(樱雾)、snow_mountain(白皑雪山)、classic(极简)；深色皮肤：starry(星空)、cyberpunk(赛博夜景)、racing(竞速赛车)、spacex(SpaceX)"
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["light", "dark", "system"],
+                            "description": "可选：明暗模式（light / dark / system）；省略时若切换了 skin 将自动采用该皮肤的默认明暗模式"
+                        },
+                        "clear_wallpaper": {
+                            "type": "boolean",
+                            "description": "可选：设为 true 时立即清除当前自定义背景图片并恢复主题默认背景"
+                        },
+                        "reset_effects": {
+                            "type": "boolean",
+                            "description": "可选：设为 true 时将毛玻璃透明度与模糊参数恢复为默认值"
+                        },
+                        "wallpaper_blur": {
+                            "type": "number",
+                            "description": "可选：壁纸模糊半径（0-24）"
+                        },
+                        "wallpaper_overlay": {
+                            "type": "number",
+                            "description": "可选：壁纸遮罩浓度（0-0.78）"
+                        },
+                        "glass_opacity": {
+                            "type": "number",
+                            "description": "可选：卡片毛玻璃不透明度（0.35-0.96）"
+                        },
+                        "stage_opacity": {
+                            "type": "number",
+                            "description": "可选：主舞台不透明度（0.25-0.94）"
+                        },
+                        "sidebar_opacity": {
+                            "type": "number",
+                            "description": "可选：侧边栏不透明度（0.35-0.96）"
+                        }
+                    }
+                }
             }
         ]
     })
@@ -496,6 +551,8 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "post_task_review_note",
     "update_project_memory",
     "submit_advisor_insights",
+    "get_app_appearance",
+    "update_app_appearance",
 ];
 
 /// 只读权限级别允许的工具集合
@@ -506,6 +563,7 @@ const READONLY_ASSISTANT_TOOLS: &[&str] = &[
     "list_tasks",
     "list_pending_tasks",
     "get_task_result",
+    "get_app_appearance",
 ];
 
 /// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组

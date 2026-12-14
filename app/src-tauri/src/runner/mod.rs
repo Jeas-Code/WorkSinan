@@ -52,6 +52,7 @@ pub trait EventSink: Send + Sync {
     fn chat_message_created(&self, _message: &db::ChatMessage) {}
     fn chat_message_updated(&self, _message: &db::ChatMessage) {}
     fn clipboard(&self, _text: &str) {}
+    fn appearance_updated(&self, _payload: &serde_json::Value) {}
 }
 
 /// 统计当前运行中的真实任务数量（排除 `chat:` 前缀的群聊回复占位），

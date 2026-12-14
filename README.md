@@ -45,9 +45,9 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **云端大模型直跑与桌面应用自动化**：配置云端 OpenAI 兼容模型后，任务工作台与主动巡检可直接选择 `cloud_llm` 后台直跑模式（复用数字员工权限边界、进程内 MCP 工具调用与多模态图片附件，直接生成 `RESULT.md`）；在「系统设置」可为每个桌面 AI 应用独立配置唤起后自动粘贴（`auto_paste`，默认延迟 1800ms）、自动发送（`auto_submit`）与 MCP 精简领取口令（`mcp_short_prompt`）。
 - **图片与扫描件 OCR 识字**：导入图片/扫描件 PDF 时若本机已安装 `tesseract`（及可选 `pdftoppm`）会自动离线提取中英文文字进入 FTS5 索引；知识库与会议编辑器也支持一键「OCR 识字」（本地优先，云端视觉模型兜底）。
 - **外部 IM 双向触达、内网穿透与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知（飞书配置公网回调后自动升级为带审批按钮的交互卡片），并通过 `/webhook/im/feishu`、`/webhook/im/dingtalk`、`/webhook/im/wecom` 及 `POST /webhook/task/reply` 接收手机端远程审批、回复澄清与文本指令；内置本机 `cloudflared`（一键启停 Cloudflare Quick Tunnel）与 `tailscale` 探测辅助打通公网回调；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。
-- **本地 MCP Server 与 Webhook 双向接口**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **18 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问与参谋建议回写；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **本地 MCP Server 与 Webhook 双向接口**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **20 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
-- **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（对话自动持久化至 SQLite，支持在悬浮窗历史抽屉或主窗口「聊天群组 → AI 私聊记录」按 AI 工具/数字员工、会话内容与创建日期检索并随时续聊；支持按需开启「知识库 & MCP」直连本地知识库、会议纪要与项目 MCP 工具，也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
+- **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换；也可让 AI 通过本机 MCP 的 `get_app_appearance` / `update_app_appearance` 直接查询与热切换皮肤、明暗模式、清除自定义背景图或调整毛玻璃参数，正在运行的界面即时生效无需重启。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（对话自动持久化至 SQLite，支持在悬浮窗历史抽屉或主窗口「聊天群组 → AI 私聊记录」按 AI 工具/数字员工、会话内容与创建日期检索并随时续聊；支持按需开启「知识库 & MCP」直连本地知识库、会议纪要与项目 MCP 工具（Claude Code CLI 会自动挂载本机 MCP 配置，无需手工改客户端配置文件；CLI 直跑默认 360 秒超时、上限 600 秒，空闲 120 秒无输出即中止，超时会保留已输出的部分内容与完整日志路径），也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
 ## 界面导览
 
@@ -259,7 +259,7 @@ WorkSinan/
 - Webhook 远程澄清/审批：`POST /webhook/task/reply`
 - 健康检查：`http://127.0.0.1:18765/health`
 
-提供的工具（共 18 个）：
+提供的工具（共 20 个）：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -281,6 +281,8 @@ WorkSinan/
 | `import_workspace_docs` | 将本机指定文件或目录批量转换并导入知识库（`knowledge`）或会议中心（`meeting`），支持 `.md` / `.txt` / `.csv` / 结构化文本 / `.docx` / `.xlsx` / `.pptx` / `.pdf` / `.zip` 及图片、音视频资源 |
 | `list_tasks` | 查询任意状态任务列表（`all` / `todo` / `running` / `waiting_review` / `done` / `failed` / `closed`），支持按关键词、工作目录、数字员工 ID 或 `@handle` 过滤与分页（默认 30 条，最大 200 条） |
 | `post_task_review_note` | 由代码审查 / 测试数字员工向指定任务回写结构化审查与验证结论（同步写入 `outputs/<task_id>/REVIEW.md` 与任务审核备注）；默认 `comment_only`，任务处于 `waiting_review` 时也可指定 `approve` 或 `reject` |
+| `get_app_appearance` | 读取本机 WorkSinan 当前外观配置（主题皮肤、浅色/深色模式、壁纸与透明度参数）以及 11 套可用皮肤目录 |
+| `update_app_appearance` | 修改本机 WorkSinan 外观（切换主题皮肤、浅色/深色模式、一键清除自定义背景图片、调整毛玻璃/透明度）并实时热生效 |
 
 ### Webhook 自动建单
 
@@ -345,9 +347,10 @@ app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
 ├── db/                            # SQLite 模块：migrations(v20) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
-├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、18 个 tools 与 Webhook 自动建单/IM 双向回调
+├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、20 个 tools 与 Webhook 自动建单/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
+├── appearance.rs                  # 应用外观配置：11 套主题皮肤目录、参数校验与 config/appearance.json 持久化
 ├── attachments.rs                 # 任务附件：落盘、文件名净化、预览读取、写系统剪贴板（CF_HDROP）
 ├── chat_orchestrator.rs           # 多数字员工群聊编排器：@ 解析、可控并行与同目录写锁、串行接力、Cloud LLM 批量并行派发与保序回填、后台任务进度反馈与日志流
 ├── cloud_llm.rs                   # OpenAI 兼容云端模型：配置脱敏、对话 / Function Calling 与向量请求
@@ -373,8 +376,8 @@ app/src-tauri/src/
 - 发布与包分发（`.github/workflows/release.yml` & `docs/RELEASE_CHECKLIST.md`）：推送 `v*.*.*` 标签后自动构建 macOS（Apple Silicon / Intel）与 Windows（NSIS / MSI）安装包并发布 GitHub Release，同时将 `packages/worksinan-mcp`（`@jeas-code/worksinan-mcp` Stdio-to-HTTP MCP 桥接与健康检查 CLI）发布至 GitHub Packages；支持在设置页开启启动自动检查更新并一键验签升级。
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、ESLint、Vitest、前端构建、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 18 个工具与 Webhook 鉴权校验、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
-- 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 20 个工具与 Webhook 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/api`（外观同步 Tauri 命令参数键契约回归）、`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
   1. 11 套主题皮肤、浅色 / 深色 / 跟随系统切换、侧栏快捷换肤弹窗以及自定义壁纸/毛玻璃参数调节正常，状态徽章、审核备注与提示条颜色可读。
   2. 知识库 / 会议全文检索（含中文双字与中英混排）能按相关性命中并显示上下文片段。
@@ -392,10 +395,11 @@ app/src-tauri/src/
   14. 定时触发器支持「立即试跑」并按 `{date}` 替换生成待办；AI 发起澄清提问后，在司南主动简报或任务卡片回复可恢复执行。
   15. 数字员工页可增删改人设、技能与权限级别；聊天群组中 `@` 多位数字员工可按顺序串行接力执行，后台任务支持实时进度反馈并在完成后自动原地更新消息卡片。手动中止回复后可在 2 秒内结束子进程并释放同目录写锁，随后再次发送消息能正常执行；右键用户消息可复制内容、重新编辑（替换原消息并重新触发相关员工）或删除消息及其回复。
   16. 外部监控目录可探测或添加本地外部文件夹，新增文档自动去重入库，同路径修改后覆写并保留文档历史版本。
+  17. 通过 MCP `get_app_appearance` 能读到与界面一致的当前皮肤/明暗模式/毛玻璃参数；`update_app_appearance` 切换皮肤或传 `clear_wallpaper: true` 后，正在运行的主窗口无需重启即时换肤并弹出提示，自定义背景图被清除，`config/appearance.json` 同步落盘；传入非法皮肤或明暗模式返回明确错误。
 
 ## 数据与隐私
 
-任务、文档、日志与产物都保存在本地工作区。Git 双机同步与离线「文档与脱敏配置快照」默认自动排除 `config/cloud_llm.json`、敏感密钥文件与 `work_assistant.db` 并对 `tools.yaml` 脱敏，同步前自动保存本地恢复点以便冲突时一键回退；外部 IM 原生回调（`/webhook/im/{feishu,dingtalk,wecom}`）默认强制鉴权并校验 ±300 秒时间戳窗口防重放，未配置密钥时禁止开启 Cloudflare 公网隧道，并支持在设置页一键撤销全部外部回调凭据。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。流量监控的底层连接视图仅在本地读取操作系统连接表、网卡、代理配置与本机 DNS 缓存，不抓包；可选启用的本地 API 转发网关仅监听本机回环地址（默认 `127.0.0.1:18766`），直接透传客户端认证头、绝不落盘 API Key（配置文件 `config/traffic_gateway.json` 仅保存路由地址与端口），原生会话采集仅以只读方式解析本机 CLI 会话日志中的模型与 Token 字段，Web 端采集端点（`/ingest/web`）仅接受本机与白名单 AI 站点 Origin 的请求元数据（不含对话内容或 Cookie），所有实时请求日志仅保留在应用内存中并支持随时清空，不会上传任何外部服务。界面偏好与状态（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录、群聊未读红点记录）只写入本机 `localStorage`，自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
+任务、文档、日志与产物都保存在本地工作区。Git 双机同步与离线「文档与脱敏配置快照」默认自动排除 `config/cloud_llm.json`、敏感密钥文件与 `work_assistant.db` 并对 `tools.yaml` 脱敏，同步前自动保存本地恢复点以便冲突时一键回退；外部 IM 原生回调（`/webhook/im/{feishu,dingtalk,wecom}`）默认强制鉴权并校验 ±300 秒时间戳窗口防重放，未配置密钥时禁止开启 Cloudflare 公网隧道，并支持在设置页一键撤销全部外部回调凭据。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页通过浏览器调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。流量监控的底层连接视图仅在本地读取操作系统连接表、网卡、代理配置与本机 DNS 缓存，不抓包；可选启用的本地 API 转发网关仅监听本机回环地址（默认 `127.0.0.1:18766`），直接透传客户端认证头、绝不落盘 API Key（配置文件 `config/traffic_gateway.json` 仅保存路由地址与端口），原生会话采集仅以只读方式解析本机 CLI 会话日志中的模型与 Token 字段，Web 端采集端点（`/ingest/web`）仅接受本机与白名单 AI 站点 Origin 的请求元数据（不含对话内容或 Cookie），所有实时请求日志仅保留在应用内存中并支持随时清空，不会上传任何外部服务。界面偏好与状态（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录、群聊未读红点记录）只写入本机 `localStorage`，其中外观配置（皮肤、明暗模式、毛玻璃与模糊参数）会额外镜像到本机 `config/appearance.json`（已加入 `.gitignore`，不含任何图片数据），仅供本机 MCP 工具 `get_app_appearance` / `update_app_appearance` 读取与热切换；自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
 
 ## 许可证
 

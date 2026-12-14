@@ -1,4 +1,5 @@
 pub mod advisor;
+pub mod appearance;
 pub mod attachments;
 pub mod chat_orchestrator;
 pub mod cloud_llm;
@@ -96,6 +97,10 @@ impl EventSink for AppSink {
     fn clipboard(&self, text: &str) {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         let _ = self.app.clipboard().write_text(text);
+    }
+
+    fn appearance_updated(&self, payload: &serde_json::Value) {
+        let _ = self.app.emit("appearance-updated", payload);
     }
 }
 
@@ -544,6 +549,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::get_bootstrap,
+            commands::system::get_app_appearance,
+            commands::system::sync_app_appearance,
             commands::system::open_workspace_dir,
             commands::system::open_output_dir,
             commands::docs::open_document,

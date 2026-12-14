@@ -1365,6 +1365,25 @@ pub(crate) fn friendly_mcp_tool_call(tool_name: &str, args: &Value) -> (String, 
         "import_workspace_docs" => ("批量导入文档至知识库".to_string(), None),
         "post_task_review_note" => ("提交任务代码审查意见".to_string(), None),
         "update_project_memory" => ("更新项目长期记忆（MEMORY.md）".to_string(), None),
+        "get_app_appearance" => ("读取当前应用外观主题设置".to_string(), None),
+        "update_app_appearance" => {
+            let skin = args
+                .get("skin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let clear_bg = args
+                .get("clear_wallpaper")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let detail = match (skin, clear_bg) {
+                (Some(s), true) => Some(format!("皮肤：{s} · 清除背景图")),
+                (Some(s), false) => Some(format!("皮肤：{s}")),
+                (None, true) => Some("清除自定义背景图".to_string()),
+                (None, false) => None,
+            };
+            ("更新 WorkSinan 外观主题".to_string(), detail)
+        }
         _ => (format!("调用工具：{tool_name}"), None),
     }
 }
@@ -1961,6 +1980,39 @@ pub(crate) fn summarize_tool_call_output(
             }
             "update_project_memory" => {
                 return "已更新项目长期记忆".to_string();
+            }
+            "get_app_appearance" => {
+                let skin = v.get("skinName").and_then(Value::as_str).unwrap_or("");
+                let has_wp = v
+                    .pointer("/appearance/hasWallpaper")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let wp_label = if has_wp {
+                    "有背景图"
+                } else {
+                    "无背景图"
+                };
+                if !skin.is_empty() {
+                    return format!("当前主题：{skin}（{wp_label}）");
+                }
+                return "已读取当前外观配置".to_string();
+            }
+            "update_app_appearance" => {
+                let skin = v.get("skinName").and_then(Value::as_str).unwrap_or("");
+                let cleared = v
+                    .get("clearWallpaper")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !skin.is_empty() && cleared {
+                    return format!("已切换至「{skin}」并清除背景图");
+                }
+                if !skin.is_empty() {
+                    return format!("已切换主题为「{skin}」");
+                }
+                if cleared {
+                    return "已清除自定义背景图".to_string();
+                }
+                return "已更新外观主题".to_string();
             }
             _ => {}
         }

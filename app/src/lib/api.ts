@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AdvisorScanResult,
+  AppearanceConfig,
   AppUpdateCheck,
   ArtifactListing,
   AttachmentInput,
@@ -95,6 +96,9 @@ export interface TaskQuery {
 
 export const api = {
   getBootstrap: () => invoke<Bootstrap>("get_bootstrap"),
+  getAppAppearance: () => invoke<AppearanceConfig>("get_app_appearance"),
+  syncAppAppearance: (appearance: AppearanceConfig) =>
+    invoke<AppearanceConfig>("sync_app_appearance", { appearance }),
   openWorkspaceDir: () => invoke<void>("open_workspace_dir"),
   openOutputDir: (path: string) => invoke<void>("open_output_dir", { path }),
   openDocument: (relPath: string) => invoke<void>("open_document", { relPath }),

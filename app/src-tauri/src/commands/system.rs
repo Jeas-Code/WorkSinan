@@ -20,6 +20,33 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String>
 }
 
 #[tauri::command]
+pub fn get_app_appearance(
+    state: State<'_, AppState>,
+) -> Result<crate::appearance::AppearanceConfig, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    Ok(crate::appearance::load_appearance(&root))
+}
+
+#[tauri::command]
+pub fn sync_app_appearance(
+    state: State<'_, AppState>,
+    appearance: crate::appearance::AppearanceConfig,
+) -> Result<crate::appearance::AppearanceConfig, String> {
+    let root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    crate::appearance::save_appearance(&root, &appearance)
+}
+
+#[tauri::command]
 pub fn open_workspace_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let root = state

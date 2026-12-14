@@ -277,6 +277,26 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "get_app_appearance" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match get_app_appearance_impl(&root) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "update_app_appearance" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match update_app_appearance_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
         _ => tool_error(format!("未知工具: {name}")),
     }
 }
@@ -1513,6 +1533,41 @@ fn post_task_review_note_impl(
     }))
 }
 
+fn get_app_appearance_impl(root: &Path) -> Result<Value, String> {
+    let current = crate::appearance::load_appearance(root);
+    let skin_meta = crate::appearance::find_skin(&current.skin);
+    Ok(json!({
+        "appearance": current,
+        "skinName": skin_meta.map(|s| s.name).unwrap_or("海洋"),
+        "availableSkins": crate::appearance::skin_catalog_json()
+    }))
+}
+
+fn update_app_appearance_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let patch: crate::appearance::AppearanceUpdatePatch = serde_json::from_value(arguments.clone())
+        .map_err(|e| format!("外观更新参数格式错误: {e}"))?;
+    let (updated, clear_wallpaper) = crate::appearance::apply_appearance_patch(root, &patch)?;
+    let skin_meta = crate::appearance::find_skin(&updated.skin);
+    let skin_name = skin_meta.map(|s| s.name).unwrap_or("海洋");
+    let payload = json!({
+        "appearance": updated,
+        "clearWallpaper": clear_wallpaper,
+        "skinName": skin_name,
+        "source": "mcp"
+    });
+    state.sink.appearance_updated(&payload);
+    Ok(json!({
+        "updated": true,
+        "clearWallpaper": clear_wallpaper,
+        "skinName": skin_name,
+        "appearance": updated
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2215,5 +2270,59 @@ mod tests {
         let saved = db::get_task(&conn, &task_id).unwrap().unwrap();
         assert_eq!(saved.status, "done");
         assert!(saved.review_note.unwrap_or_default().contains("[晓诗]"));
+    }
+
+    #[test]
+    fn app_appearance_mcp_tools_read_update_and_notify() {
+        struct RecordingSink(Mutex<Vec<Value>>);
+        impl EventSink for RecordingSink {
+            fn log(&self, _task_id: &str, _line: &str) {}
+            fn status(&self, _task_id: &str, _status: &str, _progress: i64) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+            fn appearance_updated(&self, payload: &Value) {
+                self.0.lock().unwrap().push(payload.clone());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let db_path = root.join("data").join("work_assistant.db");
+        let conn = db::init(&db_path).expect("初始化数据库");
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(McpShared {
+            db: Arc::new(Mutex::new(conn)),
+            cfg: Arc::new(RwLock::new(test_config(root))),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            sink: sink.clone(),
+        });
+
+        let initial = get_app_appearance_impl(root).expect("读取默认外观");
+        assert_eq!(initial["appearance"]["skin"], "ocean");
+        assert_eq!(initial["availableSkins"].as_array().unwrap().len(), 11);
+
+        let updated = update_app_appearance_impl(
+            &state,
+            root,
+            &json!({
+                "skin": "sakura",
+                "mode": "light",
+                "clear_wallpaper": true
+            }),
+        )
+        .expect("更新外观应成功");
+        assert_eq!(updated["updated"], true);
+        assert_eq!(updated["clearWallpaper"], true);
+        assert_eq!(updated["appearance"]["skin"], "sakura");
+        assert_eq!(updated["appearance"]["mode"], "light");
+
+        let persisted = crate::appearance::load_appearance(root);
+        assert_eq!(persisted.skin, "sakura");
+        assert_eq!(persisted.mode, "light");
+
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["clearWallpaper"], true);
+        assert_eq!(events[0]["appearance"]["skin"], "sakura");
     }
 }

@@ -15,6 +15,7 @@ trash/
 .screenshots/
 config/tools.yaml
 config/cloud_llm.json
+config/appearance.json
 
 # ---- 环境变量与密钥 ----
 .env

@@ -288,8 +288,9 @@ pub(crate) fn build_workspace_context_block(
     let mut sections: Vec<String> = Vec::new();
     let mut info = vec![
         format!("- WorkSinan 工作区根目录：`{}`", workspace_root.display()),
-        format!("- WorkSinan MCP 端点：`{mcp_endpoint}`（已内置知识库、会议纪要、任务创建/派发、项目记忆等工具）"),
+        format!("- WorkSinan MCP 端点：`{mcp_endpoint}`（已内置知识库、会议纪要、任务创建/派发、项目记忆、应用外观设置等工具）"),
         "- 如需查询知识库或会议纪要，可优先调用 WorkSinan MCP（`list_workspace_docs` / `search_workspace_docs` / `read_workspace_doc`），或直接读取工作区下的 `knowledge/`、`meetings/` 目录。".to_string(),
+        "- 如需查询或修改 WorkSinan 本机外观（主题皮肤、浅色/深色模式、清除自定义背景图片、毛玻璃/透明度），直接调用 WorkSinan MCP 的 `get_app_appearance` / `update_app_appearance` 即可实时热生效，无需手工修改浏览器存储。".to_string(),
         "- 如需修改项目配置或源码文件，可在当前工作目录内直接操作或通过 MCP 工具完成。".to_string(),
     ];
     if let Some(dir) = work_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -452,7 +453,9 @@ fn build_cloud_system_prompt(
          2. **修改项目配置 / 代码 / 执行本地命令**：\n\
             - 需要修改本地项目配置、代码文件或运行终端命令时，先调用 `create_subtask`（填写准确的 `work_dir` 与清晰的修改步骤），再调用 `dispatch_task` 派发给本地 CLI 工具执行；系统会自动短暂等待短任务跑完并返回结果。\n\
             - 严禁对同一个正在运行的任务重复调用 `dispatch_task`。\n\
-         3. **基于真实工具结果作答**：\n\
+         3. **查询或修改 WorkSinan 本机外观**：\n\
+            - 如用户要求切换主题皮肤、浅色/深色模式、清除自定义背景图片或调整透明度，先调用 `get_app_appearance` 查看当前外观与可用皮肤列表，再调用 `update_app_appearance` 修改并实时生效。\n\
+         4. **基于真实工具结果作答**：\n\
             - 回答会议纪要或文档内容时，务必基于读取到的真实文档标题、日期与内容，切勿编造；若工作区确实没有对应记录，明确说明已检索但未找到。",
         workspace_root.display()
     )
@@ -975,10 +978,82 @@ async fn run_cloud_quick_chat(
     );
 }
 
-const QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS: u64 = 180;
+const QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS: u64 = 360;
 const QUICK_CHAT_CLI_MAX_TIMEOUT_SECS: u64 = 600;
 const QUICK_CHAT_CLI_IDLE_TIMEOUT_SECS: u64 = 120;
 const QUICK_CHAT_CLI_TERMINAL_GRACE_SECS: u64 = 5;
+
+fn is_claude_cli_executable(executable: &str) -> bool {
+    Path::new(executable.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|stem| stem.eq_ignore_ascii_case("claude"))
+        .unwrap_or(false)
+}
+
+fn augment_quick_chat_mcp_args(
+    executable: &str,
+    mut args: Vec<String>,
+    stage_dir: &Path,
+    mcp_endpoint: &str,
+    enable_workspace_mcp: bool,
+) -> (Vec<String>, Option<PathBuf>) {
+    if !enable_workspace_mcp
+        || mcp_endpoint.trim().is_empty()
+        || !is_claude_cli_executable(executable)
+    {
+        return (args, None);
+    }
+    let already_configured = args
+        .iter()
+        .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config="));
+    if already_configured {
+        return (args, None);
+    }
+    let mcp_cfg_path = stage_dir.join("mcp_config.json");
+    let payload = json!({
+        "mcpServers": {
+            "worksinan": {
+                "type": "http",
+                "url": mcp_endpoint.trim()
+            }
+        }
+    });
+    if let Ok(content) = serde_json::to_string_pretty(&payload) {
+        if fs::write(&mcp_cfg_path, content).is_ok() {
+            args.push("--mcp-config".to_string());
+            args.push(mcp_cfg_path.to_string_lossy().to_string());
+            return (args, Some(mcp_cfg_path));
+        }
+    }
+    (args, None)
+}
+
+fn format_cli_timeout_message(
+    reason: &str,
+    partial_reply: Option<&str>,
+    err_detail: Option<&str>,
+    log_path: &Path,
+) -> String {
+    let mut msg = reason.to_string();
+    if let Some(reply) = partial_reply.map(str::trim).filter(|s| !s.is_empty()) {
+        let total_chars = reply.chars().count();
+        let clipped: String = reply.chars().take(1500).collect();
+        let suffix = if total_chars > 1500 {
+            "\n…（已截断，完整内容见运行日志）"
+        } else {
+            ""
+        };
+        msg.push_str(&format!("\n\n超时前已输出的部分内容：\n{clipped}{suffix}"));
+    }
+    if let Some(detail) = err_detail.map(str::trim).filter(|s| !s.is_empty()) {
+        msg.push_str(&format!(
+            "\n\n最近错误 / 状态输出：\n```text\n{detail}\n```"
+        ));
+    }
+    msg.push_str(&format!("\n\n> 完整运行日志：`{}`", log_path.display()));
+    msg
+}
 
 fn resolve_quick_chat_cli_timeout_secs(tool_timeout: Option<u64>) -> u64 {
     match tool_timeout {
@@ -1086,11 +1161,18 @@ async fn run_cli_quick_chat(
         .filter(|f| f.is_image)
         .map(|f| f.abs_path.clone())
         .collect();
-    let args = runner::augment_cli_args_with_image_paths(
+    let args_with_images = runner::augment_cli_args_with_image_paths(
         &tool.executable,
         raw_args,
         &workspace_root,
         &image_paths,
+    );
+    let (args, mounted_mcp_cfg) = augment_quick_chat_mcp_args(
+        &tool.executable,
+        args_with_images,
+        &stage_dir,
+        &mcp_endpoint,
+        enable_workspace_mcp,
     );
 
     let total_timeout_secs = resolve_quick_chat_cli_timeout_secs(tool.timeout_seconds);
@@ -1108,6 +1190,16 @@ async fn run_cli_quick_chat(
             idle_timeout_secs
         ),
     );
+    if let Some(ref cfg_path) = mounted_mcp_cfg {
+        runner::append_log(
+            &log_path,
+            &format!(
+                "[WorkSinan] 已自动挂载本地 MCP 配置: {} -> {}",
+                cfg_path.display(),
+                mcp_endpoint
+            ),
+        );
+    }
 
     emit_event(
         &app,
@@ -1391,13 +1483,14 @@ async fn run_cli_quick_chat(
     let err_detail = build_cli_error_detail(&out_snapshot, &err_snapshot);
 
     if let Some(reason) = timeout_reason {
-        let mut msg = reason;
-        if let Some(detail) = err_detail {
-            msg.push_str(&format!(
-                "\n\n最近错误 / 状态输出：\n```text\n{detail}\n```"
-            ));
-        }
-        msg.push_str(&format!("\n\n> 完整运行日志：`{}`", log_path.display()));
+        let partial_reply =
+            crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &out_snapshot);
+        let msg = format_cli_timeout_message(
+            &reason,
+            partial_reply.as_deref(),
+            err_detail.as_deref(),
+            &log_path,
+        );
         persist_assistant_outcome(
             &db_handle,
             &app,
@@ -2151,6 +2244,7 @@ mod tests {
         assert!(block.contains("/tmp/demo-proj"));
         assert!(block.contains("越南提效工具使用说明"));
         assert!(block.contains("替票冲减逻辑"));
+        assert!(block.contains("update_app_appearance"));
     }
 
     #[test]
@@ -2158,10 +2252,70 @@ mod tests {
         let p_on = build_cloud_system_prompt(None, true, Path::new("/tmp/ws"), Some("/tmp/repo"));
         assert!(p_on.contains("list_workspace_docs"));
         assert!(p_on.contains("create_subtask"));
+        assert!(p_on.contains("update_app_appearance"));
         assert!(p_on.contains("/tmp/repo"));
 
         let p_off = build_cloud_system_prompt(None, false, Path::new("/tmp/ws"), None);
         assert!(!p_off.contains("list_workspace_docs"));
+    }
+
+    #[test]
+    fn augment_quick_chat_mcp_args_mounts_claude_mcp_config_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (args, mounted) = augment_quick_chat_mcp_args(
+            "/usr/local/bin/claude",
+            vec!["-p".to_string(), "hello".to_string()],
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            true,
+        );
+        let cfg_path = mounted.expect("should write mcp_config.json for claude");
+        assert!(cfg_path.exists());
+        assert!(args.iter().any(|a| a == "--mcp-config"));
+        assert!(args
+            .iter()
+            .any(|a| a == cfg_path.to_string_lossy().as_ref()));
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["worksinan"]["url"],
+            "http://127.0.0.1:18765/mcp"
+        );
+
+        let (args_off, mounted_off) = augment_quick_chat_mcp_args(
+            "claude",
+            vec!["-p".to_string()],
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            false,
+        );
+        assert!(mounted_off.is_none());
+        assert_eq!(args_off, vec!["-p".to_string()]);
+
+        let (args_codex, mounted_codex) = augment_quick_chat_mcp_args(
+            "codex",
+            vec!["exec".to_string()],
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            true,
+        );
+        assert!(mounted_codex.is_none());
+        assert_eq!(args_codex, vec!["exec".to_string()]);
+    }
+
+    #[test]
+    fn format_cli_timeout_message_preserves_partial_reply_and_log_path() {
+        let msg = format_cli_timeout_message(
+            "Claude Code 执行超过 360 秒未完成，已自动超时中止",
+            Some("已找到配置路径，正在准备切换主题。"),
+            Some("rate limit warning"),
+            Path::new("/tmp/run.log"),
+        );
+        assert!(msg.contains("超过 360 秒"));
+        assert!(msg.contains("超时前已输出的部分内容"));
+        assert!(msg.contains("已找到配置路径，正在准备切换主题。"));
+        assert!(msg.contains("rate limit warning"));
+        assert!(msg.contains("/tmp/run.log"));
     }
 
     #[test]

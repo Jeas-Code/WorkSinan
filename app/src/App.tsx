@@ -117,10 +117,14 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateCheck | null>(null);
   const [autoCheckDone, setAutoCheckDone] = useState(false);
 
-  // 应用主题皮肤与毛玻璃参数，并在跟随系统时监听系统明暗变化
+  // 应用主题皮肤与毛玻璃参数，同步到后端供 MCP 查询，并在跟随系统时监听系统明暗变化
   useEffect(() => {
     applyAppearanceToDocument(appearance);
     saveAppearance(appearance);
+    void api.syncAppAppearance(appearance).catch((err) => {
+      // 同步失败会让 MCP get_app_appearance 读到过期外观，需可排查而非静默丢弃
+      console.warn("[WorkSinan] 外观配置同步到后端失败", err);
+    });
     if (appearance.mode !== "system") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const handler = () => applyAppearanceToDocument(appearance);
@@ -207,6 +211,35 @@ export default function App() {
   useTauriEvent<{ title: string }>("meeting-added", (payload) => {
     invalidateDocCache("meeting");
     notify(`新会议文档已入库：${payload.title}`, "success");
+  });
+  useTauriEvent<{
+    appearance?: Partial<AppearanceConfig>;
+    clearWallpaper?: boolean;
+    skinName?: string;
+  }>("appearance-updated", (payload) => {
+    if (payload?.clearWallpaper) {
+      void clearCustomWallpaper().catch(() => undefined);
+      setWallpaperUrl(null);
+    }
+    if (payload?.appearance) {
+      setAppearance((prev) => ({
+        ...prev,
+        ...payload.appearance,
+        hasWallpaper: payload.clearWallpaper
+          ? false
+          : (payload.appearance?.hasWallpaper ?? prev.hasWallpaper),
+      }));
+    } else if (payload?.clearWallpaper) {
+      setAppearance((prev) => ({ ...prev, hasWallpaper: false }));
+    }
+    const label = payload?.skinName
+      ? payload.clearWallpaper
+        ? `已切换至「${payload.skinName}」主题并清除背景图`
+        : `已切换至「${payload.skinName}」主题`
+      : payload?.clearWallpaper
+        ? "已清除自定义背景图"
+        : "外观主题已更新";
+    notify(label, "success");
   });
   useTauriEvent<{
     tab?: string | null;

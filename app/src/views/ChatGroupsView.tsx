@@ -60,6 +60,7 @@ import {
 } from "./chatProgress";
 import type { ChatChunkEvent, ExecutionProgressState } from "./chatProgress";
 import { ChatExecutionProgress } from "./ChatExecutionProgress";
+import PrivateChatsView from "./PrivateChatsView";
 import { MarkdownView } from "../components/Markdown";
 import {
   EmptyState,
@@ -101,6 +102,8 @@ export default function ChatGroupsView({
   onActiveGroupChange,
   unreadMap,
   onGroupsLoaded,
+  initialPrivateSessionId,
+  onConsumeInitialPrivateSessionId,
 }: {
   notify: (message: string, tone?: ToastTone) => void;
   onNavigateToTasks?: (taskId?: string) => void;
@@ -108,8 +111,18 @@ export default function ChatGroupsView({
   onActiveGroupChange?: (groupId: string | null) => void;
   unreadMap?: ChatUnreadMap;
   onGroupsLoaded?: (groupIds: string[]) => void;
+  initialPrivateSessionId?: string | null;
+  onConsumeInitialPrivateSessionId?: () => void;
 }) {
   const confirm = useConfirm();
+  const [chatMode, setChatMode] = useState<"groups" | "private">(
+    initialPrivateSessionId ? "private" : "groups",
+  );
+  useEffect(() => {
+    if (initialPrivateSessionId) {
+      setChatMode("private");
+    }
+  }, [initialPrivateSessionId]);
   const [groups, setGroups] = useState<ChatGroup[]>([]);
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [internalActiveGroupId, setInternalActiveGroupId] = useState<string | null>(null);
@@ -986,10 +999,54 @@ export default function ChatGroupsView({
     return ids.slice(0, 8);
   }, [messages]);
 
+  const modeSwitcher = (
+    <div className="border-b border-slate-100 p-2">
+      <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-0.5 text-[11px] font-medium">
+        <button
+          type="button"
+          onClick={() => setChatMode("groups")}
+          className={cn(
+            "inline-flex items-center justify-center gap-1 rounded-lg py-1.5 transition",
+            chatMode === "groups"
+              ? "bg-white text-indigo-700 shadow-sm"
+              : "text-slate-600 hover:text-slate-900",
+          )}
+        >
+          <Users size={12} /> 多员工群聊
+        </button>
+        <button
+          type="button"
+          onClick={() => setChatMode("private")}
+          className={cn(
+            "inline-flex items-center justify-center gap-1 rounded-lg py-1.5 transition",
+            chatMode === "private"
+              ? "bg-white text-indigo-700 shadow-sm"
+              : "text-slate-600 hover:text-slate-900",
+          )}
+        >
+          <MessageSquare size={12} /> AI 私聊记录
+        </button>
+      </div>
+    </div>
+  );
+
+  if (chatMode === "private") {
+    return (
+      <PrivateChatsView
+        notify={notify}
+        onNavigateToTasks={onNavigateToTasks}
+        initialSessionId={initialPrivateSessionId}
+        onConsumeInitialSessionId={onConsumeInitialPrivateSessionId}
+        modeSwitcher={modeSwitcher}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full overflow-hidden bg-slate-50">
       {/* 左侧群组列表 */}
       <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-white">
+        {modeSwitcher}
         <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3.5">
           <div>
             <h1 className="text-sm font-semibold text-slate-900">聊天群组</h1>

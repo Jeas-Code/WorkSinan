@@ -105,6 +105,7 @@ function ToastIcon({ tone }: { tone: ToastTone }) {
 export default function App() {
   const [view, setView] = useState<ViewKey>("tasks");
   const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
+  const [pendingPrivateSessionId, setPendingPrivateSessionId] = useState<string | null>(null);
   const [activeChatGroupId, setActiveChatGroupId] = useState<string | null>(null);
   const [chatUnreadMap, setChatUnreadMap] = useState<ChatUnreadMap>(readUnreadMap);
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
@@ -207,7 +208,11 @@ export default function App() {
     invalidateDocCache("meeting");
     notify(`新会议文档已入库：${payload.title}`, "success");
   });
-  useTauriEvent<{ tab?: string | null }>("navigate-main", (payload) => {
+  useTauriEvent<{
+    tab?: string | null;
+    taskId?: string | null;
+    sessionId?: string | null;
+  }>("navigate-main", (payload) => {
     const allowed = [
       "tasks",
       "board",
@@ -218,6 +223,12 @@ export default function App() {
       "monitor",
       "settings",
     ] as const;
+    if (payload?.taskId) {
+      setPendingTaskId(payload.taskId);
+    }
+    if (payload?.sessionId) {
+      setPendingPrivateSessionId(payload.sessionId);
+    }
     if (
       payload?.tab &&
       (allowed as readonly string[]).includes(payload.tab)
@@ -554,6 +565,8 @@ export default function App() {
                   onActiveGroupChange={setActiveChatGroupId}
                   unreadMap={chatUnreadMap}
                   onGroupsLoaded={handleChatGroupsLoaded}
+                  initialPrivateSessionId={pendingPrivateSessionId}
+                  onConsumeInitialPrivateSessionId={() => setPendingPrivateSessionId(null)}
                   onNavigateToTasks={(taskId?: string) => {
                     setPendingTaskId(taskId ?? null);
                     setView("tasks");

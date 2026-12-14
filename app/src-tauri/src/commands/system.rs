@@ -745,6 +745,7 @@ pub fn focus_main_window(
     app: AppHandle,
     tab: Option<String>,
     task_id: Option<String>,
+    session_id: Option<String>,
 ) -> Result<(), String> {
     use tauri::Manager;
     if let Some(window) = app.get_webview_window("main") {
@@ -752,12 +753,13 @@ pub fn focus_main_window(
         let _ = window.show();
         let _ = window.set_focus();
     }
-    if tab.is_some() || task_id.is_some() {
+    if tab.is_some() || task_id.is_some() || session_id.is_some() {
         let _ = app.emit(
             "navigate-main",
             json!({
                 "tab": tab,
-                "taskId": task_id
+                "taskId": task_id,
+                "sessionId": session_id
             }),
         );
     }
@@ -769,12 +771,7 @@ pub fn quick_chat_ask(
     app: AppHandle,
     state: State<'_, AppState>,
     req: crate::quick_chat::QuickChatRequest,
-) -> Result<(), String> {
-    let bundle = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .clone();
+) -> Result<crate::quick_chat::QuickChatLaunchResult, String> {
     let employee = if let Some(emp_id) = req
         .employee_id
         .as_deref()
@@ -788,7 +785,9 @@ pub fn quick_chat_ask(
     };
     crate::quick_chat::launch_quick_chat(
         app,
-        bundle,
+        state.db.clone(),
+        state.config.clone(),
+        state.running.clone(),
         state.quick_chat_cancels.clone(),
         employee,
         req,
@@ -798,6 +797,126 @@ pub fn quick_chat_ask(
 #[tauri::command]
 pub fn quick_chat_abort(state: State<'_, AppState>, request_id: String) -> bool {
     crate::quick_chat::abort_quick_chat(&state.quick_chat_cancels, &request_id)
+}
+
+#[tauri::command]
+pub fn list_quick_chat_sessions(
+    state: State<'_, AppState>,
+    filter: Option<db::QuickChatSessionFilter>,
+) -> Result<Vec<db::QuickChatSession>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::list_quick_chat_sessions(&conn, &filter.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn get_quick_chat_messages(
+    state: State<'_, AppState>,
+    session_id: String,
+    limit: Option<i64>,
+) -> Result<Vec<db::QuickChatMessage>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    db::list_quick_chat_messages(&conn, &session_id, limit.unwrap_or(200))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn create_quick_chat_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+    target_type: Option<String>,
+    tool_key: Option<String>,
+    employee_id: Option<String>,
+    engine_label: Option<String>,
+    work_dir: Option<String>,
+    enable_workspace_mcp: Option<bool>,
+) -> Result<db::QuickChatSession, String> {
+    let now = db::now_string();
+    let ttype = match target_type.as_deref() {
+        Some("employee") => "employee".to_string(),
+        _ => "tool".to_string(),
+    };
+    let label = engine_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("云端大模型")
+        .to_string();
+    let session = db::QuickChatSession {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("新对话")
+            .to_string(),
+        target_type: ttype.clone(),
+        tool_key: if ttype == "tool" { tool_key } else { None },
+        employee_id: if ttype == "employee" {
+            employee_id
+        } else {
+            None
+        },
+        engine_label: label,
+        work_dir: work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        enable_workspace_mcp: enable_workspace_mcp.unwrap_or(true),
+        message_count: 0,
+        last_preview: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::insert_quick_chat_session(&conn, &session)?;
+    }
+    let _ = app.emit(
+        "quick-chat-sessions-changed",
+        json!({ "sessionId": session.id }),
+    );
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn update_quick_chat_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    patch: db::QuickChatSessionPatch,
+) -> Result<Option<db::QuickChatSession>, String> {
+    let updated = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::update_quick_chat_session(&conn, &session_id, &patch)?
+    };
+    if updated.is_some() {
+        let _ = app.emit(
+            "quick-chat-sessions-changed",
+            json!({ "sessionId": session_id }),
+        );
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn delete_quick_chat_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    let deleted = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::delete_quick_chat_session(&conn, &session_id)?
+    };
+    if deleted {
+        let _ = app.emit(
+            "quick-chat-sessions-changed",
+            json!({ "sessionId": session_id, "deleted": true }),
+        );
+    }
+    Ok(deleted)
 }
 
 // ------------------------------------------------------------------ 内网穿透（Cloudflare / Tailscale）

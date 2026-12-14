@@ -449,6 +449,16 @@ pub(crate) fn extract_cli_reply_opt(
         }
         if trimmed.starts_with('{') {
             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                // 跳过 CLI 返回的结构化错误事件，避免被当作正常回复展示并导致报错信息重复
+                let is_claude_error = v.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || v.get("is_api_error_message").and_then(Value::as_bool) == Some(true);
+                let is_agy_error = v.get("event").and_then(Value::as_str) == Some("result")
+                    && v.get("status").and_then(Value::as_str).is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                    });
+                if is_claude_error || is_agy_error {
+                    continue;
+                }
                 if let Some(text) = v.pointer("/result").and_then(Value::as_str) {
                     if !text.trim().is_empty() {
                         final_result = Some(text.trim().to_string());
@@ -1728,6 +1738,22 @@ pub(crate) fn format_cli_stream_chunk(
                         return None;
                     }
                     "result" => {
+                        if v.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            let msg = v
+                                .get("result")
+                                .and_then(Value::as_str)
+                                .map(|s| clip_single_line(s, 90))
+                                .unwrap_or_else(|| "执行过程发生错误".to_string());
+                            return Some(ChatProgressChunk {
+                                line: format!("执行异常：{msg}"),
+                                phase: "executing",
+                                kind: "error",
+                                status: "error",
+                                step_id: Some("claude:result".to_string()),
+                                detail: None,
+                                progress: None,
+                            });
+                        }
                         return Some(ChatProgressChunk {
                             line: "执行完成，正在整理最终回复…".to_string(),
                             phase: "finishing",
@@ -4020,6 +4046,35 @@ mod tests {
         assert_eq!(
             extract_cli_error_opt(&agy_obj_err).as_deref(),
             Some("quota exceeded")
+        );
+    }
+
+    #[test]
+    fn extract_cli_reply_opt_ignores_structured_error_events() {
+        let missing = Path::new("/nonexistent/REPLY.md");
+
+        // Claude Code 404 模型不存在时同时下发 is_api_error_message 与 is_error=true 的 result，
+        // 不应被提取为正常正文，否则悬浮助手会把同一段错误信息渲染两遍
+        let claude_api_err = vec![
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"There's an issue with the selected model (deepseek-v4.1-flash)."}]},"error":"model_not_found","is_api_error_message":true,"api_error_status":404}"#
+                .to_string(),
+            r#"{"type":"result","is_error":true,"api_error_status":404,"result":"There's an issue with the selected model (deepseek-v4.1-flash)."}"#
+                .to_string(),
+        ];
+        assert!(extract_cli_reply_opt(missing, &claude_api_err).is_none());
+        assert_eq!(
+            extract_cli_error_opt(&claude_api_err).as_deref(),
+            Some("There's an issue with the selected model (deepseek-v4.1-flash).")
+        );
+
+        // Antigravity status=ERROR 时也不应把 response 当作正常回复
+        let agy_err = vec![
+            r#"{"event":"result","status":"ERROR","response":"model unavailable"}"#.to_string(),
+        ];
+        assert!(extract_cli_reply_opt(missing, &agy_err).is_none());
+        assert_eq!(
+            extract_cli_error_opt(&agy_err).as_deref(),
+            Some("model unavailable")
         );
     }
 }

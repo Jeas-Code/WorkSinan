@@ -47,7 +47,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **外部 IM 双向触达、内网穿透与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知（飞书配置公网回调后自动升级为带审批按钮的交互卡片），并通过 `/webhook/im/feishu`、`/webhook/im/dingtalk`、`/webhook/im/wecom` 及 `POST /webhook/task/reply` 接收手机端远程审批、回复澄清与文本指令；内置本机 `cloudflared`（一键启停 Cloudflare Quick Tunnel）与 `tailscale` 探测辅助打通公网回调；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。
 - **本地 MCP Server 与 Webhook 双向接口**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **18 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问与参谋建议回写；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
-- **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（不建待办直接向 AI CLI、云端模型、桌面 AI 或数字员工发起带附件多轮流式对话，也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
+- **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（对话自动持久化至 SQLite，支持在悬浮窗历史抽屉或主窗口「聊天群组 → AI 私聊记录」按 AI 工具/数字员工、会话内容与创建日期检索并随时续聊；支持按需开启「知识库 & MCP」直连本地知识库、会议纪要与项目 MCP 工具，也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
 ## 界面导览
 
@@ -187,7 +187,7 @@ WorkSinan/
 | key | 名称 | 模式 | 默认行为 |
 | --- | --- | --- | --- |
 | `codex_cli` | Codex CLI | `cli` | `codex exec --dangerously-bypass-approvals-and-sandbox --json`，按增量累加 Token，5 小时 50 次上限，超限自动降级至 `claude_cli` / `antigravity_cli` |
-| `claude_cli` | Claude Code | `cli` | `claude -p --model deepseek-v4.1-flash --verbose --output-format stream-json --dangerously-skip-permissions`，月度预算 100 美元 |
+| `claude_cli` | Claude Code | `cli` | `claude -p --verbose --output-format stream-json --dangerously-skip-permissions`，月度预算 100 美元 |
 | `antigravity_cli` | Antigravity CLI | `cli` | `agy --model gemini-pro-orchestrator --output-format stream-json --dangerously-skip-permissions --add-dir {output_dir} --add-dir {workspace_root}/data -p {prompt}`，每日 200 次上限 |
 | `codex_desktop` | Codex Desktop | `desktop` | `codex app <工作目录>` 唤起桌面端（未安装时打开安装包），Prompt 与附件进剪贴板 |
 | `antigravity_desktop` | Antigravity IDE | `desktop` | 唤起 IDE（可带本地工作目录），Prompt 与附件进剪贴板 |
@@ -197,7 +197,7 @@ WorkSinan/
 | `trae_cn_desktop` | TRAE CN | `desktop` | 以本地工作目录唤起 |
 | `cursor_desktop` | Cursor | `desktop` | 以本地工作目录唤起 |
 
-> 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`：当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐 `--verbose`；当 Claude Code 非交互打印模式（`-p`/`--print`）未显式声明 `--model`/`--model=` 时，运行期会自动补 `--model deepseek-v4.1-flash`（避免 CLI 回落到自身默认档位，被 CC Switch 等本地代理映射到上游未托管的模型而报 `400 Unsupported model`；需要换模型时在 `tools.yaml` 里显式写 `--model`，运行期不会覆盖）；当 Claude Code 或 Antigravity CLI（`agy`）处于非交互打印模式（`-p`/`--print`/`--prompt`）且未显式声明权限/沙箱策略时，运行期也会自动补齐 `--dangerously-skip-permissions`，避免无头模式下 MCP、写文件与终端工具被静默自动拒绝。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
+> 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`：当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐 `--verbose`；Claude Code 默认沿用本机配置模型（运行期不会强行注入 `--model`，如需通过 CC Switch 等第三方网关指定模型，可在 `tools.yaml` 的 `args_template` 中显式添加 `--model`）；当 Claude Code 或 Antigravity CLI（`agy`）处于非交互打印模式（`-p`/`--print`/`--prompt`）且未显式声明权限/沙箱策略时，运行期也会自动补齐 `--dangerously-skip-permissions`，避免无头模式下 MCP、写文件与终端工具被静默自动拒绝。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
 
 ### 用量与额度
 
@@ -248,7 +248,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **19**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）。
+当前 schema 版本为 **20**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）。
 
 ## MCP 与 Webhook 集成
 
@@ -333,16 +333,17 @@ app/src/
 │   └── doc-workbench/             # 知识库与会议共用的文档编辑器、侧栏与弹窗
 ├── lib/                           # Tauri invoke 封装、类型定义、useTauriEvent、theme 主题配置、wallpaperDb 壁纸存储与工具函数
 └── views/
-    ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片
+    ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片（内置「AI 私聊记录」模式切换）
+    ├── PrivateChatsView.tsx       # AI 私聊记录：悬浮助手与 1v1 历史会话检索（按工具/员工、内容、创建日期）与续聊
     ├── EmployeesView.tsx          # 数字员工管理：人设、技能 SOP、执行模式与权限白名单
-    ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与直连 AI 快捷多轮对话
+    ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与持久化 AI 快捷对话（含历史抽屉与知识库/MCP 开关）
     ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 导入导出弹窗、详情抽屉与表单字段
     ├── board/                     # 任务看板：KPI 指标、趋势图与状态环形图、多维效率矩阵、明细与耗时排行
     ├── monitor/                   # 工具探测、实时流量监控（TrafficMonitorSection）、额度卡片与消耗流水
     └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
-├── db/                            # SQLite 模块：migrations(v19) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / watch_folders
+├── db/                            # SQLite 模块：migrations(v20) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
 ├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、18 个 tools 与 Webhook 自动建单/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
@@ -351,7 +352,7 @@ app/src-tauri/src/
 ├── chat_orchestrator.rs           # 多数字员工群聊编排器：@ 解析、可控并行与同目录写锁、串行接力、Cloud LLM 批量并行派发与保序回填、后台任务进度反馈与日志流
 ├── cloud_llm.rs                   # OpenAI 兼容云端模型：配置脱敏、对话 / Function Calling 与向量请求
 ├── im_push.rs                     # 外部 IM 双向触达：飞书交互卡片 / 企微 / 钉钉 / 自定义 Webhook 通知推送与回调验签
-├── quick_chat.rs                  # 悬浮助手直连 AI 快捷对话引擎（支持 CLI / 云端模型 / 桌面 AI / 数字员工流式输出与中止）
+├── quick_chat.rs                  # 悬浮助手与 AI 私聊引擎（持久化会话、按需知识库/会议纪要召回、Cloud LLM 多轮 MCP 工具调用与 CLI/桌面流式执行）
 ├── traffic_gateway.rs             # 本地 HTTP API 流量转发网关（SSE 流式透传、精确模型/Token/TTFT/流量解析）、原生 CLI 会话采集与 Web 端 AI 上报端点
 ├── traffic_monitor.rs             # AI 工具实时流量监控：本机网卡/代理/TUN 识别、CLI/桌面端/浏览器 Web 端 AI 识别、连接流量采集与反向 DNS 缓存
 ├── tunnel.rs                      # 内网穿透辅助：cloudflared 临时公网隧道启停与 Tailscale Funnel 探测

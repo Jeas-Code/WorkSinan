@@ -1260,3 +1260,64 @@ export interface DetectedWatchDir {
   suggestedTags: string[];
   hint: string;
 }
+
+export interface QuickChatAttachmentMeta {
+  name: string;
+  kind: "image" | "file" | string;
+  path?: string | null;
+}
+
+export interface QuickChatSession {
+  id: string;
+  title: string;
+  targetType: "tool" | "employee" | string;
+  toolKey?: string | null;
+  employeeId?: string | null;
+  engineLabel: string;
+  workDir?: string | null;
+  enableWorkspaceMcp: boolean;
+  messageCount: number;
+  lastPreview: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QuickChatMessage {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  engineLabel?: string | null;
+  status: "streaming" | "done" | "error" | "aborted" | string;
+  attachments: QuickChatAttachmentMeta[];
+  toolCallsLog: ChatToolCallLog[];
+  linkedTaskIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QuickChatLaunchResult {
+  sessionId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+  engineLabel: string;
+}
+
+export interface QuickChatSessionFilter {
+  keyword?: string | null;
+  toolKey?: string | null;
+  employeeId?: string | null;
+  datePrefix?: string | null;
+  limit?: number | null;
+}
+
+export interface QuickChatSessionPatch {
+  title?: string | null;
+  targetType?: string | null;
+  toolKey?: string | null;
+  employeeId?: string | null;
+  engineLabel?: string | null;
+  workDir?: string | null;
+  clearWorkDir?: boolean;
+  enableWorkspaceMcp?: boolean;
+}

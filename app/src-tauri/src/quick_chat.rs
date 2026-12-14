@@ -1,23 +1,34 @@
-//! 悬浮助手直连 AI 快捷对话引擎：
-//! 不创建任务表待办，直接向选定的 AI CLI、云端大模型、桌面 AI 应用或数字员工发起多轮对话，
-//! 并将流式输出或最终结果通过 `quick-chat-event` 实时推送回悬浮窗。
+//! 悬浮助手 / AI 私聊对话引擎：
+//! 支持向选定的 AI CLI、云端大模型、桌面 AI 应用或数字员工发起持久化多轮私聊，
+//! 按需接入 WorkSinan 知识库、会议纪要与项目 MCP 工具，并通过 `quick-chat-event` 实时推送进度。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::attachments::{self, AttachmentInput};
+use crate::cloud_llm;
 use crate::config::{self, ConfigBundle, ToolDef};
-use crate::db::DigitalEmployee;
-use crate::runner::{self, context, process};
+use crate::db::{
+    self, ChatToolCallLog, DigitalEmployee, QuickChatAttachmentMeta, QuickChatMessage,
+    QuickChatSession, QuickChatSessionPatch,
+};
+use crate::mcp::{self, McpShared};
+use crate::runner::{self, context, process, RunningProc};
+use crate::{workspace, AppSink};
+
+const QUICK_CLOUD_TOOL_MAX_ROUNDS: usize = 8;
+const QUICK_CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
+const QUICK_CLOUD_TASK_WAIT_MAX_SECS: u64 = 90;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +44,8 @@ pub struct QuickChatRequest {
     pub prompt: String,
     pub tool_key: Option<String>,
     pub employee_id: Option<String>,
+    pub session_id: Option<String>,
+    pub enable_workspace_mcp: Option<bool>,
     #[serde(default)]
     pub history: Vec<QuickChatHistoryItem>,
     #[serde(default)]
@@ -42,23 +55,103 @@ pub struct QuickChatRequest {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickChatLaunchResult {
+    pub session_id: String,
+    pub user_message_id: String,
+    pub assistant_message_id: String,
+    pub engine_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct QuickChatEvent {
     request_id: String,
+    session_id: Option<String>,
+    message_id: Option<String>,
     kind: String,
     content: String,
     engine_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls_log: Option<Vec<ChatToolCallLog>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_task_ids: Option<Vec<String>>,
 }
 
-fn emit_event(app: &AppHandle, request_id: &str, kind: &str, content: String, label: Option<&str>) {
+#[allow(clippy::too_many_arguments)]
+fn emit_event(
+    app: &AppHandle,
+    request_id: &str,
+    session_id: &str,
+    message_id: &str,
+    kind: &str,
+    content: String,
+    label: Option<&str>,
+    tool_calls_log: Option<Vec<ChatToolCallLog>>,
+    linked_task_ids: Option<Vec<String>>,
+) {
     let _ = app.emit(
         "quick-chat-event",
         QuickChatEvent {
             request_id: request_id.to_string(),
+            session_id: Some(session_id.to_string()),
+            message_id: Some(message_id.to_string()),
             kind: kind.to_string(),
             content,
             engine_label: label.map(ToString::to_string),
+            tool_calls_log,
+            linked_task_ids,
         },
     );
+}
+
+fn emit_sessions_changed(app: &AppHandle, session_id: &str) {
+    let _ = app.emit(
+        "quick-chat-sessions-changed",
+        json!({ "sessionId": session_id }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_assistant_outcome(
+    db_handle: &Arc<Mutex<Connection>>,
+    app: &AppHandle,
+    request_id: &str,
+    session_id: &str,
+    message_id: &str,
+    kind: &str,
+    content: String,
+    engine_label: &str,
+    tool_calls_log: Vec<ChatToolCallLog>,
+    linked_task_ids: Vec<String>,
+) {
+    let db_status = match kind {
+        "done" => "done",
+        "aborted" => "aborted",
+        _ => "error",
+    };
+    if let Ok(conn) = db_handle.lock() {
+        let _ = db::update_quick_chat_message(
+            &conn,
+            message_id,
+            &content,
+            db_status,
+            Some(engine_label),
+            &tool_calls_log,
+            &linked_task_ids,
+        );
+    }
+    emit_event(
+        app,
+        request_id,
+        session_id,
+        message_id,
+        kind,
+        content,
+        Some(engine_label),
+        Some(tool_calls_log),
+        Some(linked_task_ids),
+    );
+    emit_sessions_changed(app, session_id);
 }
 
 struct SavedQuickFile {
@@ -172,12 +265,117 @@ fn build_employee_prompt_block(emp: &DigitalEmployee) -> String {
     }
 }
 
+fn prompt_mentions_meeting(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    prompt.contains("会议")
+        || prompt.contains("纪要")
+        || prompt.contains("例会")
+        || prompt.contains("周会")
+        || prompt.contains("站会")
+        || lower.contains("meeting")
+        || lower.contains("minutes")
+}
+
+/// 为 CLI / 桌面应用快捷对话构建按需 WorkSinan 工作区、MCP 与知识库/会议纪要上下文块
+pub(crate) fn build_workspace_context_block(
+    conn: &Connection,
+    workspace_root: &Path,
+    mcp_endpoint: &str,
+    prompt: &str,
+    work_dir: Option<&str>,
+    auto_context_limit: usize,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let mut info = vec![
+        format!("- WorkSinan 工作区根目录：`{}`", workspace_root.display()),
+        format!("- WorkSinan MCP 端点：`{mcp_endpoint}`（已内置知识库、会议纪要、任务创建/派发、项目记忆等工具）"),
+        "- 如需查询知识库或会议纪要，可优先调用 WorkSinan MCP（`list_workspace_docs` / `search_workspace_docs` / `read_workspace_doc`），或直接读取工作区下的 `knowledge/`、`meetings/` 目录。".to_string(),
+        "- 如需修改项目配置或源码文件，可在当前工作目录内直接操作或通过 MCP 工具完成。".to_string(),
+    ];
+    if let Some(dir) = work_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        info.push(format!("- 当前绑定项目目录：`{dir}`"));
+    }
+    sections.push(format!(
+        "【WorkSinan 工作区与 MCP 接入】\n{}",
+        info.join("\n")
+    ));
+
+    if let Some(dir) = work_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let mem = crate::memory::read_project_memory(workspace_root, dir);
+        if !mem.is_empty() {
+            let clipped: String = mem.chars().take(2000).collect();
+            sections.push(format!("【项目长期记忆（MEMORY.md）】\n{clipped}"));
+        }
+    }
+
+    let limit = auto_context_limit.clamp(1, 3);
+    let mut recalled_blocks: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    if prompt_mentions_meeting(prompt) {
+        if let Ok(meetings) = db::list_documents(conn, Some("meeting")) {
+            for doc in meetings.into_iter().take(limit) {
+                if !seen_paths.insert(doc.rel_path.clone()) {
+                    continue;
+                }
+                let body = workspace::read_document(workspace_root, &doc.rel_path)
+                    .unwrap_or_else(|_| doc.summary.clone());
+                let clipped: String = body.chars().take(2200).collect();
+                recalled_blocks.push(format!(
+                    "### [会议纪要] {}（{} · 更新于 {}）\n{}",
+                    doc.title, doc.rel_path, doc.updated_at, clipped
+                ));
+            }
+        }
+    }
+
+    let opts = db::DocumentSearchOptions {
+        limit: Some(limit),
+        ..Default::default()
+    };
+    if let Ok(hits) = db::search_documents_with_options(conn, prompt.trim(), &opts) {
+        for hit in hits {
+            if recalled_blocks.len() >= limit {
+                break;
+            }
+            if !seen_paths.insert(hit.rel_path.clone()) {
+                continue;
+            }
+            let body = workspace::read_document(workspace_root, &hit.rel_path)
+                .unwrap_or_else(|_| hit.summary.clone());
+            let clipped: String = body.chars().take(2200).collect();
+            recalled_blocks.push(format!(
+                "### [{}] {}（{} · 更新于 {}）\n{}",
+                if hit.doc_type == "meeting" {
+                    "会议纪要"
+                } else {
+                    "知识库"
+                },
+                hit.title,
+                hit.rel_path,
+                hit.updated_at,
+                clipped
+            ));
+        }
+    }
+
+    if !recalled_blocks.is_empty() {
+        sections.push(format!(
+            "【自动召回的工作区文档片段】\n{}",
+            recalled_blocks.join("\n\n---\n\n")
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
 fn build_combined_prompt(
     prompt: &str,
     history: &[QuickChatHistoryItem],
     files: &[SavedQuickFile],
     employee: Option<&DigitalEmployee>,
     work_dir: Option<&str>,
+    workspace_context: Option<&str>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(emp) = employee {
@@ -188,6 +386,9 @@ fn build_combined_prompt(
     }
     if let Some(dir) = effective_work_dir_str(work_dir, employee) {
         parts.push(format!("【当前绑定工作目录】\n{dir}"));
+    }
+    if let Some(ws_ctx) = workspace_context.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(ws_ctx.to_string());
     }
     if !history.is_empty() {
         let recent: Vec<String> = history
@@ -216,30 +417,13 @@ fn build_combined_prompt(
     parts.join("\n\n")
 }
 
-async fn run_cloud_quick_chat(
-    app: AppHandle,
-    workspace_root: PathBuf,
-    req: QuickChatRequest,
-    files: Vec<SavedQuickFile>,
-    employee: Option<DigitalEmployee>,
-    engine_label: String,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) {
-    let cfg = crate::cloud_llm::load_config(&workspace_root);
-    if !cfg.is_chat_ready() {
-        emit_event(
-            &app,
-            &req.request_id,
-            "error",
-            "尚未配置云端大模型（请前往主窗口「系统设置 → 云端大模型」填写服务地址、模型与密钥）"
-                .to_string(),
-            Some(&engine_label),
-        );
-        return;
-    }
-
-    let system_prompt = employee
-        .as_ref()
+fn build_cloud_system_prompt(
+    employee: Option<&DigitalEmployee>,
+    enable_workspace_mcp: bool,
+    workspace_root: &Path,
+    effective_work_dir: Option<&str>,
+) -> String {
+    let base = employee
         .map(build_employee_prompt_block)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
@@ -247,12 +431,157 @@ async fn run_cloud_quick_chat(
                 .to_string()
         });
 
+    if !enable_workspace_mcp {
+        return base;
+    }
+
+    let wd_line = effective_work_dir
+        .map(|d| format!("- 当前绑定项目目录：`{d}`（派发代码或配置修改任务时优先使用该目录）\n"))
+        .unwrap_or_default();
+
+    format!(
+        "{base}\n\n\
+         【WorkSinan 本地工作区与项目 MCP 能力（已接入）】\n\
+         你已直接接入用户的 WorkSinan 本地工作区（`{}`）及全部已授权 MCP 工具，**切勿**声称无法访问本地知识库、会议纪要或项目文件。\n\
+         {wd_line}\
+         请按需主动调用工具完成用户请求：\n\
+         1. **查询会议纪要 / 知识库**：\n\
+            - 查“最近的会议纪要”或按时间浏览时，先调用 `list_workspace_docs`（可传 `doc_type: \"meeting\"` 或 `\"knowledge\"`），再用 `read_workspace_doc` 读取具体文档正文；\n\
+            - 按主题/关键词查找时，调用 `search_workspace_docs`，再按需 `read_workspace_doc`；\n\
+            - 如需沉淀结论到知识库或会议文档，调用 `write_workspace_doc`。\n\
+         2. **修改项目配置 / 代码 / 执行本地命令**：\n\
+            - 需要修改本地项目配置、代码文件或运行终端命令时，先调用 `create_subtask`（填写准确的 `work_dir` 与清晰的修改步骤），再调用 `dispatch_task` 派发给本地 CLI 工具执行；系统会自动短暂等待短任务跑完并返回结果。\n\
+            - 严禁对同一个正在运行的任务重复调用 `dispatch_task`。\n\
+         3. **基于真实工具结果作答**：\n\
+            - 回答会议纪要或文档内容时，务必基于读取到的真实文档标题、日期与内容，切勿编造；若工作区确实没有对应记录，明确说明已检索但未找到。",
+        workspace_root.display()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_quick_task_completion(
+    app: &AppHandle,
+    db_handle: &Arc<Mutex<Connection>>,
+    request_id: &str,
+    session_id: &str,
+    message_id: &str,
+    engine_label: &str,
+    task_id: &str,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<bool, ()> {
+    let started = Instant::now();
+    let short: String = task_id.chars().take(8).collect();
+    for elapsed in 1..=QUICK_CLOUD_TASK_WAIT_MAX_SECS {
+        if *cancel_rx.borrow() {
+            return Err(());
+        }
+        let snapshot = db_handle
+            .lock()
+            .ok()
+            .and_then(|conn| db::get_task(&conn, task_id).ok().flatten());
+        let active = snapshot
+            .as_ref()
+            .map(|t| matches!(t.status.as_str(), "running" | "todo"))
+            .unwrap_or(false);
+        if !active {
+            emit_event(
+                app,
+                request_id,
+                session_id,
+                message_id,
+                "status",
+                format!("后台任务 ({short}) 已执行结束，正在整理结果…"),
+                Some(engine_label),
+                None,
+                None,
+            );
+            return Ok(true);
+        }
+        if elapsed == 1 || elapsed.is_multiple_of(3) {
+            let (title, progress) = snapshot
+                .as_ref()
+                .map(|t| (t.title.clone(), t.progress))
+                .unwrap_or_default();
+            let msg = if title.is_empty() {
+                format!(
+                    "后台任务 ({short}) 执行中 · {progress}%（{}s）…",
+                    started.elapsed().as_secs()
+                )
+            } else {
+                format!(
+                    "后台任务「{title}」执行中 · {progress}%（{}s）…",
+                    started.elapsed().as_secs()
+                )
+            };
+            emit_event(
+                app,
+                request_id,
+                session_id,
+                message_id,
+                "status",
+                msg,
+                Some(engine_label),
+                None,
+                None,
+            );
+        }
+        tokio::select! {
+            _ = cancel_rx.changed() => return Err(()),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cloud_quick_chat(
+    app: AppHandle,
+    db_handle: Arc<Mutex<Connection>>,
+    cfg_lock: Arc<RwLock<ConfigBundle>>,
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    workspace_root: PathBuf,
+    req: QuickChatRequest,
+    session_id: String,
+    assistant_message_id: String,
+    enable_workspace_mcp: bool,
+    history: Vec<QuickChatHistoryItem>,
+    files: Vec<SavedQuickFile>,
+    employee: Option<DigitalEmployee>,
+    engine_label: String,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let llm_cfg = cloud_llm::load_config(&workspace_root);
+    if !llm_cfg.is_chat_ready() {
+        persist_assistant_outcome(
+            &db_handle,
+            &app,
+            &req.request_id,
+            &session_id,
+            &assistant_message_id,
+            "error",
+            "尚未配置云端大模型（请前往主窗口「系统设置 → 云端大模型」填写服务地址、模型与密钥）"
+                .to_string(),
+            &engine_label,
+            Vec::new(),
+            Vec::new(),
+        );
+        return;
+    }
+
+    let eff_work_dir =
+        effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref()).map(ToString::to_string);
+    let system_prompt = build_cloud_system_prompt(
+        employee.as_ref(),
+        enable_workspace_mcp,
+        &workspace_root,
+        eff_work_dir.as_deref(),
+    );
+
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
         "content": system_prompt
     })];
-    for item in req
-        .history
+    for item in history
         .iter()
         .rev()
         .take(12)
@@ -269,8 +598,15 @@ async fn run_cloud_quick_chat(
     }
 
     let mut text_body = req.prompt.trim().to_string();
-    if let Some(dir) = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref()) {
+    if let Some(ref dir) = eff_work_dir {
         text_body.push_str(&format!("\n\n[关联目录] {dir}"));
+        if enable_workspace_mcp {
+            let mem = crate::memory::read_project_memory(&workspace_root, dir);
+            if !mem.is_empty() {
+                let clipped: String = mem.chars().take(1500).collect();
+                text_body.push_str(&format!("\n\n[项目长期记忆]\n{clipped}"));
+            }
+        }
     }
 
     let mut image_parts: Vec<Value> = Vec::new();
@@ -295,107 +631,348 @@ async fn run_cloud_quick_chat(
         }
     }
 
-    let mut multimodal_messages = messages.clone();
-    if image_parts.is_empty() {
-        multimodal_messages.push(json!({ "role": "user", "content": text_body }));
+    let has_images = !image_parts.is_empty();
+    let user_msg_index = messages.len();
+    if !has_images {
+        messages.push(json!({ "role": "user", "content": text_body.clone() }));
     } else {
         let mut content_arr = vec![json!({ "type": "text", "text": text_body.clone() })];
         content_arr.extend(image_parts);
-        multimodal_messages.push(json!({ "role": "user", "content": content_arr }));
+        messages.push(json!({ "role": "user", "content": content_arr }));
     }
 
-    let base = cfg.base_url.trim_end_matches('/');
-    let url = if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
+    let openai_tools: Vec<Value> = if enable_workspace_mcp {
+        if let Some(ref emp) = employee {
+            mcp::openai_tool_definitions(&emp.permission_level, &emp.allowed_mcp_tools)
+        } else {
+            mcp::openai_tool_definitions("full_local", &["*".to_string()])
+        }
     } else {
-        format!("{base}/v1/chat/completions")
+        Vec::new()
     };
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
+    let mcp_shared = if enable_workspace_mcp {
+        Some(Arc::new(McpShared {
+            db: db_handle.clone(),
+            cfg: cfg_lock.clone(),
+            running: running.clone(),
+            sink: Arc::new(AppSink { app: app.clone() }),
+        }))
+    } else {
+        None
+    };
+
+    let mut tool_logs: Vec<ChatToolCallLog> = Vec::new();
+    let mut discovered_task_ids: Vec<String> = Vec::new();
+    let mut waited_task_ids: HashSet<String> = HashSet::new();
+    let mut final_reply = String::new();
+    let mut cancelled = false;
+    let max_rounds = if openai_tools.is_empty() {
+        1
+    } else {
+        QUICK_CLOUD_TOOL_MAX_ROUNDS
+    };
+
+    for round in 1..=max_rounds {
+        if *cancel_rx.borrow() {
+            cancelled = true;
+            break;
+        }
+
+        if round == 1 && !openai_tools.is_empty() {
             emit_event(
                 &app,
                 &req.request_id,
-                "error",
-                format!("初始化 HTTP 客户端失败: {e}"),
+                &session_id,
+                &assistant_message_id,
+                "status",
+                format!("正在思考并按需检索工作区（{}）…", llm_cfg.model),
                 Some(&engine_label),
+                None,
+                None,
             );
-            return;
+        } else if round > 1 {
+            crate::chat_orchestrator::compact_old_tool_messages(&mut messages, 4);
+            emit_event(
+                &app,
+                &req.request_id,
+                &session_id,
+                &assistant_message_id,
+                "status",
+                format!("第 {round} 轮思考：正在汇总工作区工具结果…"),
+                Some(&engine_label),
+                None,
+                None,
+            );
         }
-    };
 
-    let send_fut = async {
-        let resp = client
-            .post(&url)
-            .bearer_auth(cfg.api_key.trim())
-            .json(&json!({
-                "model": cfg.model.trim(),
-                "messages": multimodal_messages,
-                "temperature": 0.4
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("请求云端模型失败: {e}"))?;
-
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-
-        // 若模型不支持多模态图片返回 400/422，自动降级为纯文本重试
-        if (status.as_u16() == 400 || status.as_u16() == 422) && !files.is_empty() {
-            let mut fallback_msgs = messages;
-            fallback_msgs.push(json!({ "role": "user", "content": text_body }));
-            let retry = client
-                .post(&url)
-                .bearer_auth(cfg.api_key.trim())
-                .json(&json!({
-                    "model": cfg.model.trim(),
-                    "messages": fallback_msgs,
-                    "temperature": 0.4
-                }))
-                .send()
-                .await
-                .map_err(|e| format!("降级请求失败: {e}"))?;
-            let retry_status = retry.status();
-            let retry_text = retry.text().await.unwrap_or_default();
-            if !retry_status.is_success() {
-                return Err(format!("云端模型返回 HTTP {retry_status}: {retry_text}"));
+        let step_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                break;
             }
-            let parsed: Value =
-                serde_json::from_str(&retry_text).map_err(|e| format!("解析模型响应失败: {e}"))?;
-            return parsed
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .ok_or_else(|| "模型未返回有效回复内容".to_string());
+            res = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools) => res,
+        };
+
+        let step = match step_res {
+            Ok(s) => s,
+            Err(err)
+                if round == 1
+                    && has_images
+                    && (err.contains("HTTP 400") || err.contains("HTTP 422")) =>
+            {
+                messages[user_msg_index] = json!({
+                    "role": "user",
+                    "content": format!("{text_body}\n\n> 注：当前云端模型不支持直接识图，图片附件已保存为本地路径。")
+                });
+                let retry_res = tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        cancelled = true;
+                        break;
+                    }
+                    res = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &openai_tools) => res,
+                };
+                match retry_res {
+                    Ok(s) => s,
+                    Err(retry_err) => {
+                        persist_assistant_outcome(
+                            &db_handle,
+                            &app,
+                            &req.request_id,
+                            &session_id,
+                            &assistant_message_id,
+                            "error",
+                            retry_err,
+                            &engine_label,
+                            tool_logs,
+                            discovered_task_ids,
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                persist_assistant_outcome(
+                    &db_handle,
+                    &app,
+                    &req.request_id,
+                    &session_id,
+                    &assistant_message_id,
+                    "error",
+                    err,
+                    &engine_label,
+                    tool_logs,
+                    discovered_task_ids,
+                );
+                return;
+            }
+        };
+
+        if step.tool_calls.is_empty() || mcp_shared.is_none() {
+            final_reply = step.content;
+            break;
         }
 
-        if !status.is_success() {
-            return Err(format!("云端模型返回 HTTP {status}: {body_text}"));
-        }
-        let parsed: Value =
-            serde_json::from_str(&body_text).map_err(|e| format!("解析模型响应失败: {e}"))?;
-        parsed
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| "模型未返回有效回复内容".to_string())
-    };
+        messages.push(step.assistant_message);
+        let shared = mcp_shared.as_ref().expect("checked is_some");
 
-    tokio::select! {
-        _ = cancel_rx.changed() => {
-            emit_event(&app, &req.request_id, "aborted", "已停止生成".to_string(), Some(&engine_label));
+        for tc in step.tool_calls {
+            if *cancel_rx.borrow() {
+                cancelled = true;
+                break;
+            }
+            let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            if tc.name == "create_subtask" {
+                if let Some(obj) = args.as_object_mut() {
+                    if let Some(ref emp) = employee {
+                        obj.entry("employee_id".to_string())
+                            .or_insert_with(|| json!(emp.id));
+                    }
+                    if let Some(ref wd) = eff_work_dir {
+                        obj.entry("work_dir".to_string())
+                            .or_insert_with(|| json!(wd));
+                    }
+                }
+            }
+
+            let (friendly_title, _) =
+                crate::chat_orchestrator::friendly_mcp_tool_call(&tc.name, &args);
+            emit_event(
+                &app,
+                &req.request_id,
+                &session_id,
+                &assistant_message_id,
+                "status",
+                format!("正在{friendly_title}…"),
+                Some(&engine_label),
+                None,
+                None,
+            );
+
+            let (mut raw_output, mut is_err) = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    break;
+                }
+                res = mcp::execute_tool_in_process(shared, &tc.name, &args) => res,
+            };
+
+            if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
+                if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {
+                    if !tid.is_empty() && !discovered_task_ids.iter().any(|x| x == tid) {
+                        discovered_task_ids.push(tid.to_string());
+                    }
+                }
+                if !is_err && matches!(tc.name.as_str(), "dispatch_task" | "get_task_result") {
+                    let status = parsed_out
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let tid = parsed_out
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if status == "running" && !tid.is_empty() && waited_task_ids.insert(tid.clone())
+                    {
+                        match wait_quick_task_completion(
+                            &app,
+                            &db_handle,
+                            &req.request_id,
+                            &session_id,
+                            &assistant_message_id,
+                            &engine_label,
+                            &tid,
+                            &mut cancel_rx,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                let (res_out, res_err) = mcp::execute_tool_in_process(
+                                    shared,
+                                    "get_task_result",
+                                    &json!({ "task_id": tid, "include_log_lines": 50 }),
+                                )
+                                .await;
+                                if !res_err {
+                                    raw_output = res_out;
+                                    is_err = false;
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(()) => {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let summary =
+                crate::chat_orchestrator::summarize_tool_call_output(&tc.name, &raw_output, is_err);
+            tool_logs.push(ChatToolCallLog {
+                tool: tc.name,
+                summary,
+                status: if is_err { "error" } else { "ok" }.to_string(),
+            });
+
+            let clipped_output: String = raw_output
+                .chars()
+                .take(QUICK_CLOUD_TOOL_RESULT_MAX_CHARS)
+                .collect();
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": clipped_output
+            }));
         }
-        res = send_fut => {
-            match res {
-                Ok(reply) => emit_event(&app, &req.request_id, "done", reply, Some(&engine_label)),
-                Err(err) => emit_event(&app, &req.request_id, "error", err, Some(&engine_label)),
+
+        if cancelled {
+            break;
+        }
+    }
+
+    if !cancelled && final_reply.trim().is_empty() && !tool_logs.is_empty() {
+        emit_event(
+            &app,
+            &req.request_id,
+            &session_id,
+            &assistant_message_id,
+            "status",
+            "正在汇总全部结果并生成最终回复…".to_string(),
+            Some(&engine_label),
+            None,
+            None,
+        );
+        messages.push(json!({
+            "role": "user",
+            "content": "工具调用已结束，请不要再调用任何工具。请直接基于以上真实工具结果，用清晰简洁的中文回答用户问题。"
+        }));
+        let synth_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                None
+            }
+            res = cloud_llm::chat_step_with_tools(&llm_cfg, &messages, &[]) => Some(res),
+        };
+        if let Some(Ok(step)) = synth_res {
+            if !step.content.trim().is_empty() {
+                final_reply = step.content;
             }
         }
     }
+
+    if cancelled {
+        persist_assistant_outcome(
+            &db_handle,
+            &app,
+            &req.request_id,
+            &session_id,
+            &assistant_message_id,
+            "aborted",
+            "已停止生成".to_string(),
+            &engine_label,
+            tool_logs,
+            discovered_task_ids,
+        );
+        return;
+    }
+
+    if final_reply.trim().is_empty() {
+        final_reply = db_handle
+            .lock()
+            .map(|conn| {
+                crate::chat_orchestrator::build_cloud_fallback_reply(
+                    &conn,
+                    &workspace_root,
+                    &discovered_task_ids,
+                    &tool_logs,
+                )
+            })
+            .unwrap_or_else(|_| "模型未返回有效回复内容".to_string());
+    }
+
+    if let Ok(conn) = db_handle.lock() {
+        for tid in crate::chat_orchestrator::extract_existing_task_ids(&final_reply, &conn) {
+            if !discovered_task_ids.iter().any(|x| x == &tid) {
+                discovered_task_ids.push(tid);
+            }
+        }
+    }
+
+    persist_assistant_outcome(
+        &db_handle,
+        &app,
+        &req.request_id,
+        &session_id,
+        &assistant_message_id,
+        "done",
+        final_reply,
+        &engine_label,
+        tool_logs,
+        discovered_task_ids,
+    );
 }
 
 const QUICK_CHAT_CLI_DEFAULT_TIMEOUT_SECS: u64 = 180;
@@ -439,28 +1016,52 @@ fn build_cli_error_detail(stdout_lines: &[String], stderr_lines: &[String]) -> O
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_quick_chat(
     app: AppHandle,
+    db_handle: Arc<Mutex<Connection>>,
     workspace_root: PathBuf,
+    mcp_endpoint: String,
+    auto_context_limit: usize,
     stage_dir: PathBuf,
     tool: ToolDef,
     req: QuickChatRequest,
+    session_id: String,
+    assistant_message_id: String,
+    enable_workspace_mcp: bool,
+    history: Vec<QuickChatHistoryItem>,
     files: Vec<SavedQuickFile>,
     employee: Option<DigitalEmployee>,
     engine_label: String,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let eff_dir_str = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref());
+    let ws_ctx_block = if enable_workspace_mcp {
+        db_handle.lock().ok().map(|conn| {
+            build_workspace_context_block(
+                &conn,
+                &workspace_root,
+                &mcp_endpoint,
+                &req.prompt,
+                eff_dir_str,
+                auto_context_limit,
+            )
+        })
+    } else {
+        None
+    };
+
     let prompt_text = build_combined_prompt(
         &req.prompt,
-        &req.history,
+        &history,
         &files,
         employee.as_ref(),
         req.work_dir.as_deref(),
+        ws_ctx_block.as_deref(),
     );
     let reply_path = stage_dir.join("reply.md");
     let log_path = stage_dir.join("run.log");
     let ctx_path = stage_dir.join(context::context_file_name(&tool));
     let _ = fs::write(&ctx_path, &prompt_text);
 
-    let effective_work_dir = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref())
+    let effective_work_dir = eff_dir_str
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .unwrap_or_else(|| stage_dir.clone());
@@ -497,11 +1098,12 @@ async fn run_cli_quick_chat(
     runner::append_log(
         &log_path,
         &format!(
-            "========== {} | 快捷对话 | 工具: {} ({}) | 工作目录: {} | 超时: {}s (静默 {}s) ==========",
-            crate::db::now_string(),
+            "========== {} | 快捷对话 | 工具: {} ({}) | 工作目录: {} | MCP上下文: {} | 超时: {}s (静默 {}s) ==========",
+            db::now_string(),
             tool.name,
             tool.executable,
             effective_work_dir.display(),
+            enable_workspace_mcp,
             total_timeout_secs,
             idle_timeout_secs
         ),
@@ -510,9 +1112,13 @@ async fn run_cli_quick_chat(
     emit_event(
         &app,
         &req.request_id,
+        &session_id,
+        &assistant_message_id,
         "status",
         format!("已启动 {}，正在初始化会话…", tool.name),
         Some(&engine_label),
+        None,
+        None,
     );
 
     let mut cmd = process::build_cli_command(&tool, &args);
@@ -525,12 +1131,17 @@ async fn run_cli_quick_chat(
         Ok(c) => c,
         Err(e) => {
             runner::append_log(&log_path, &format!("[WorkSinan] 启动失败: {e}"));
-            emit_event(
+            persist_assistant_outcome(
+                &db_handle,
                 &app,
                 &req.request_id,
+                &session_id,
+                &assistant_message_id,
                 "error",
                 format!("启动 {} 失败: {e}", tool.name),
-                Some(&engine_label),
+                &engine_label,
+                Vec::new(),
+                Vec::new(),
             );
             return;
         }
@@ -549,6 +1160,8 @@ async fn run_cli_quick_chat(
     let out_buf = stdout_lines.clone();
     let app_out = app.clone();
     let req_id_out = req.request_id.clone();
+    let sess_id_out = session_id.clone();
+    let msg_id_out = assistant_message_id.clone();
     let label_out = engine_label.clone();
     let reply_path_out = reply_path.clone();
     let log_path_out = log_path.clone();
@@ -573,7 +1186,17 @@ async fn run_cli_quick_chat(
                 if let Some(preview) = preview_opt {
                     if preview != last_emitted_reply {
                         last_emitted_reply = preview.clone();
-                        emit_event(&app_out, &req_id_out, "chunk", preview, Some(&label_out));
+                        emit_event(
+                            &app_out,
+                            &req_id_out,
+                            &sess_id_out,
+                            &msg_id_out,
+                            "chunk",
+                            preview,
+                            Some(&label_out),
+                            None,
+                            None,
+                        );
                         continue;
                     }
                 }
@@ -582,9 +1205,13 @@ async fn run_cli_quick_chat(
                     emit_event(
                         &app_out,
                         &req_id_out,
+                        &sess_id_out,
+                        &msg_id_out,
                         "status",
                         chunk.line,
                         Some(&label_out),
+                        None,
+                        None,
                     );
                 }
             }
@@ -594,6 +1221,8 @@ async fn run_cli_quick_chat(
     let err_buf = stderr_lines.clone();
     let app_err = app.clone();
     let req_id_err = req.request_id.clone();
+    let sess_id_err = session_id.clone();
+    let msg_id_err = assistant_message_id.clone();
     let label_err = engine_label.clone();
     let log_path_err = log_path.clone();
     let activity_err = last_activity.clone();
@@ -616,9 +1245,13 @@ async fn run_cli_quick_chat(
                         emit_event(
                             &app_err,
                             &req_id_err,
+                            &sess_id_err,
+                            &msg_id_err,
                             "status",
                             chunk.line,
                             Some(&label_err),
+                            None,
+                            None,
                         );
                     }
                 }
@@ -738,12 +1371,17 @@ async fn run_cli_quick_chat(
     );
 
     if aborted {
-        emit_event(
+        persist_assistant_outcome(
+            &db_handle,
             &app,
             &req.request_id,
+            &session_id,
+            &assistant_message_id,
             "aborted",
             "已停止当前回复".to_string(),
-            Some(&engine_label),
+            &engine_label,
+            Vec::new(),
+            Vec::new(),
         );
         return;
     }
@@ -760,20 +1398,40 @@ async fn run_cli_quick_chat(
             ));
         }
         msg.push_str(&format!("\n\n> 完整运行日志：`{}`", log_path.display()));
-        emit_event(&app, &req.request_id, "error", msg, Some(&engine_label));
+        persist_assistant_outcome(
+            &db_handle,
+            &app,
+            &req.request_id,
+            &session_id,
+            &assistant_message_id,
+            "error",
+            msg,
+            &engine_label,
+            Vec::new(),
+            Vec::new(),
+        );
         return;
     }
 
     if let Some(final_reply) =
         crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &out_snapshot)
     {
+        let linked_tasks = db_handle
+            .lock()
+            .map(|conn| crate::chat_orchestrator::extract_existing_task_ids(&final_reply, &conn))
+            .unwrap_or_default();
         if exit_code == 0 {
-            emit_event(
+            persist_assistant_outcome(
+                &db_handle,
                 &app,
                 &req.request_id,
+                &session_id,
+                &assistant_message_id,
                 "done",
                 final_reply,
-                Some(&engine_label),
+                &engine_label,
+                Vec::new(),
+                linked_tasks,
             );
         } else {
             let suffix = match err_detail {
@@ -788,45 +1446,65 @@ async fn run_cli_quick_chat(
                     log_path.display()
                 ),
             };
-            emit_event(
+            persist_assistant_outcome(
+                &db_handle,
                 &app,
                 &req.request_id,
+                &session_id,
+                &assistant_message_id,
                 "error",
                 format!("{final_reply}{suffix}"),
-                Some(&engine_label),
+                &engine_label,
+                Vec::new(),
+                linked_tasks,
             );
         }
     } else if let Some(detail) = err_detail {
-        emit_event(
+        persist_assistant_outcome(
+            &db_handle,
             &app,
             &req.request_id,
+            &session_id,
+            &assistant_message_id,
             "error",
             format!(
                 "{} 执行结束但未返回正文：\n\n```text\n{detail}\n```\n\n> 完整运行日志：`{}`",
                 tool.name,
                 log_path.display()
             ),
-            Some(&engine_label),
+            &engine_label,
+            Vec::new(),
+            Vec::new(),
         );
     } else if exit_code != 0 {
-        emit_event(
+        persist_assistant_outcome(
+            &db_handle,
             &app,
             &req.request_id,
+            &session_id,
+            &assistant_message_id,
             "error",
             format!(
                 "{} 执行失败（退出码 {exit_code}），未输出内容\n\n> 完整运行日志：`{}`",
                 tool.name,
                 log_path.display()
             ),
-            Some(&engine_label),
+            &engine_label,
+            Vec::new(),
+            Vec::new(),
         );
     } else {
-        emit_event(
+        persist_assistant_outcome(
+            &db_handle,
             &app,
             &req.request_id,
+            &session_id,
+            &assistant_message_id,
             "done",
             "（执行完成，未输出正文内容）".to_string(),
-            Some(&engine_label),
+            &engine_label,
+            Vec::new(),
+            Vec::new(),
         );
     }
 }
@@ -834,29 +1512,53 @@ async fn run_cli_quick_chat(
 #[allow(clippy::too_many_arguments)]
 fn run_desktop_quick_handoff(
     app: &AppHandle,
+    db_handle: &Arc<Mutex<Connection>>,
     workspace_root: &Path,
+    mcp_endpoint: &str,
+    auto_context_limit: usize,
     stage_dir: &Path,
     tool: &ToolDef,
     req: &QuickChatRequest,
+    session_id: &str,
+    assistant_message_id: &str,
+    enable_workspace_mcp: bool,
+    history: &[QuickChatHistoryItem],
     files: &[SavedQuickFile],
     employee: Option<&DigitalEmployee>,
     engine_label: &str,
 ) {
     use tauri_plugin_clipboard_manager::ClipboardExt;
 
+    let eff_dir_str = effective_work_dir_str(req.work_dir.as_deref(), employee);
+    let ws_ctx_block = if enable_workspace_mcp {
+        db_handle.lock().ok().map(|conn| {
+            build_workspace_context_block(
+                &conn,
+                workspace_root,
+                mcp_endpoint,
+                &req.prompt,
+                eff_dir_str,
+                auto_context_limit,
+            )
+        })
+    } else {
+        None
+    };
+
     let prompt_text = build_combined_prompt(
         &req.prompt,
-        &req.history,
+        history,
         files,
         employee,
         req.work_dir.as_deref(),
+        ws_ctx_block.as_deref(),
     );
     let _ = app.clipboard().write_text(&prompt_text);
 
     let ctx_path = stage_dir.join(context::context_file_name(tool));
     let _ = fs::write(&ctx_path, &prompt_text);
 
-    let effective_work_dir = effective_work_dir_str(req.work_dir.as_deref(), employee)
+    let effective_work_dir = eff_dir_str
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .unwrap_or_else(|| stage_dir.to_path_buf());
@@ -890,15 +1592,20 @@ fn run_desktop_quick_handoff(
     let pid = match cmd.spawn() {
         Ok(child) => child.id(),
         Err(e) => {
-            emit_event(
+            persist_assistant_outcome(
+                db_handle,
                 app,
                 &req.request_id,
+                session_id,
+                assistant_message_id,
                 "error",
                 format!(
                     "唤起 {} 失败（{}）: {e}；完整提问已复制到剪贴板，请检查 tools.yaml 中 executable 配置或改用完整路径",
                     tool.name, tool.executable
                 ),
-                Some(engine_label),
+                engine_label,
+                Vec::new(),
+                Vec::new(),
             );
             return;
         }
@@ -938,22 +1645,27 @@ fn run_desktop_quick_handoff(
         "直接在窗口中按 `⌘/Ctrl + V` 粘贴即可开始对话。"
     };
 
-    emit_event(
+    persist_assistant_outcome(
+        db_handle,
         app,
         &req.request_id,
+        session_id,
+        assistant_message_id,
         "done",
         format!(
-            "已将完整提问与上下文复制到剪贴板，并正在唤起 **{}**。\n\n{paste_hint}（桌面应用无终端标准输出，因此不产生待办记录）。{file_note}",
+            "已将完整提问与上下文复制到剪贴板，并正在唤起 **{}**。\n\n{paste_hint}（桌面应用无终端标准输出，已保留本次提问记录）。{file_note}",
             tool.name
         ),
-        Some(engine_label),
+        engine_label,
+        Vec::new(),
+        Vec::new(),
     );
 }
 
 #[derive(Debug, Clone)]
 enum QuickChatTarget {
     Cloud,
-    Tool(Box<ToolDef>),
+    Tool(String, Box<ToolDef>),
 }
 
 fn resolve_quick_chat_target(
@@ -974,7 +1686,10 @@ fn resolve_quick_chat_target(
         if tool.mode.eq_ignore_ascii_case("cloud") {
             return Ok(QuickChatTarget::Cloud);
         }
-        return Ok(QuickChatTarget::Tool(Box::new(tool.clone())));
+        return Ok(QuickChatTarget::Tool(
+            key.to_string(),
+            Box::new(tool.clone()),
+        ));
     }
 
     if let Some(emp) = employee {
@@ -994,13 +1709,16 @@ fn resolve_quick_chat_target(
                 if tool.mode.eq_ignore_ascii_case("cloud") {
                     return Ok(QuickChatTarget::Cloud);
                 }
-                return Ok(QuickChatTarget::Tool(Box::new(tool.clone())));
+                return Ok(QuickChatTarget::Tool(
+                    key.to_string(),
+                    Box::new(tool.clone()),
+                ));
             }
         }
         for key in config::ordered_tool_keys(tools) {
             if let Some(tool) = tools.get(&key) {
                 if tool.mode.eq_ignore_ascii_case("cli") {
-                    return Ok(QuickChatTarget::Tool(Box::new(tool.clone())));
+                    return Ok(QuickChatTarget::Tool(key, Box::new(tool.clone())));
                 }
             }
         }
@@ -1013,16 +1731,24 @@ fn resolve_quick_chat_target(
     Ok(QuickChatTarget::Cloud)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn launch_quick_chat(
     app: AppHandle,
-    bundle: ConfigBundle,
+    db_handle: Arc<Mutex<Connection>>,
+    cfg_lock: Arc<RwLock<ConfigBundle>>,
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
     cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     employee: Option<DigitalEmployee>,
     req: QuickChatRequest,
-) -> Result<(), String> {
+) -> Result<QuickChatLaunchResult, String> {
     if req.prompt.trim().is_empty() && req.attachments.is_empty() {
         return Err("请输入提问内容或附加图片/文件".to_string());
     }
+
+    let bundle = cfg_lock
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .clone();
 
     let target = resolve_quick_chat_target(
         &bundle.tools.tools,
@@ -1033,30 +1759,185 @@ pub fn launch_quick_chat(
     let (stage_dir, files) =
         stage_quick_attachments(&bundle.workspace_root, &req.request_id, &req.attachments)?;
 
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    if let Ok(mut guard) = cancels.lock() {
-        guard.insert(req.request_id.clone(), tx);
-    }
-
     let engine_label = if let Some(emp) = &employee {
         format!("@{}", emp.name)
     } else {
         match &target {
             QuickChatTarget::Cloud => "云端大模型".to_string(),
-            QuickChatTarget::Tool(t) => t.name.clone(),
+            QuickChatTarget::Tool(_, t) => t.name.clone(),
         }
     };
 
+    let resolved_tool_key = match &target {
+        QuickChatTarget::Cloud => Some(config::CLOUD_LLM_TOOL_KEY.to_string()),
+        QuickChatTarget::Tool(k, _) => Some(k.clone()),
+    };
+
+    let enable_workspace_mcp = req.enable_workspace_mcp.unwrap_or(true);
+    let now = db::now_string();
+    let user_message_id = uuid::Uuid::new_v4().to_string();
+    let assistant_message_id = uuid::Uuid::new_v4().to_string();
+
+    let attachment_metas: Vec<QuickChatAttachmentMeta> = files
+        .iter()
+        .map(|f| QuickChatAttachmentMeta {
+            name: f.name.clone(),
+            kind: if f.is_image { "image" } else { "file" }.to_string(),
+            path: Some(f.abs_path.to_string_lossy().to_string()),
+        })
+        .collect();
+
+    let (session_id, effective_history) = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        let existing_session = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| db::get_quick_chat_session(&conn, sid).ok().flatten());
+
+        let sid = if let Some(sess) = existing_session {
+            let need_title = sess.message_count == 0
+                || sess.title.trim().is_empty()
+                || sess.title.trim() == "新对话";
+            let patch = QuickChatSessionPatch {
+                title: if need_title {
+                    Some(db::make_session_title(&req.prompt, &engine_label))
+                } else {
+                    None
+                },
+                target_type: Some(if employee.is_some() {
+                    "employee".to_string()
+                } else {
+                    "tool".to_string()
+                }),
+                tool_key: if employee.is_some() {
+                    None
+                } else {
+                    resolved_tool_key.clone()
+                },
+                employee_id: employee.as_ref().map(|e| e.id.clone()),
+                engine_label: Some(engine_label.clone()),
+                work_dir: req.work_dir.clone(),
+                clear_work_dir: None,
+                enable_workspace_mcp: Some(enable_workspace_mcp),
+            };
+            let _ = db::update_quick_chat_session(&conn, &sess.id, &patch);
+            sess.id
+        } else {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let sess = QuickChatSession {
+                id: new_id.clone(),
+                title: db::make_session_title(&req.prompt, &engine_label),
+                target_type: if employee.is_some() {
+                    "employee".to_string()
+                } else {
+                    "tool".to_string()
+                },
+                tool_key: if employee.is_some() {
+                    None
+                } else {
+                    resolved_tool_key.clone()
+                },
+                employee_id: employee.as_ref().map(|e| e.id.clone()),
+                engine_label: engine_label.clone(),
+                work_dir: req
+                    .work_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                enable_workspace_mcp,
+                message_count: 0,
+                last_preview: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            db::insert_quick_chat_session(&conn, &sess)?;
+            new_id
+        };
+
+        // 如果前端未传 history，自动从数据库加载该会话历史消息以支持无感续聊
+        let hist = if !req.history.is_empty() {
+            req.history.clone()
+        } else {
+            db::list_quick_chat_messages(&conn, &sid, 24)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.status == "done" && !m.content.trim().is_empty())
+                .map(|m| QuickChatHistoryItem {
+                    role: m.role,
+                    content: m.content,
+                })
+                .collect()
+        };
+
+        let user_msg = QuickChatMessage {
+            id: user_message_id.clone(),
+            session_id: sid.clone(),
+            role: "user".to_string(),
+            content: req.prompt.trim().to_string(),
+            engine_label: None,
+            status: "done".to_string(),
+            attachments: attachment_metas,
+            tool_calls_log: Vec::new(),
+            linked_task_ids: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db::insert_quick_chat_message(&conn, &user_msg)?;
+
+        let assistant_placeholder = QuickChatMessage {
+            id: assistant_message_id.clone(),
+            session_id: sid.clone(),
+            role: "assistant".to_string(),
+            content: String::new(),
+            engine_label: Some(engine_label.clone()),
+            status: "streaming".to_string(),
+            attachments: Vec::new(),
+            tool_calls_log: Vec::new(),
+            linked_task_ids: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db::insert_quick_chat_message(&conn, &assistant_placeholder)?;
+        (sid, hist)
+    };
+
+    emit_sessions_changed(&app, &session_id);
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut guard) = cancels.lock() {
+        guard.insert(req.request_id.clone(), tx);
+    }
+
     let req_id_cleanup = req.request_id.clone();
     let cancels_cleanup = cancels.clone();
+    let host = config::sanitize_mcp_host(&bundle.tools.mcp_server.host);
+    let mcp_endpoint = format!("http://{}:{}/mcp", host, bundle.tools.mcp_server.port);
+    let auto_context_limit = bundle.tools.scheduler.auto_context_limit;
+
+    let launch_result = QuickChatLaunchResult {
+        session_id: session_id.clone(),
+        user_message_id,
+        assistant_message_id: assistant_message_id.clone(),
+        engine_label: engine_label.clone(),
+    };
 
     match target {
         QuickChatTarget::Cloud => {
             tauri::async_runtime::spawn(async move {
                 run_cloud_quick_chat(
                     app,
+                    db_handle,
+                    cfg_lock,
+                    running,
                     bundle.workspace_root,
                     req,
+                    session_id,
+                    assistant_message_id,
+                    enable_workspace_mcp,
+                    effective_history,
                     files,
                     employee,
                     engine_label,
@@ -1068,14 +1949,21 @@ pub fn launch_quick_chat(
                 }
             });
         }
-        QuickChatTarget::Tool(tool) if tool.mode.eq_ignore_ascii_case("cli") => {
+        QuickChatTarget::Tool(_, tool) if tool.mode.eq_ignore_ascii_case("cli") => {
             tauri::async_runtime::spawn(async move {
                 run_cli_quick_chat(
                     app,
+                    db_handle,
                     bundle.workspace_root,
+                    mcp_endpoint,
+                    auto_context_limit,
                     stage_dir,
                     *tool,
                     req,
+                    session_id,
+                    assistant_message_id,
+                    enable_workspace_mcp,
+                    effective_history,
                     files,
                     employee,
                     engine_label,
@@ -1087,13 +1975,20 @@ pub fn launch_quick_chat(
                 }
             });
         }
-        QuickChatTarget::Tool(tool) => {
+        QuickChatTarget::Tool(_, tool) => {
             run_desktop_quick_handoff(
                 &app,
+                &db_handle,
                 &bundle.workspace_root,
+                &mcp_endpoint,
+                auto_context_limit,
                 &stage_dir,
                 &tool,
                 &req,
+                &session_id,
+                &assistant_message_id,
+                enable_workspace_mcp,
+                &effective_history,
                 &files,
                 employee.as_ref(),
                 &engine_label,
@@ -1104,7 +1999,7 @@ pub fn launch_quick_chat(
         }
     }
 
-    Ok(())
+    Ok(launch_result)
 }
 
 pub fn abort_quick_chat(
@@ -1183,21 +2078,18 @@ mod tests {
             sample_tool("Cursor", "desktop", "cursor"),
         );
 
-        // cli_agent 员工未显式绑定 tool_key 时应回退到可用 CLI 工具，而非误走云端大模型
         let emp_no_tool = sample_employee("cli_agent", None);
         match resolve_quick_chat_target(&tools, None, Some(&emp_no_tool)).unwrap() {
-            QuickChatTarget::Tool(t) => assert_eq!(t.name, "Codex CLI"),
+            QuickChatTarget::Tool(_, t) => assert_eq!(t.name, "Codex CLI"),
             QuickChatTarget::Cloud => panic!("cli_agent 员工不应静默回退到云端大模型"),
         }
 
-        // cli_agent 员工绑定的工具不存在但仍有其他 CLI 时应回退到可用 CLI
         let emp_stale = sample_employee("cli_agent", Some("removed_cli"));
         match resolve_quick_chat_target(&tools, None, Some(&emp_stale)).unwrap() {
-            QuickChatTarget::Tool(t) => assert_eq!(t.name, "Codex CLI"),
+            QuickChatTarget::Tool(_, t) => assert_eq!(t.name, "Codex CLI"),
             QuickChatTarget::Cloud => panic!("应回退到可用 CLI 工具"),
         }
 
-        // 没有任何 CLI 工具时应明确报错，而不是悄悄走云端大模型
         let mut desktop_only = HashMap::new();
         desktop_only.insert(
             "cursor_desktop".to_string(),
@@ -1205,7 +2097,6 @@ mod tests {
         );
         assert!(resolve_quick_chat_target(&desktop_only, None, Some(&emp_no_tool)).is_err());
 
-        // cloud_llm 模式员工应路由到云端大模型
         let emp_cloud = sample_employee("cloud_llm", None);
         assert!(matches!(
             resolve_quick_chat_target(&tools, None, Some(&emp_cloud)).unwrap(),
@@ -1216,11 +2107,61 @@ mod tests {
     #[test]
     fn build_combined_prompt_includes_employee_skills_and_default_work_dir() {
         let emp = sample_employee("cli_agent", Some("codex_cli"));
-        let prompt = build_combined_prompt("帮我看下报错", &[], &[], Some(&emp), None);
+        let prompt = build_combined_prompt("帮我看下报错", &[], &[], Some(&emp), None, None);
         assert!(prompt.contains("严谨的 Rust 工程师"));
         assert!(prompt.contains("代码重构"));
         assert!(prompt.contains("改完运行 cargo test"));
         assert!(prompt.contains("/tmp/default-repo"));
+    }
+
+    #[test]
+    fn build_workspace_context_block_recalls_recent_meetings_and_mcp_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("data").join("meetings");
+        fs::create_dir_all(&meetings_dir).unwrap();
+        let rel = "meetings/2026-12-11-vn.md";
+        fs::write(
+            dir.path().join("data").join(rel),
+            "# 越南提效工具使用说明\n\n讨论了异常处理规则与替票冲减逻辑。",
+        )
+        .unwrap();
+
+        let conn = db::init(&dir.path().join("ws.db")).unwrap();
+        db::upsert_document(
+            &conn,
+            "meeting",
+            rel,
+            "越南提效工具使用说明",
+            "会议纪要",
+            "讨论了异常处理规则",
+            "讨论了异常处理规则与替票冲减逻辑。",
+            "2026-12-11 14:15:00",
+        )
+        .unwrap();
+
+        let block = build_workspace_context_block(
+            &conn,
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            "帮我查下最近的会议纪要是什么时候，讲了什么内容",
+            Some("/tmp/demo-proj"),
+            3,
+        );
+        assert!(block.contains("http://127.0.0.1:18765/mcp"));
+        assert!(block.contains("/tmp/demo-proj"));
+        assert!(block.contains("越南提效工具使用说明"));
+        assert!(block.contains("替票冲减逻辑"));
+    }
+
+    #[test]
+    fn build_cloud_system_prompt_mentions_mcp_tools_when_enabled() {
+        let p_on = build_cloud_system_prompt(None, true, Path::new("/tmp/ws"), Some("/tmp/repo"));
+        assert!(p_on.contains("list_workspace_docs"));
+        assert!(p_on.contains("create_subtask"));
+        assert!(p_on.contains("/tmp/repo"));
+
+        let p_off = build_cloud_system_prompt(None, false, Path::new("/tmp/ws"), None);
+        assert!(!p_off.contains("list_workspace_docs"));
     }
 
     #[test]

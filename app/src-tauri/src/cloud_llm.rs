@@ -155,9 +155,14 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
-fn endpoint_url(base_url: &str, suffix: &str) -> String {
+pub(crate) fn endpoint_url(base_url: &str, suffix: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    format!("{trimmed}/{suffix}")
+    let clean_suffix = suffix.trim_start_matches('/');
+    if trimmed.ends_with(&format!("/{clean_suffix}")) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/{clean_suffix}")
+    }
 }
 
 /// 从模型返回文本中提取 JSON（兼容 ```json ... ``` 代码块或前后附带解释文字）
@@ -584,5 +589,27 @@ mod tests {
         assert_eq!(step.tool_calls.len(), 1);
         assert_eq!(step.tool_calls[0].name, "create_subtask");
         assert!(step.content.is_empty());
+    }
+
+    #[test]
+    fn endpoint_url_handles_non_v1_bases_and_avoids_duplicate_suffix() {
+        assert_eq!(
+            endpoint_url("https://api.openai.com/v1/", "chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url(
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "chat/completions"
+            ),
+            "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url(
+                "https://open.bigmodel.cn/api/paas/v4/chat/completions/",
+                "chat/completions"
+            ),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
     }
 }

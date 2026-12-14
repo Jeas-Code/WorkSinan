@@ -4,6 +4,7 @@ mod documents;
 mod employees;
 mod evolution;
 mod migrations;
+mod quick_chat;
 mod quota;
 mod runs;
 mod tasks;
@@ -52,6 +53,13 @@ pub use evolution::{
     MemoryConsolidateResult, MemoryItem, ProactiveInsight, ReflectionRun,
 };
 pub use migrations::{init, LATEST_VERSION};
+pub use quick_chat::{
+    delete_quick_chat_session, get_quick_chat_session, insert_quick_chat_message,
+    insert_quick_chat_session, list_quick_chat_messages, list_quick_chat_sessions,
+    make_session_title, reset_interrupted_quick_chat_messages, update_quick_chat_message,
+    update_quick_chat_session, QuickChatAttachmentMeta, QuickChatMessage, QuickChatSession,
+    QuickChatSessionFilter, QuickChatSessionPatch,
+};
 pub use quota::{
     add_quota_log, evaluate_quota, has_quota_log_for_task, list_quota_logs, quota_summary,
     reset_quota,

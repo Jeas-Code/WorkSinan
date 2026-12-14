@@ -28,10 +28,11 @@ const MIGRATIONS: &[Migration] = &[
     (17, migrate_trigger_playbook),
     (18, migrate_trigger_employee),
     (19, migrate_doc_embedding_chunks),
+    (20, migrate_quick_chat_sessions),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 19;
+pub const LATEST_VERSION: i64 = 20;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -688,6 +689,53 @@ fn migrate_doc_embedding_chunks(conn: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(|e| format!("创建文档切片向量表失败: {e}"))
+}
+
+/// v20：悬浮助手 / AI 私聊会话与消息持久化表（按 AI 工具/数字员工、会话主题与创建日期留存并支持续聊）
+fn migrate_quick_chat_sessions(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS quick_chat_sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            target_type TEXT NOT NULL DEFAULT 'tool'
+                CHECK(target_type IN ('tool','employee')),
+            tool_key TEXT,
+            employee_id TEXT,
+            engine_label TEXT NOT NULL DEFAULT '',
+            work_dir TEXT,
+            enable_workspace_mcp INTEGER NOT NULL DEFAULT 1,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            last_preview TEXT NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_quick_chat_sessions_updated
+            ON quick_chat_sessions(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_quick_chat_sessions_created
+            ON quick_chat_sessions(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_quick_chat_sessions_target
+            ON quick_chat_sessions(target_type, tool_key, employee_id);
+
+        CREATE TABLE IF NOT EXISTS quick_chat_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+            content TEXT NOT NULL DEFAULT '',
+            engine_label TEXT,
+            status TEXT NOT NULL DEFAULT 'done'
+                CHECK(status IN ('streaming','done','error','aborted')),
+            attachments TEXT NOT NULL DEFAULT '[]',
+            tool_calls_log TEXT NOT NULL DEFAULT '[]',
+            linked_task_ids TEXT NOT NULL DEFAULT '[]',
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_quick_chat_messages_session_time
+            ON quick_chat_messages(session_id, created_at ASC);
+        "#,
+    )
+    .map_err(|e| format!("创建悬浮助手会话记录表失败: {e}"))
 }
 
 #[cfg(test)]

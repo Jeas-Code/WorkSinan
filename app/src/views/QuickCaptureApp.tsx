@@ -22,18 +22,23 @@ import {
   ClipboardCheck,
   Cloud,
   Copy,
+  Database,
   ExternalLink,
   FileText,
   FolderOpen,
+  History,
   ImagePlus,
   ListPlus,
   Loader2,
   MessageSquare,
+  Plus,
+  Search,
   Send,
   Sparkles,
   Square,
   Terminal,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
@@ -41,7 +46,10 @@ import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
   AttachmentInput,
   Bootstrap,
+  ChatToolCallLog,
   DigitalEmployee,
+  QuickChatMessage,
+  QuickChatSession,
   ToolInfo,
 } from "../lib/types";
 import { cn, errText } from "../lib/utils";
@@ -60,21 +68,31 @@ interface StagedAttachment {
 
 interface QuickMessage {
   id: string;
+  requestId?: string;
   role: "user" | "assistant";
   content: string;
   statusText?: string;
   engineLabel?: string;
   status?: "streaming" | "done" | "error" | "aborted";
   attachments?: Array<{ name: string; kind: "image" | "file"; previewUrl?: string }>;
+  toolCallsLog?: ChatToolCallLog[];
+  linkedTaskIds?: string[];
   promptForSave?: string;
+  createdAt?: string;
 }
 
 interface QuickChatStreamEvent {
   requestId: string;
+  sessionId?: string | null;
+  messageId?: string | null;
   kind: "status" | "chunk" | "done" | "error" | "aborted" | string;
   content: string;
   engineLabel?: string | null;
+  toolCallsLog?: ChatToolCallLog[] | null;
+  linkedTaskIds?: string[] | null;
 }
+
+const ACTIVE_SESSION_STORAGE_KEY = "ws.quick.activeSessionId";
 
 function toolBadgeMeta(tool: ToolInfo): {
   label: string;
@@ -130,6 +148,50 @@ function extractTitle(content: string): string {
   return `${cleaned.slice(0, 42)}…`;
 }
 
+function dateKeyOf(ts: string): string {
+  return (ts || "").slice(0, 10) || "未知日期";
+}
+
+function formatDateHeading(dateStr: string): string {
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const y = new Date(now.getTime() - 86400_000);
+  const yesterday = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, "0")}-${String(y.getDate()).padStart(2, "0")}`;
+  if (dateStr === today) return "今天";
+  if (dateStr === yesterday) return "昨天";
+  return dateStr;
+}
+
+function mapDbMessages(list: QuickChatMessage[]): QuickMessage[] {
+  let lastUserPrompt = "";
+  return list.map((m) => {
+    if (m.role === "user") {
+      lastUserPrompt = m.content;
+    }
+    return {
+      id: m.id,
+      role: m.role === "user" ? "user" : "assistant",
+      content: m.content,
+      engineLabel: m.engineLabel ?? undefined,
+      status:
+        m.status === "streaming" ||
+        m.status === "done" ||
+        m.status === "error" ||
+        m.status === "aborted"
+          ? m.status
+          : "done",
+      attachments: m.attachments?.map((a) => ({
+        name: a.name,
+        kind: a.kind === "image" ? "image" : "file",
+      })),
+      toolCallsLog: m.toolCallsLog ?? [],
+      linkedTaskIds: m.linkedTaskIds ?? [],
+      promptForSave: m.role === "assistant" ? lastUserPrompt : undefined,
+      createdAt: m.createdAt,
+    };
+  });
+}
+
 export default function QuickCaptureApp() {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
@@ -137,6 +199,16 @@ export default function QuickCaptureApp() {
   const [engineGroup, setEngineGroup] = useState<EngineGroup>("tools");
   const [selectedTool, setSelectedTool] = useState<string>("");
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>("");
+  const [enableWorkspaceMcp, setEnableWorkspaceMcp] = useState<boolean>(true);
+
+  const [sessions, setSessions] = useState<QuickChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
+    const saved = window.localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+    return saved && saved.trim() ? saved : null;
+  });
+  const [showHistory, setShowHistory] = useState<boolean>(false);
+  const [historySearch, setHistorySearch] = useState<string>("");
+  const [historyTargetFilter, setHistoryTargetFilter] = useState<string>("all");
 
   const [messages, setMessages] = useState<QuickMessage[]>([]);
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
@@ -161,6 +233,8 @@ export default function QuickCaptureApp() {
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
 
   const showToast = useCallback(
     (text: string, tone: "info" | "success" | "error" = "info", taskId?: string) => {
@@ -169,48 +243,116 @@ export default function QuickCaptureApp() {
     [],
   );
 
-  const loadContext = useCallback(async () => {
-    try {
-      const [bs, emps] = await Promise.all([
-        api.getBootstrap(),
-        api.listEmployees(true).catch(() => []),
-      ]);
-      setBootstrap(bs);
-      setEmployees(emps);
-      setSelectedTool((prev) => {
-        if (prev && (prev === "cloud_llm" || bs.tools.some((t) => t.key === prev))) {
-          return prev;
+  const selectSession = useCallback(
+    async (session: QuickChatSession | null) => {
+      if (!session) {
+        setActiveSessionId(null);
+        window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+        setMessages([]);
+        return;
+      }
+      setActiveSessionId(session.id);
+      window.localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, session.id);
+      setEnableWorkspaceMcp(session.enableWorkspaceMcp);
+      if (session.workDir) {
+        setWorkDir(session.workDir);
+      }
+      if (session.targetType === "employee" && session.employeeId) {
+        setEngineGroup("employees");
+        setSelectedEmployeeId(session.employeeId);
+      } else if (session.toolKey) {
+        setEngineGroup("tools");
+        setSelectedTool(session.toolKey);
+      }
+      try {
+        const rows = await api.getQuickChatMessages(session.id, 100);
+        setMessages(mapDbMessages(rows));
+      } catch (error) {
+        showToast(errText(error), "error");
+      }
+    },
+    [showToast],
+  );
+
+  const refreshSessions = useCallback(
+    async (restoreSaved = false) => {
+      try {
+        const list = await api.listQuickChatSessions({ limit: 100 });
+        setSessions(list);
+        if (restoreSaved) {
+          const currentId = activeSessionIdRef.current;
+          const found = currentId ? list.find((s) => s.id === currentId) : null;
+          if (found) {
+            const rows = await api.getQuickChatMessages(found.id, 100);
+            setMessages(mapDbMessages(rows));
+            setEnableWorkspaceMcp(found.enableWorkspaceMcp);
+            if (found.workDir) setWorkDir(found.workDir);
+          } else if (currentId) {
+            setActiveSessionId(null);
+            window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+          }
         }
-        if (
-          bs.quickCapture.defaultTool &&
-          bs.tools.some((t) => t.key === bs.quickCapture.defaultTool)
-        ) {
-          return bs.quickCapture.defaultTool;
-        }
-        return bs.tools[0]?.key ?? "cloud_llm";
-      });
-      setSelectedEmployeeId((prev) => {
-        if (prev && emps.some((e) => e.id === prev)) return prev;
-        return emps[0]?.id ?? "";
-      });
-    } catch (error) {
-      showToast(errText(error), "error");
-    }
-  }, [showToast]);
+      } catch {
+        // 静默忽略列表刷新偶发异常
+      }
+    },
+    [],
+  );
+
+  const loadContext = useCallback(
+    async (restoreSaved = false) => {
+      try {
+        const [bs, emps] = await Promise.all([
+          api.getBootstrap(),
+          api.listEmployees(true).catch(() => []),
+        ]);
+        setBootstrap(bs);
+        setEmployees(emps);
+        setSelectedTool((prev) => {
+          if (prev && (prev === "cloud_llm" || bs.tools.some((t) => t.key === prev))) {
+            return prev;
+          }
+          if (
+            bs.quickCapture.defaultTool &&
+            bs.tools.some((t) => t.key === bs.quickCapture.defaultTool)
+          ) {
+            return bs.quickCapture.defaultTool;
+          }
+          return bs.tools[0]?.key ?? "cloud_llm";
+        });
+        setSelectedEmployeeId((prev) => {
+          if (prev && emps.some((e) => e.id === prev)) return prev;
+          return emps[0]?.id ?? "";
+        });
+        await refreshSessions(restoreSaved);
+      } catch (error) {
+        showToast(errText(error), "error");
+      }
+    },
+    [refreshSessions, showToast],
+  );
 
   useEffect(() => {
-    void loadContext();
+    void loadContext(true);
   }, [loadContext]);
 
   useTauriEvent("quick-capture-opened", () => {
-    void loadContext();
+    void loadContext(false);
     window.setTimeout(() => textareaRef.current?.focus(), 60);
+  });
+
+  useTauriEvent("quick-chat-sessions-changed", () => {
+    void refreshSessions(false);
   });
 
   useTauriEvent<QuickChatStreamEvent>("quick-chat-event", (ev) => {
     setMessages((prev) =>
       prev.map((m) => {
-        if (m.id !== ev.requestId) return m;
+        const matched =
+          m.requestId === ev.requestId ||
+          m.id === ev.requestId ||
+          (ev.messageId && m.id === ev.messageId);
+        if (!matched) return m;
         if (ev.kind === "status") {
           if (m.status && m.status !== "streaming") return m;
           return {
@@ -235,6 +377,8 @@ export default function QuickCaptureApp() {
             content: ev.content,
             statusText: undefined,
             engineLabel: ev.engineLabel ?? m.engineLabel,
+            toolCallsLog: ev.toolCallsLog ?? m.toolCallsLog,
+            linkedTaskIds: ev.linkedTaskIds ?? m.linkedTaskIds,
             status: "done",
           };
         }
@@ -243,6 +387,8 @@ export default function QuickCaptureApp() {
             ...m,
             content: m.content ? `${m.content}\n\n> 已停止生成` : ev.content,
             statusText: undefined,
+            toolCallsLog: ev.toolCallsLog ?? m.toolCallsLog,
+            linkedTaskIds: ev.linkedTaskIds ?? m.linkedTaskIds,
             status: "aborted",
           };
         }
@@ -251,6 +397,8 @@ export default function QuickCaptureApp() {
           content: ev.content,
           statusText: undefined,
           engineLabel: ev.engineLabel ?? m.engineLabel,
+          toolCallsLog: ev.toolCallsLog ?? m.toolCallsLog,
+          linkedTaskIds: ev.linkedTaskIds ?? m.linkedTaskIds,
           status: "error",
         };
       }),
@@ -268,12 +416,16 @@ export default function QuickCaptureApp() {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        void api.hideQuickCapture();
+        if (showHistory) {
+          setShowHistory(false);
+        } else {
+          void api.hideQuickCapture();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [showHistory]);
 
   const tools = useMemo(() => bootstrap?.tools ?? [], [bootstrap]);
   const hasCloudTool = useMemo(
@@ -297,6 +449,44 @@ export default function QuickCaptureApp() {
       : selectedTool === "cloud_llm"
         ? "云端大模型"
         : activeTool?.name ?? "AI";
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId],
+  );
+
+  const filteredSessions = useMemo(() => {
+    const kw = historySearch.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (historyTargetFilter !== "all") {
+        if (historyTargetFilter.startsWith("tool:")) {
+          const tk = historyTargetFilter.slice(5);
+          if (s.targetType !== "tool" || s.toolKey !== tk) return false;
+        } else if (historyTargetFilter.startsWith("emp:")) {
+          const eid = historyTargetFilter.slice(4);
+          if (s.targetType !== "employee" || s.employeeId !== eid) return false;
+        }
+      }
+      if (!kw) return true;
+      return (
+        s.title.toLowerCase().includes(kw) ||
+        s.lastPreview.toLowerCase().includes(kw) ||
+        s.engineLabel.toLowerCase().includes(kw) ||
+        s.createdAt.toLowerCase().includes(kw)
+      );
+    });
+  }, [sessions, historySearch, historyTargetFilter]);
+
+  const groupedSessions = useMemo(() => {
+    const map = new Map<string, QuickChatSession[]>();
+    for (const s of filteredSessions) {
+      const dk = dateKeyOf(s.createdAt);
+      const arr = map.get(dk);
+      if (arr) arr.push(s);
+      else map.set(dk, [s]);
+    }
+    return Array.from(map.entries());
+  }, [filteredSessions]);
 
   const addFilesFromBrowser = useCallback(
     async (files: FileList | File[]) => {
@@ -431,6 +621,40 @@ export default function QuickCaptureApp() {
     [inputHeight],
   );
 
+  const handleToggleWorkspaceMcp = async () => {
+    const next = !enableWorkspaceMcp;
+    setEnableWorkspaceMcp(next);
+    if (activeSessionId) {
+      await api
+        .updateQuickChatSession(activeSessionId, { enableWorkspaceMcp: next })
+        .catch(() => undefined);
+    }
+  };
+
+  const handleStartNewSession = () => {
+    if (activeRequestId) void handleAbort();
+    setActiveSessionId(null);
+    window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    setMessages([]);
+    setToast(null);
+    setShowHistory(false);
+    window.setTimeout(() => textareaRef.current?.focus(), 40);
+  };
+
+  const handleDeleteSession = async (session: QuickChatSession) => {
+    try {
+      await api.deleteQuickChatSession(session.id);
+      if (activeSessionId === session.id) {
+        setActiveSessionId(null);
+        window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+        setMessages([]);
+      }
+      await refreshSessions(false);
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
+  };
+
   const handleAskDirect = async () => {
     if (activeRequestId) return;
     const trimmed = content.trim();
@@ -446,7 +670,7 @@ export default function QuickCaptureApp() {
 
     const history = messages
       .filter((m) => m.status !== "error" && m.content.trim().length > 0)
-      .slice(-10)
+      .slice(-12)
       .map((m) => ({ role: m.role, content: m.content }));
 
     const userMsg: QuickMessage = {
@@ -461,6 +685,7 @@ export default function QuickCaptureApp() {
     };
     const assistantMsg: QuickMessage = {
       id: requestId,
+      requestId,
       role: "assistant",
       content: "",
       engineLabel: currentEngineLabel,
@@ -476,20 +701,37 @@ export default function QuickCaptureApp() {
     setActiveRequestId(requestId);
 
     try {
-      await api.quickChatAsk({
+      const launched = await api.quickChatAsk({
         requestId,
         prompt: userPrompt,
         toolKey: engineGroup === "tools" ? selectedTool || "cloud_llm" : null,
         employeeId: engineGroup === "employees" ? activeEmployee?.id ?? null : null,
+        sessionId: activeSessionId,
+        enableWorkspaceMcp,
         history,
         attachments: stagedInputs,
         workDir: workDir.trim() || null,
       });
+      setActiveSessionId(launched.sessionId);
+      window.localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, launched.sessionId);
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id === `${requestId}-u`) return { ...m, id: launched.userMessageId };
+          if (m.id === requestId)
+            return {
+              ...m,
+              id: launched.assistantMessageId,
+              requestId,
+              engineLabel: launched.engineLabel,
+            };
+          return m;
+        }),
+      );
     } catch (error) {
       setActiveRequestId(null);
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === requestId
+          m.requestId === requestId || m.id === requestId
             ? { ...m, content: errText(error), status: "error" }
             : m,
         ),
@@ -638,192 +880,376 @@ export default function QuickCaptureApp() {
         {/* 顶部拖拽栏 + 模式切换 */}
         <div
           data-tauri-drag-region
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 bg-gradient-to-r from-slate-50/90 via-white to-indigo-50/40 px-4 py-2.5 cursor-grab active:cursor-grabbing"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 bg-gradient-to-r from-slate-50/90 via-white to-indigo-50/40 px-3.5 py-2 cursor-grab active:cursor-grabbing"
         >
-          <div className="flex items-center gap-2" data-tauri-drag-region>
-            <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-sm">
-              <Sparkles size={14} />
-            </div>
-            <span className="text-xs font-semibold tracking-tight text-slate-900">
-              WorkSinan 悬浮助手
+          <div className="flex items-center gap-1.5 min-w-0" data-tauri-drag-region>
+            {panelMode === "chat" ? (
+              <button
+                type="button"
+                onClick={() => setShowHistory((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition",
+                  showHistory
+                    ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                    : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700",
+                )}
+                title="展开/收起历史对话记录"
+              >
+                <History size={12} />
+                <span>记录</span>
+                {sessions.length > 0 ? (
+                  <span className="rounded bg-slate-100 px-1 text-[9.5px] text-slate-500">
+                    {sessions.length}
+                  </span>
+                ) : null}
+              </button>
+            ) : (
+              <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-sm">
+                <Sparkles size={13} />
+              </div>
+            )}
+            <span className="truncate text-xs font-semibold tracking-tight text-slate-900">
+              {panelMode === "chat" && activeSession
+                ? activeSession.title
+                : "WorkSinan 悬浮助手"}
             </span>
           </div>
 
-          <div className="flex items-center gap-1 rounded-xl bg-slate-100/90 p-0.5">
+          <div className="flex shrink-0 items-center gap-1 rounded-xl bg-slate-100/90 p-0.5">
             <button
               type="button"
               onClick={() => setPanelMode("chat")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition",
+                "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition",
                 panelMode === "chat"
                   ? "bg-white text-indigo-700 shadow-sm"
                   : "text-slate-600 hover:text-slate-900",
               )}
             >
-              <MessageSquare size={12} /> AI 快捷对话
+              <MessageSquare size={11} /> AI 快捷对话
             </button>
             <button
               type="button"
               onClick={() => setPanelMode("todo")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition",
+                "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition",
                 panelMode === "todo"
                   ? "bg-white text-indigo-700 shadow-sm"
                   : "text-slate-600 hover:text-slate-900",
               )}
             >
-              <ClipboardCheck size={12} /> 随手记待办
+              <ClipboardCheck size={11} /> 随手记待办
             </button>
           </div>
 
-          <div className="flex items-center gap-1">
-            {panelMode === "chat" && messages.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (activeRequestId) void handleAbort();
-                  setMessages([]);
-                  setToast(null);
-                }}
-                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
-                title="清空当前对话，开启新会话"
-              >
-                <Trash2 size={14} />
-              </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {panelMode === "chat" ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleStartNewSession}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                  title="新建一段持久化对话"
+                >
+                  <Plus size={12} /> 新对话
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void api.focusMainWindow("chat", null, activeSessionId);
+                    void api.hideQuickCapture();
+                  }}
+                  className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-indigo-600"
+                  title="在主窗口「AI 私聊记录」中查看与续聊"
+                >
+                  <ExternalLink size={13} />
+                </button>
+              </>
             ) : null}
             <button
               type="button"
               onClick={() => void api.hideQuickCapture()}
               className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
-              title="隐藏悬浮窗 (Esc)"
+              title="隐藏悬浮窗 (Esc)，聊天记录已自动保存"
             >
               <X size={15} />
             </button>
           </div>
         </div>
 
-        {/* 主体区域 */}
+        {/* 主体区域（对话模式支持左侧可折叠历史抽屉） */}
         {panelMode === "chat" ? (
-          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
-            {messages.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center text-center px-6">
-                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 text-indigo-600 ring-1 ring-indigo-100">
-                  <Sparkles size={20} />
-                </div>
-                <p className="mt-3 text-sm font-semibold text-slate-800">
-                  直连 AI 实时对话，不产生待办污染
-                </p>
-                <p className="mt-1 max-w-md text-[11.5px] leading-relaxed text-slate-500">
-                  在下方选好 Claude Code / Codex / 云端大模型 / 桌面 AI 应用或 @数字员工，直接粘贴截图或拖入附件提问，回复实时展示在这里。
-                </p>
-              </div>
-            ) : (
-              messages.map((msg) =>
-                msg.role === "user" ? (
-                  <div key={msg.id} className="flex justify-end">
-                    <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-indigo-600 px-3.5 py-2.5 text-xs leading-relaxed text-white shadow-sm">
-                      {msg.attachments && msg.attachments.length > 0 ? (
-                        <div className="mb-2 flex flex-wrap gap-1.5">
-                          {msg.attachments.map((att, idx) =>
-                            att.kind === "image" && att.previewUrl ? (
-                              <img
-                                key={idx}
-                                src={att.previewUrl}
-                                alt={att.name}
-                                className="h-14 w-16 rounded-lg border border-white/25 object-cover"
-                              />
-                            ) : (
-                              <span
-                                key={idx}
-                                className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[10.5px]"
-                              >
-                                <FileText size={11} /> {att.name}
-                              </span>
-                            ),
-                          )}
-                        </div>
-                      ) : null}
-                      <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                    </div>
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {/* 左侧可折叠历史记录抽屉 */}
+            {showHistory ? (
+              <aside className="flex w-60 shrink-0 flex-col border-r border-slate-200/80 bg-slate-50/95">
+                <div className="space-y-1.5 border-b border-slate-200/70 p-2.5">
+                  <div className="relative">
+                    <Search
+                      size={11}
+                      className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-slate-400"
+                    />
+                    <input
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                      placeholder="搜索会话标题、内容、日期…"
+                      className="w-full rounded-lg border border-slate-200 bg-white py-1 pl-6 pr-2 text-[11px] text-slate-700 outline-none focus:border-indigo-400"
+                    />
                   </div>
-                ) : (
-                  <div key={msg.id} className="flex justify-start">
-                    <div className="w-full max-w-[92%] rounded-2xl rounded-tl-sm border border-slate-200/90 bg-slate-50/80 px-3.5 py-2.5 shadow-sm">
-                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px]">
-                        <span className="inline-flex items-center gap-1 font-medium text-indigo-600">
-                          <Sparkles size={11} />
-                          {msg.engineLabel ?? "AI"}
-                        </span>
-                        {msg.status === "streaming" ? (
-                          <span className="inline-flex items-center gap-1 text-slate-400">
-                            <Loader2 size={11} className="animate-spin" /> 思考与输出中…
+                  <select
+                    value={historyTargetFilter}
+                    onChange={(e) => setHistoryTargetFilter(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 outline-none focus:border-indigo-400"
+                  >
+                    <option value="all">全部 AI 工具 / 数字员工</option>
+                    <option value="tool:cloud_llm">云端大模型</option>
+                    {tools
+                      .filter((t) => t.key !== "cloud_llm")
+                      .map((t) => (
+                        <option key={t.key} value={`tool:${t.key}`}>
+                          工具：{t.name}
+                        </option>
+                      ))}
+                    {employees.map((emp) => (
+                      <option key={emp.id} value={`emp:${emp.id}`}>
+                        员工：@{emp.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-2 space-y-3">
+                  {groupedSessions.length === 0 ? (
+                    <p className="py-8 text-center text-[11px] text-slate-400">
+                      暂无匹配的历史会话
+                    </p>
+                  ) : (
+                    groupedSessions.map(([dateStr, items]) => (
+                      <div key={dateStr} className="space-y-1">
+                        <div className="px-1.5 text-[10px] font-medium text-slate-400">
+                          {formatDateHeading(dateStr)}
+                        </div>
+                        {items.map((sess) => {
+                          const active = sess.id === activeSessionId;
+                          return (
+                            <div
+                              key={sess.id}
+                              onClick={() => {
+                                void selectSession(sess);
+                                setShowHistory(false);
+                              }}
+                              className={cn(
+                                "group cursor-pointer rounded-xl border px-2.5 py-2 transition",
+                                active
+                                  ? "border-indigo-300 bg-indigo-50/90"
+                                  : "border-transparent bg-white/70 hover:border-slate-200 hover:bg-white",
+                              )}
+                            >
+                              <div className="flex items-start justify-between gap-1">
+                                <span
+                                  className={cn(
+                                    "line-clamp-1 text-[11.5px] font-medium",
+                                    active ? "text-indigo-900" : "text-slate-800",
+                                  )}
+                                >
+                                  {sess.title}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDeleteSession(sess);
+                                  }}
+                                  className="hidden shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 group-hover:inline-flex"
+                                  title="删除该会话"
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
+                              {sess.lastPreview ? (
+                                <p className="mt-0.5 line-clamp-1 text-[10px] text-slate-400">
+                                  {sess.lastPreview}
+                                </p>
+                              ) : null}
+                              <div className="mt-1 flex items-center justify-between gap-1 text-[9.5px] text-slate-400">
+                                <span className="truncate rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                                  {sess.engineLabel}
+                                </span>
+                                <span>{sess.messageCount} 条</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </aside>
+            ) : null}
+
+            {/* 对话消息流 */}
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
+              {messages.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center text-center px-6">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 text-indigo-600 ring-1 ring-indigo-100">
+                    <Sparkles size={20} />
+                  </div>
+                  <p className="mt-3 text-sm font-semibold text-slate-800">
+                    持久化 AI 私聊 · 按需直连知识库与项目 MCP
+                  </p>
+                  <p className="mt-1 max-w-md text-[11.5px] leading-relaxed text-slate-500">
+                    所有对话自动按 AI 工具、会话内容与创建日期留存，关闭悬浮窗不会丢失；开启底部「知识库 & MCP」后可直接查会议纪要、检索知识库或通过 MCP 修改项目配置。
+                  </p>
+                </div>
+              ) : (
+                messages.map((msg) =>
+                  msg.role === "user" ? (
+                    <div key={msg.id} className="flex justify-end">
+                      <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-indigo-600 px-3.5 py-2.5 text-xs leading-relaxed text-white shadow-sm">
+                        {msg.attachments && msg.attachments.length > 0 ? (
+                          <div className="mb-2 flex flex-wrap gap-1.5">
+                            {msg.attachments.map((att, idx) =>
+                              att.kind === "image" && att.previewUrl ? (
+                                <img
+                                  key={idx}
+                                  src={att.previewUrl}
+                                  alt={att.name}
+                                  className="h-14 w-16 rounded-lg border border-white/25 object-cover"
+                                />
+                              ) : (
+                                <span
+                                  key={idx}
+                                  className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[10.5px]"
+                                >
+                                  <FileText size={11} /> {att.name}
+                                </span>
+                              ),
+                            )}
+                          </div>
+                        ) : null}
+                        <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div key={msg.id} className="flex justify-start">
+                      <div className="w-full max-w-[92%] rounded-2xl rounded-tl-sm border border-slate-200/90 bg-slate-50/80 px-3.5 py-2.5 shadow-sm">
+                        <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+                          <span className="inline-flex items-center gap-1 font-medium text-indigo-600">
+                            <Sparkles size={11} />
+                            {msg.engineLabel ?? "AI"}
                           </span>
-                        ) : msg.status === "error" ? (
-                          <span className="text-rose-500">执行出错</span>
+                          {msg.status === "streaming" ? (
+                            <span className="inline-flex items-center gap-1 text-slate-400">
+                              <Loader2 size={11} className="animate-spin" /> 思考与输出中…
+                            </span>
+                          ) : msg.status === "error" ? (
+                            <span className="text-rose-500">执行出错</span>
+                          ) : null}
+                        </div>
+
+                        {msg.content ? (
+                          <div
+                            className={cn(
+                              "prose prose-xs max-w-none break-words text-xs leading-relaxed",
+                              msg.status === "error" ? "text-rose-700" : "text-slate-700",
+                            )}
+                          >
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                              {msg.content}
+                            </ReactMarkdown>
+                          </div>
+                        ) : (
+                          <p className="text-[11.5px] text-slate-500 break-words">
+                            {msg.statusText || "正在等待回复…"}
+                          </p>
+                        )}
+                        {msg.status === "streaming" && msg.content && msg.statusText ? (
+                          <p className="mt-1.5 text-[10.5px] text-slate-400 break-words">
+                            {msg.statusText}
+                          </p>
+                        ) : null}
+
+                        {/* 工具调用摘要 */}
+                        {msg.toolCallsLog && msg.toolCallsLog.length > 0 ? (
+                          <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-slate-200/60 pt-1.5">
+                            <Wrench size={10} className="text-slate-400" />
+                            {msg.toolCallsLog.map((tc, idx) => (
+                              <span
+                                key={`${tc.tool}-${idx}`}
+                                title={tc.summary}
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]",
+                                  tc.status === "error"
+                                    ? "bg-rose-50 text-rose-600"
+                                    : "bg-emerald-50 text-emerald-700",
+                                )}
+                              >
+                                {tc.tool}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {/* 关联任务快捷跳转 */}
+                        {msg.linkedTaskIds && msg.linkedTaskIds.length > 0 ? (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                            <span className="text-[10px] text-slate-400">关联任务：</span>
+                            {msg.linkedTaskIds.map((tid) => (
+                              <button
+                                key={tid}
+                                type="button"
+                                onClick={() => {
+                                  void api.focusMainWindow("tasks", tid, null);
+                                  void api.hideQuickCapture();
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 hover:bg-indigo-100"
+                              >
+                                {tid.slice(0, 8)} <ExternalLink size={9} />
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {msg.status === "done" && msg.content ? (
+                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyReply(msg)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                            >
+                              {copiedId === msg.id ? (
+                                <>
+                                  <Check size={11} className="text-emerald-600" /> 已复制
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={11} /> 复制回复
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleConvertReplyToTask(msg)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                            >
+                              <ListPlus size={11} /> 转存为待办
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveReplyToKnowledge(msg)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
+                            >
+                              <BookOpen size={11} /> 存入知识库
+                            </button>
+                          </div>
                         ) : null}
                       </div>
-
-                      {msg.content ? (
-                        <div
-                          className={cn(
-                            "prose prose-xs max-w-none break-words text-xs leading-relaxed",
-                            msg.status === "error" ? "text-rose-700" : "text-slate-700",
-                          )}
-                        >
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                            {msg.content}
-                          </ReactMarkdown>
-                        </div>
-                      ) : (
-                        <p className="text-[11.5px] text-slate-500 break-words">
-                          {msg.statusText || "正在等待回复…"}
-                        </p>
-                      )}
-                      {msg.status === "streaming" && msg.content && msg.statusText ? (
-                        <p className="mt-1.5 text-[10.5px] text-slate-400 break-words">
-                          {msg.statusText}
-                        </p>
-                      ) : null}
-
-                      {msg.status === "done" && msg.content ? (
-                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyReply(msg)}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
-                          >
-                            {copiedId === msg.id ? (
-                              <>
-                                <Check size={11} className="text-emerald-600" /> 已复制
-                              </>
-                            ) : (
-                              <>
-                                <Copy size={11} /> 复制回复
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleConvertReplyToTask(msg)}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
-                          >
-                            <ListPlus size={11} /> 转存为待办
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveReplyToKnowledge(msg)}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
-                          >
-                            <BookOpen size={11} /> 存入知识库
-                          </button>
-                        </div>
-                      ) : null}
                     </div>
-                  </div>
-                ),
-              )
-            )}
-            <div ref={chatEndRef} />
+                  ),
+                )
+              )}
+              <div ref={chatEndRef} />
+            </div>
           </div>
         ) : (
           <div className="flex-1 flex flex-col justify-center px-5 py-4 text-xs text-slate-500">
@@ -879,7 +1305,7 @@ export default function QuickCaptureApp() {
                 <button
                   type="button"
                   onClick={() => {
-                    void api.focusMainWindow("tasks", toast.taskId ?? null);
+                    void api.focusMainWindow("tasks", toast.taskId ?? null, null);
                     void api.hideQuickCapture();
                   }}
                   className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-emerald-700"
@@ -1092,7 +1518,27 @@ export default function QuickCaptureApp() {
             />
 
             <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1.5">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {panelMode === "chat" ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleWorkspaceMcp()}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition",
+                      enableWorkspaceMcp
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                        : "border-slate-200 bg-slate-50 text-slate-500 hover:border-slate-300",
+                    )}
+                    title={
+                      enableWorkspaceMcp
+                        ? "已开启：按需接入本地知识库、会议纪要与项目 MCP 工具"
+                        : "已关闭：纯模型对话，不检索本地知识库/会议纪要或调用 MCP"
+                    }
+                  >
+                    <Database size={11} />
+                    <span>知识库 &amp; MCP</span>
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => void pickLocalFiles()}

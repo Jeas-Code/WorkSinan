@@ -385,6 +385,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
         logging::append_app_log(&root, &format!("[startup] 初始化默认聊天群组失败: {e}"));
     }
     let _ = db::reset_interrupted_chat_messages(&conn);
+    let _ = db::reset_interrupted_quick_chat_messages(&conn);
     if let Ok(count) = db::reset_interrupted_tasks(&conn) {
         if count > 0 {
             logging::append_app_log(
@@ -626,6 +627,11 @@ pub fn run() {
             commands::system::focus_main_window,
             commands::system::quick_chat_ask,
             commands::system::quick_chat_abort,
+            commands::system::list_quick_chat_sessions,
+            commands::system::get_quick_chat_messages,
+            commands::system::create_quick_chat_session,
+            commands::system::update_quick_chat_session,
+            commands::system::delete_quick_chat_session,
             commands::system::get_tunnel_status,
             commands::system::start_cloudflare_tunnel,
             commands::system::stop_cloudflare_tunnel,

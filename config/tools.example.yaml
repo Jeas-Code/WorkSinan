@@ -68,7 +68,7 @@ tools:
     name: "Claude Code"
     mode: "cli"
     executable: "claude"
-    args_template: ["-p", "{prompt}", "--model", "deepseek-v4.1-flash", "--verbose", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data"]
+    args_template: ["-p", "{prompt}", "--verbose", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data"]
     context_file: "CLAUDE.md"
     usage_format: "json"
     usage_aggregate: "last"

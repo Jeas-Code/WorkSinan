@@ -7,6 +7,11 @@ import type {
   Bootstrap,
   KnowledgeQaResult,
   QuickCaptureConfig,
+  QuickChatLaunchResult,
+  QuickChatMessage,
+  QuickChatSession,
+  QuickChatSessionFilter,
+  QuickChatSessionPatch,
   TunnelStatus,
   UpdaterConfig,
   ChatGroup,
@@ -503,22 +508,63 @@ export const api = {
     invoke<QuickCaptureConfig>("save_quick_capture_config", { cfg }),
   toggleQuickCapture: () => invoke<boolean>("toggle_quick_capture"),
   hideQuickCapture: () => invoke<void>("hide_quick_capture"),
-  focusMainWindow: (tab?: string | null, taskId?: string | null) =>
+  focusMainWindow: (
+    tab?: string | null,
+    taskId?: string | null,
+    sessionId?: string | null,
+  ) =>
     invoke<void>("focus_main_window", {
       tab: tab ?? null,
       taskId: taskId ?? null,
+      sessionId: sessionId ?? null,
     }),
   quickChatAsk: (req: {
     requestId: string;
     prompt: string;
     toolKey?: string | null;
     employeeId?: string | null;
+    sessionId?: string | null;
+    enableWorkspaceMcp?: boolean;
     history?: Array<{ role: string; content: string }>;
     attachments?: AttachmentInput[];
     workDir?: string | null;
-  }) => invoke<void>("quick_chat_ask", { req }),
+  }) => invoke<QuickChatLaunchResult>("quick_chat_ask", { req }),
   quickChatAbort: (requestId: string) =>
     invoke<boolean>("quick_chat_abort", { requestId }),
+  listQuickChatSessions: (filter?: QuickChatSessionFilter) =>
+    invoke<QuickChatSession[]>("list_quick_chat_sessions", {
+      filter: filter ?? null,
+    }),
+  getQuickChatMessages: (sessionId: string, limit?: number) =>
+    invoke<QuickChatMessage[]>("get_quick_chat_messages", {
+      sessionId,
+      limit: limit ?? null,
+    }),
+  createQuickChatSession: (params: {
+    title?: string | null;
+    targetType?: "tool" | "employee";
+    toolKey?: string | null;
+    employeeId?: string | null;
+    engineLabel?: string | null;
+    workDir?: string | null;
+    enableWorkspaceMcp?: boolean;
+  }) =>
+    invoke<QuickChatSession>("create_quick_chat_session", {
+      title: params.title ?? null,
+      targetType: params.targetType ?? null,
+      toolKey: params.toolKey ?? null,
+      employeeId: params.employeeId ?? null,
+      engineLabel: params.engineLabel ?? null,
+      workDir: params.workDir ?? null,
+      enableWorkspaceMcp: params.enableWorkspaceMcp ?? true,
+    }),
+  updateQuickChatSession: (sessionId: string, patch: QuickChatSessionPatch) =>
+    invoke<QuickChatSession | null>("update_quick_chat_session", {
+      sessionId,
+      patch,
+    }),
+  deleteQuickChatSession: (sessionId: string) =>
+    invoke<boolean>("delete_quick_chat_session", { sessionId }),
 
   getTunnelStatus: () => invoke<TunnelStatus>("get_tunnel_status"),
   startCloudflareTunnel: () => invoke<TunnelStatus>("start_cloudflare_tunnel"),

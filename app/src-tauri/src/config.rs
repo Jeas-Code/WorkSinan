@@ -372,7 +372,8 @@ tools:
     mode: "cli"
     executable: "claude"
     # 非交互后台模式（-p）无法弹窗审批工具调用，默认跳过权限确认；如需收紧可换为 --allowedTools。
-    args_template: ["-p", "{{prompt}}", "--model", "deepseek-v4.1-flash", "--verbose", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data"]
+    # 默认沿用本机 Claude Code 自身模型配置；若接入第三方网关（如 CC Switch）需指定模型，可在此追加 "--model", "<模型名>"。
+    args_template: ["-p", "{{prompt}}", "--verbose", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data"]
     context_file: "CLAUDE.md"
     usage_format: "json"
     usage_aggregate: "last"

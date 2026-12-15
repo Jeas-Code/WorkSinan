@@ -72,6 +72,7 @@ tools:
     context_file: "CLAUDE.md"
     usage_format: "json"
     usage_aggregate: "last"
+    fallback_tools: ["codex_cli", "antigravity_cli"]
     quota:
       type: "token_billing"
       monthly_budget_usd: 100.0
@@ -86,6 +87,7 @@ tools:
     args_template: ["--model", "gemini-pro-orchestrator", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{output_dir}", "--add-dir", "{workspace_root}/data", "-p", "{prompt}"]
     context_file: "GEMINI.md"
     usage_format: "json"
+    fallback_tools: ["codex_cli", "claude_cli"]
     quota:
       type: "daily_limit"
       max_requests_per_day: 200

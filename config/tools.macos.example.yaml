@@ -67,6 +67,7 @@ tools:
     mcp_enabled: true
     usage_format: "json"
     usage_aggregate: "last"
+    fallback_tools: ["codex_cli", "antigravity_cli"]
     quota:
       type: "token_billing"
       monthly_budget_usd: 100.0
@@ -82,6 +83,7 @@ tools:
     context_file: "GEMINI.md"
     usage_format: "json"
     mcp_enabled: true
+    fallback_tools: ["codex_cli", "claude_cli"]
     quota:
       type: "daily_limit"
       max_requests_per_day: 200

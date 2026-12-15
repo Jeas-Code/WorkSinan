@@ -1,14 +1,13 @@
-#[cfg(target_os = "macos")]
 use std::fs;
 #[cfg(not(target_os = "windows"))]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-#[cfg(not(target_os = "windows"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Stdio;
+
+use serde_json::json;
 
 use tokio::process::Command as TokioCommand;
 
@@ -372,6 +371,178 @@ pub(crate) fn normalize_cli_args(tool_executable: &str, args: &[String]) -> Vec<
         if !has_skip_git_check {
             out.insert(1, "--skip-git-repo-check".to_string());
         }
+    }
+    out
+}
+
+pub(crate) fn is_claude_cli(tool_executable: &str) -> bool {
+    executable_stem(tool_executable) == "claude"
+}
+
+/// 为 Claude Code CLI 自动生成并挂载本地 HTTP MCP 配置文件（`--mcp-config`），
+/// 确保群聊、悬浮助手等非交互调用也能直接访问 WorkSinan MCP 工具。
+pub(crate) fn mount_claude_mcp_config(
+    executable: &str,
+    mut args: Vec<String>,
+    stage_dir: &Path,
+    mcp_endpoint: &str,
+    enable_workspace_mcp: bool,
+) -> (Vec<String>, Option<PathBuf>) {
+    if !enable_workspace_mcp || mcp_endpoint.trim().is_empty() || !is_claude_cli(executable) {
+        return (args, None);
+    }
+    let already_configured = args
+        .iter()
+        .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config="));
+    if already_configured {
+        return (args, None);
+    }
+    let mcp_cfg_path = stage_dir.join("mcp_config.json");
+    let payload = json!({
+        "mcpServers": {
+            "worksinan": {
+                "type": "http",
+                "url": mcp_endpoint.trim()
+            }
+        }
+    });
+    if let Ok(content) = serde_json::to_string_pretty(&payload) {
+        if fs::write(&mcp_cfg_path, content).is_ok() {
+            args.push("--mcp-config".to_string());
+            args.push(mcp_cfg_path.to_string_lossy().to_string());
+            return (args, Some(mcp_cfg_path));
+        }
+    }
+    (args, None)
+}
+
+/// 可自动自愈或跨工具降级的运行期 CLI 故障类型（区别于具体业务任务逻辑失败）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliRuntimeFailure {
+    ModelNotFound { failed_model: Option<String> },
+    ProviderOrAuth,
+}
+
+fn extract_failed_model_name(text: &str) -> Option<String> {
+    // 形式 1: `There's an issue with the selected model (gpt-6.1-terra[1m]).`
+    if let Some(pos) = text.to_ascii_lowercase().find("selected model (") {
+        let rest = &text[pos + "selected model (".len()..];
+        if let Some(end) = rest.find(')') {
+            let model = rest[..end].trim();
+            if !model.is_empty() && model.len() <= 128 {
+                return Some(model.to_string());
+            }
+        }
+    }
+    // 形式 2: `[claude-code:unrecognized_model] {"model":"gpt-6.1-terra[1m]",...}`
+    if let Some(pos) = text.find("\"model\":\"") {
+        let rest = &text[pos + "\"model\":\"".len()..];
+        if let Some(end) = rest.find('"') {
+            let model = rest[..end].trim();
+            if !model.is_empty() && model.len() <= 128 {
+                return Some(model.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 识别 CLI 输出中的「模型不存在 / 服务商鉴权或限流 / 无头权限受阻」等可自愈故障。
+pub(crate) fn classify_cli_runtime_failure(
+    stdout_lines: &[String],
+    stderr_lines: &[String],
+) -> Option<CliRuntimeFailure> {
+    let mut combined = String::new();
+    for line in stderr_lines.iter().chain(stdout_lines.iter()) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            combined.push_str(trimmed);
+            combined.push('\n');
+        }
+    }
+    if combined.is_empty() {
+        return None;
+    }
+    let lower = combined.to_ascii_lowercase();
+    let is_model_err = lower.contains("unrecognized_model")
+        || lower.contains("model_not_found")
+        || lower.contains("there's an issue with the selected model")
+        || lower.contains("invalid model")
+        || lower.contains("model does not exist")
+        || lower.contains("model unavailable")
+        || (lower.contains("api_error_status\":404") && lower.contains("model"));
+    if is_model_err {
+        return Some(CliRuntimeFailure::ModelNotFound {
+            failed_model: extract_failed_model_name(&combined),
+        });
+    }
+    let is_provider_err = lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+        || lower.contains("authentication_error")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid x-api-key")
+        || lower.contains("credit balance is too low")
+        || lower.contains("insufficient_quota")
+        || lower.contains("quota exceeded")
+        || lower.contains("rate limit")
+        || lower.contains("429 too many requests")
+        || lower.contains("selected model is at capacity")
+        || lower.contains("overloaded_error")
+        || lower.contains("no output produced");
+    if is_provider_err {
+        return Some(CliRuntimeFailure::ProviderOrAuth);
+    }
+    None
+}
+
+/// Claude Code 模型不可用（如 CC Switch / settings.json 中残留 `gpt-6.1-terra[1m]` 或失效模型名）时的
+/// 自动自愈候选模型列表：
+/// 1. 若原模型带 `[1m]` 等上下文后缀，先去掉后缀重试（兼容不支持 `[1m]` 别名的网关）；
+/// 2. 回退到 Claude Code 内置别名 `sonnet`（官方账号走最新 Sonnet，CC Switch 网关走 `ANTHROPIC_DEFAULT_SONNET_MODEL`）。
+pub(crate) fn claude_model_retry_candidates(failed_model: Option<&str>) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let failed_norm = failed_model.map(|m| m.trim().to_ascii_lowercase());
+    if let Some(raw) = failed_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bracket) = raw.find('[') {
+            let stripped = raw[..bracket].trim();
+            if !stripped.is_empty()
+                && failed_norm.as_deref() != Some(stripped.to_ascii_lowercase().as_str())
+            {
+                candidates.push(stripped.to_string());
+            }
+        }
+    }
+    if failed_norm.as_deref() != Some("sonnet")
+        && !candidates.iter().any(|c| c.eq_ignore_ascii_case("sonnet"))
+    {
+        candidates.push("sonnet".to_string());
+    }
+    candidates
+}
+
+/// 覆写或追加 CLI 的 `--model` 参数（用于模型自愈重试）。
+pub(crate) fn apply_cli_model_override(args: &[String], model: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut i = 0usize;
+    let mut replaced = false;
+    while i < args.len() {
+        if args[i] == "--model" {
+            out.push("--model".to_string());
+            out.push(model.to_string());
+            replaced = true;
+            i += if i + 1 < args.len() { 2 } else { 1 };
+        } else if args[i].starts_with("--model=") {
+            out.push(format!("--model={model}"));
+            replaced = true;
+            i += 1;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if !replaced {
+        out.push("--model".to_string());
+        out.push(model.to_string());
     }
     out
 }
@@ -780,5 +951,138 @@ mod tests {
         // 找不到的命令原样返回，由系统在启动时报错，解析阶段不做兜底猜测
         let missing = "worksinan-definitely-missing-tool";
         assert_eq!(super::resolve_executable(missing), missing);
+    }
+
+    #[test]
+    fn classifies_cli_runtime_failures_for_model_and_provider_errors() {
+        let claude_terra_stdout = vec![
+            r#"{"type":"result","is_error":true,"api_error_status":404,"result":"There's an issue with the selected model (gpt-6.1-terra[1m]). It may not exist or you may not have access to it. Run --model to pick a different model."}"#
+                .to_string(),
+        ];
+        let claude_terra_stderr = vec![
+            r#"[claude-code:unrecognized_model] {"model":"gpt-6.1-terra[1m]","query_source":"sdk"}"#
+                .to_string(),
+        ];
+        assert_eq!(
+            super::classify_cli_runtime_failure(&claude_terra_stdout, &claude_terra_stderr),
+            Some(super::CliRuntimeFailure::ModelNotFound {
+                failed_model: Some("gpt-6.1-terra[1m]".to_string())
+            })
+        );
+
+        let claude_ds_stderr = vec![
+            r#"[claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash","query_source":"sdk"}"#
+                .to_string(),
+        ];
+        assert_eq!(
+            super::classify_cli_runtime_failure(&[], &claude_ds_stderr),
+            Some(super::CliRuntimeFailure::ModelNotFound {
+                failed_model: Some("deepseek-v4.1-flash".to_string())
+            })
+        );
+
+        let auth_stdout = vec![
+            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}"#
+                .to_string(),
+        ];
+        assert_eq!(
+            super::classify_cli_runtime_failure(&auth_stdout, &[]),
+            Some(super::CliRuntimeFailure::ProviderOrAuth)
+        );
+
+        let capacity_stdout = vec![
+            r#"{"type":"error","message":"Reconnecting... 1/2 (Selected model is at capacity.)"}"#
+                .to_string(),
+        ];
+        assert_eq!(
+            super::classify_cli_runtime_failure(&capacity_stdout, &[]),
+            Some(super::CliRuntimeFailure::ProviderOrAuth)
+        );
+
+        let normal_err = vec!["cargo test failed: 1 test failed".to_string()];
+        assert_eq!(super::classify_cli_runtime_failure(&normal_err, &[]), None);
+    }
+
+    #[test]
+    fn builds_claude_model_retry_candidates_and_overrides_model_arg() {
+        assert_eq!(
+            super::claude_model_retry_candidates(Some("gpt-6.1-terra[1m]")),
+            vec!["gpt-6.1-terra".to_string(), "sonnet".to_string()]
+        );
+        assert_eq!(
+            super::claude_model_retry_candidates(Some("deepseek-v4.1-flash")),
+            vec!["sonnet".to_string()]
+        );
+        assert!(super::claude_model_retry_candidates(Some("sonnet")).is_empty());
+        assert_eq!(
+            super::claude_model_retry_candidates(None),
+            vec!["sonnet".to_string()]
+        );
+
+        let base = vec!["-p".to_string(), "hello".to_string()];
+        assert_eq!(
+            super::apply_cli_model_override(&base, "sonnet"),
+            vec![
+                "-p".to_string(),
+                "hello".to_string(),
+                "--model".to_string(),
+                "sonnet".to_string()
+            ]
+        );
+        let with_model = vec![
+            "-p".to_string(),
+            "hello".to_string(),
+            "--model".to_string(),
+            "gpt-6.1-terra[1m]".to_string(),
+        ];
+        assert_eq!(
+            super::apply_cli_model_override(&with_model, "sonnet"),
+            vec![
+                "-p".to_string(),
+                "hello".to_string(),
+                "--model".to_string(),
+                "sonnet".to_string()
+            ]
+        );
+        let with_eq = vec!["-p".to_string(), "--model=bad".to_string()];
+        assert_eq!(
+            super::apply_cli_model_override(&with_eq, "sonnet"),
+            vec!["-p".to_string(), "--model=sonnet".to_string()]
+        );
+    }
+
+    #[test]
+    fn mount_claude_mcp_config_only_mounts_for_claude_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (args, mounted) = super::mount_claude_mcp_config(
+            "/usr/local/bin/claude",
+            vec!["-p".to_string(), "hi".to_string()],
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            true,
+        );
+        let cfg_path = mounted.expect("Claude Code 应自动挂载 mcp_config.json");
+        assert!(cfg_path.exists());
+        assert!(args.iter().any(|a| a == "--mcp-config"));
+
+        let (already_args, already_mounted) = super::mount_claude_mcp_config(
+            "claude",
+            args.clone(),
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            true,
+        );
+        assert!(already_mounted.is_none());
+        assert_eq!(already_args, args);
+
+        let (codex_args, codex_mounted) = super::mount_claude_mcp_config(
+            "codex",
+            vec!["exec".to_string()],
+            dir.path(),
+            "http://127.0.0.1:18765/mcp",
+            true,
+        );
+        assert!(codex_mounted.is_none());
+        assert_eq!(codex_args, vec!["exec".to_string()]);
     }
 }

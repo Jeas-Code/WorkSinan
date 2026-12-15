@@ -40,7 +40,11 @@ pub(crate) use context::{
 };
 pub(crate) use desktop::{build_desktop_command, perform_auto_paste};
 use desktop::{launch_desktop, release_desktop_slot, DesktopLaunchCtx};
-pub(crate) use process::{build_cli_command, stop_child_process, terminate_process_tree};
+pub(crate) use process::{
+    apply_cli_model_override, build_cli_command, classify_cli_runtime_failure,
+    claude_model_retry_candidates, is_claude_cli, mount_claude_mcp_config, stop_child_process,
+    terminate_process_tree, CliRuntimeFailure,
+};
 use usage::{estimate_progress, parse_progress, publish_progress};
 
 /// 后端向前端/系统推送事件的抽象，便于桌面端与命令行自检共用同一套执行器

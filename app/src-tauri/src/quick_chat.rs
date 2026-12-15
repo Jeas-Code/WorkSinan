@@ -983,50 +983,50 @@ const QUICK_CHAT_CLI_MAX_TIMEOUT_SECS: u64 = 600;
 const QUICK_CHAT_CLI_IDLE_TIMEOUT_SECS: u64 = 120;
 const QUICK_CHAT_CLI_TERMINAL_GRACE_SECS: u64 = 5;
 
-fn is_claude_cli_executable(executable: &str) -> bool {
-    Path::new(executable.trim())
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|stem| stem.eq_ignore_ascii_case("claude"))
-        .unwrap_or(false)
-}
-
 fn augment_quick_chat_mcp_args(
     executable: &str,
-    mut args: Vec<String>,
+    args: Vec<String>,
     stage_dir: &Path,
     mcp_endpoint: &str,
     enable_workspace_mcp: bool,
 ) -> (Vec<String>, Option<PathBuf>) {
-    if !enable_workspace_mcp
-        || mcp_endpoint.trim().is_empty()
-        || !is_claude_cli_executable(executable)
-    {
-        return (args, None);
-    }
-    let already_configured = args
+    process::mount_claude_mcp_config(
+        executable,
+        args,
+        stage_dir,
+        mcp_endpoint,
+        enable_workspace_mcp,
+    )
+}
+
+fn quick_chat_fallback_cli_tools(
+    tools: &HashMap<String, ToolDef>,
+    primary_tool: &ToolDef,
+    tried: &HashSet<String>,
+) -> Vec<(String, ToolDef)> {
+    let mut out: Vec<(String, ToolDef)> = Vec::new();
+    let mut seen: HashSet<String> = tried.clone();
+    let candidate_keys: Vec<String> = primary_tool
+        .fallback_tools
         .iter()
-        .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config="));
-    if already_configured {
-        return (args, None);
-    }
-    let mcp_cfg_path = stage_dir.join("mcp_config.json");
-    let payload = json!({
-        "mcpServers": {
-            "worksinan": {
-                "type": "http",
-                "url": mcp_endpoint.trim()
+        .cloned()
+        .chain(config::ordered_tool_keys(tools))
+        .collect();
+    for key in candidate_keys {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(tool) = tools.get(&key) else {
+            continue;
+        };
+        if tool.mode.eq_ignore_ascii_case("cli") {
+            out.push((key, tool.clone()));
+            if out.len() >= 2 {
+                break;
             }
         }
-    });
-    if let Ok(content) = serde_json::to_string_pretty(&payload) {
-        if fs::write(&mcp_cfg_path, content).is_ok() {
-            args.push("--mcp-config".to_string());
-            args.push(mcp_cfg_path.to_string_lossy().to_string());
-            return (args, Some(mcp_cfg_path));
-        }
     }
-    (args, None)
+    out
 }
 
 fn format_cli_timeout_message(
@@ -1088,99 +1088,47 @@ fn build_cli_error_detail(stdout_lines: &[String], stderr_lines: &[String]) -> O
     }
 }
 
+struct QuickCliAttemptOutcome {
+    exit_code: i32,
+    stdout_lines: Vec<String>,
+    stderr_lines: Vec<String>,
+    aborted: bool,
+    timeout_reason: Option<String>,
+    spawn_error: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_cli_quick_chat(
-    app: AppHandle,
-    db_handle: Arc<Mutex<Connection>>,
-    workspace_root: PathBuf,
-    mcp_endpoint: String,
-    auto_context_limit: usize,
-    stage_dir: PathBuf,
-    tool: ToolDef,
-    req: QuickChatRequest,
-    session_id: String,
-    assistant_message_id: String,
+async fn execute_quick_cli_attempt(
+    app: &AppHandle,
+    stage_dir: &Path,
+    effective_work_dir: &Path,
+    reply_path: &Path,
+    log_path: &Path,
+    mcp_endpoint: &str,
     enable_workspace_mcp: bool,
-    history: Vec<QuickChatHistoryItem>,
-    files: Vec<SavedQuickFile>,
-    employee: Option<DigitalEmployee>,
-    engine_label: String,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) {
-    let eff_dir_str = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref());
-    let ws_ctx_block = if enable_workspace_mcp {
-        db_handle.lock().ok().map(|conn| {
-            build_workspace_context_block(
-                &conn,
-                &workspace_root,
-                &mcp_endpoint,
-                &req.prompt,
-                eff_dir_str,
-                auto_context_limit,
-            )
-        })
-    } else {
-        None
-    };
-
-    let prompt_text = build_combined_prompt(
-        &req.prompt,
-        &history,
-        &files,
-        employee.as_ref(),
-        req.work_dir.as_deref(),
-        ws_ctx_block.as_deref(),
-    );
-    let reply_path = stage_dir.join("reply.md");
-    let log_path = stage_dir.join("run.log");
-    let ctx_path = stage_dir.join(context::context_file_name(&tool));
-    let _ = fs::write(&ctx_path, &prompt_text);
-
-    let effective_work_dir = eff_dir_str
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| stage_dir.clone());
-
-    let vars = context::TemplateVars {
-        prompt: prompt_text,
-        context_file: ctx_path.to_string_lossy().to_string(),
-        output_dir: stage_dir.to_string_lossy().to_string(),
-        workspace_root: workspace_root.to_string_lossy().to_string(),
-        task_id: req.request_id.clone(),
-        title: "快捷对话".to_string(),
-        work_dir: effective_work_dir.to_string_lossy().to_string(),
-    };
-
-    let raw_args: Vec<String> = tool
-        .args_template
-        .iter()
-        .map(|arg| context::substitute(arg, &vars))
-        .collect();
-    let image_paths: Vec<PathBuf> = files
-        .iter()
-        .filter(|f| f.is_image)
-        .map(|f| f.abs_path.clone())
-        .collect();
-    let args_with_images = runner::augment_cli_args_with_image_paths(
-        &tool.executable,
-        raw_args,
-        &workspace_root,
-        &image_paths,
-    );
+    tool: &ToolDef,
+    args_with_images: Vec<String>,
+    request_id: &str,
+    session_id: &str,
+    assistant_message_id: &str,
+    engine_label: &str,
+    attempt_tag: &str,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> QuickCliAttemptOutcome {
     let (args, mounted_mcp_cfg) = augment_quick_chat_mcp_args(
         &tool.executable,
         args_with_images,
-        &stage_dir,
-        &mcp_endpoint,
+        stage_dir,
+        mcp_endpoint,
         enable_workspace_mcp,
     );
 
     let total_timeout_secs = resolve_quick_chat_cli_timeout_secs(tool.timeout_seconds);
     let idle_timeout_secs = QUICK_CHAT_CLI_IDLE_TIMEOUT_SECS.min(total_timeout_secs);
     runner::append_log(
-        &log_path,
+        log_path,
         &format!(
-            "========== {} | 快捷对话 | 工具: {} ({}) | 工作目录: {} | MCP上下文: {} | 超时: {}s (静默 {}s) ==========",
+            "========== {} | 快捷对话 ({attempt_tag}) | 工具: {} ({}) | 工作目录: {} | MCP上下文: {} | 超时: {}s (静默 {}s) ==========",
             db::now_string(),
             tool.name,
             tool.executable,
@@ -1192,29 +1140,16 @@ async fn run_cli_quick_chat(
     );
     if let Some(ref cfg_path) = mounted_mcp_cfg {
         runner::append_log(
-            &log_path,
+            log_path,
             &format!(
-                "[WorkSinan] 已自动挂载本地 MCP 配置: {} -> {}",
-                cfg_path.display(),
-                mcp_endpoint
+                "[WorkSinan] 已自动挂载本地 MCP 配置: {} -> {mcp_endpoint}",
+                cfg_path.display()
             ),
         );
     }
 
-    emit_event(
-        &app,
-        &req.request_id,
-        &session_id,
-        &assistant_message_id,
-        "status",
-        format!("已启动 {}，正在初始化会话…", tool.name),
-        Some(&engine_label),
-        None,
-        None,
-    );
-
-    let mut cmd = process::build_cli_command(&tool, &args);
-    cmd.current_dir(&effective_work_dir)
+    let mut cmd = process::build_cli_command(tool, &args);
+    cmd.current_dir(effective_work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1222,25 +1157,21 @@ async fn run_cli_quick_chat(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            runner::append_log(&log_path, &format!("[WorkSinan] 启动失败: {e}"));
-            persist_assistant_outcome(
-                &db_handle,
-                &app,
-                &req.request_id,
-                &session_id,
-                &assistant_message_id,
-                "error",
-                format!("启动 {} 失败: {e}", tool.name),
-                &engine_label,
-                Vec::new(),
-                Vec::new(),
-            );
-            return;
+            let err_msg = format!("启动 {} 失败: {e}", tool.name);
+            runner::append_log(log_path, &format!("[WorkSinan] {err_msg}"));
+            return QuickCliAttemptOutcome {
+                exit_code: -1,
+                stdout_lines: Vec::new(),
+                stderr_lines: vec![err_msg.clone()],
+                aborted: false,
+                timeout_reason: None,
+                spawn_error: Some(err_msg),
+            };
         }
     };
 
     let pid = child.id().unwrap_or(0);
-    runner::append_log(&log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
+    runner::append_log(log_path, &format!("[WorkSinan] 子进程 PID: {pid}"));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -1251,12 +1182,12 @@ async fn run_cli_quick_chat(
 
     let out_buf = stdout_lines.clone();
     let app_out = app.clone();
-    let req_id_out = req.request_id.clone();
-    let sess_id_out = session_id.clone();
-    let msg_id_out = assistant_message_id.clone();
-    let label_out = engine_label.clone();
-    let reply_path_out = reply_path.clone();
-    let log_path_out = log_path.clone();
+    let req_id_out = request_id.to_string();
+    let sess_id_out = session_id.to_string();
+    let msg_id_out = assistant_message_id.to_string();
+    let label_out = engine_label.to_string();
+    let reply_path_out = reply_path.to_path_buf();
+    let log_path_out = log_path.to_path_buf();
     let activity_out = last_activity.clone();
     let out_task = tokio::spawn(async move {
         if let Some(pipe) = stdout {
@@ -1312,11 +1243,11 @@ async fn run_cli_quick_chat(
 
     let err_buf = stderr_lines.clone();
     let app_err = app.clone();
-    let req_id_err = req.request_id.clone();
-    let sess_id_err = session_id.clone();
-    let msg_id_err = assistant_message_id.clone();
-    let label_err = engine_label.clone();
-    let log_path_err = log_path.clone();
+    let req_id_err = request_id.to_string();
+    let sess_id_err = session_id.to_string();
+    let msg_id_err = assistant_message_id.to_string();
+    let label_err = engine_label.to_string();
+    let log_path_err = log_path.to_path_buf();
     let activity_err = last_activity.clone();
     let err_task = tokio::spawn(async move {
         if let Some(pipe) = stderr {
@@ -1354,97 +1285,105 @@ async fn run_cli_quick_chat(
     let started = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut aborted = false;
+    let mut aborted = *cancel_rx.borrow();
     let mut timeout_reason: Option<String> = None;
     let mut exit_code: i32 = -1;
     let mut terminal_open = true;
 
-    loop {
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                aborted = true;
-                runner::append_log(&log_path, "[WorkSinan] 收到停止生成指令，正在回收子进程组…");
-                if pid > 0 {
-                    exit_code = process::stop_child_process(&mut child, pid).await;
-                } else {
-                    let _ = child.kill().await;
-                }
-                break;
-            }
-            status = child.wait() => {
-                exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-                break;
-            }
-            res = terminal_rx.changed(), if terminal_open => {
-                if res.is_ok() && *terminal_rx.borrow() {
-                    runner::append_log(
-                        &log_path,
-                        &format!("[WorkSinan] 检测到 CLI 终态事件，最多等待 {}s 优雅退出…", QUICK_CHAT_CLI_TERMINAL_GRACE_SECS),
-                    );
-                    let grace = tokio::time::sleep(Duration::from_secs(QUICK_CHAT_CLI_TERMINAL_GRACE_SECS));
-                    tokio::pin!(grace);
-                    tokio::select! {
-                        _ = cancel_rx.changed() => {
-                            aborted = true;
-                            if pid > 0 {
-                                exit_code = process::stop_child_process(&mut child, pid).await;
-                            } else {
-                                let _ = child.kill().await;
-                            }
-                        }
-                        status = child.wait() => {
-                            exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-                        }
-                        _ = &mut grace => {
-                            runner::append_log(
-                                &log_path,
-                                "[WorkSinan] 子进程在终态事件后仍未退出（常见于 MCP 子进程未释放），已强制回收进程组",
-                            );
-                            if pid > 0 {
-                                let _ = process::stop_child_process(&mut child, pid).await;
-                            } else {
-                                let _ = child.kill().await;
-                            }
-                            let has_cli_error = stdout_lines
-                                .lock()
-                                .ok()
-                                .and_then(|g| crate::chat_orchestrator::extract_cli_error_opt(&g))
-                                .is_some();
-                            exit_code = if has_cli_error { 1 } else { 0 };
-                        }
-                    }
-                    break;
-                } else if res.is_err() {
-                    terminal_open = false;
-                }
-            }
-            _ = ticker.tick() => {
-                let total_elapsed = started.elapsed().as_secs();
-                let idle_elapsed = last_activity
-                    .lock()
-                    .map(|ts| ts.elapsed().as_secs())
-                    .unwrap_or(total_elapsed);
-                if total_elapsed >= total_timeout_secs {
-                    let reason = format!("{} 执行超过 {total_timeout_secs} 秒未完成，已自动超时中止", tool.name);
-                    runner::append_log(&log_path, &format!("[WorkSinan] {reason}"));
+    if aborted {
+        if pid > 0 {
+            exit_code = process::stop_child_process(&mut child, pid).await;
+        } else {
+            let _ = child.kill().await;
+        }
+    } else {
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    aborted = true;
+                    runner::append_log(log_path, "[WorkSinan] 收到停止生成指令，正在回收子进程组…");
                     if pid > 0 {
-                        let _ = process::stop_child_process(&mut child, pid).await;
+                        exit_code = process::stop_child_process(&mut child, pid).await;
                     } else {
                         let _ = child.kill().await;
                     }
-                    timeout_reason = Some(reason);
                     break;
                 }
-                if idle_elapsed >= idle_timeout_secs {
-                    let reason = format!("{} 连续 {idle_timeout_secs} 秒无输出（可能处于网络重试、鉴权阻塞或卡死），已自动超时中止", tool.name);
-                    runner::append_log(&log_path, &format!("[WorkSinan] {reason}"));
-                    if pid > 0 {
-                        let _ = process::stop_child_process(&mut child, pid).await;
-                    } else {
-                        let _ = child.kill().await;
-                    }
-                    timeout_reason = Some(reason);
+                status = child.wait() => {
+                    exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
                     break;
+                }
+                res = terminal_rx.changed(), if terminal_open => {
+                    if res.is_ok() && *terminal_rx.borrow() {
+                        runner::append_log(
+                            log_path,
+                            &format!("[WorkSinan] 检测到 CLI 终态事件，最多等待 {}s 优雅退出…", QUICK_CHAT_CLI_TERMINAL_GRACE_SECS),
+                        );
+                        let grace = tokio::time::sleep(Duration::from_secs(QUICK_CHAT_CLI_TERMINAL_GRACE_SECS));
+                        tokio::pin!(grace);
+                        tokio::select! {
+                            _ = cancel_rx.changed() => {
+                                aborted = true;
+                                if pid > 0 {
+                                    exit_code = process::stop_child_process(&mut child, pid).await;
+                                } else {
+                                    let _ = child.kill().await;
+                                }
+                            }
+                            status = child.wait() => {
+                                exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                            }
+                            _ = &mut grace => {
+                                runner::append_log(
+                                    log_path,
+                                    "[WorkSinan] 子进程在终态事件后仍未退出（常见于 MCP 子进程未释放），已强制回收进程组",
+                                );
+                                if pid > 0 {
+                                    let _ = process::stop_child_process(&mut child, pid).await;
+                                } else {
+                                    let _ = child.kill().await;
+                                }
+                                let has_cli_error = stdout_lines
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| crate::chat_orchestrator::extract_cli_error_opt(&g))
+                                    .is_some();
+                                exit_code = if has_cli_error { 1 } else { 0 };
+                            }
+                        }
+                        break;
+                    } else if res.is_err() {
+                        terminal_open = false;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let total_elapsed = started.elapsed().as_secs();
+                    let idle_elapsed = last_activity
+                        .lock()
+                        .map(|ts| ts.elapsed().as_secs())
+                        .unwrap_or(total_elapsed);
+                    if total_elapsed >= total_timeout_secs {
+                        let reason = format!("{} 执行超过 {total_timeout_secs} 秒未完成，已自动超时中止", tool.name);
+                        runner::append_log(log_path, &format!("[WorkSinan] {reason}"));
+                        if pid > 0 {
+                            let _ = process::stop_child_process(&mut child, pid).await;
+                        } else {
+                            let _ = child.kill().await;
+                        }
+                        timeout_reason = Some(reason);
+                        break;
+                    }
+                    if idle_elapsed >= idle_timeout_secs {
+                        let reason = format!("{} 连续 {idle_timeout_secs} 秒无输出（可能处于网络重试、鉴权阻塞或卡死），已自动超时中止", tool.name);
+                        runner::append_log(log_path, &format!("[WorkSinan] {reason}"));
+                        if pid > 0 {
+                            let _ = process::stop_child_process(&mut child, pid).await;
+                        } else {
+                            let _ = child.kill().await;
+                        }
+                        timeout_reason = Some(reason);
+                        break;
+                    }
                 }
             }
         }
@@ -1454,15 +1393,321 @@ async fn run_cli_quick_chat(
     let _ = tokio::time::timeout(Duration::from_secs(2), err_task).await;
 
     runner::append_log(
-        &log_path,
+        log_path,
         &format!(
-            "[WorkSinan] 快捷对话结束：exit_code={exit_code}, aborted={aborted}, timed_out={}, elapsed={}s",
+            "[WorkSinan] 快捷对话结束 ({attempt_tag})：exit_code={exit_code}, aborted={aborted}, timed_out={}, elapsed={}s",
             timeout_reason.is_some(),
             started.elapsed().as_secs()
         ),
     );
 
-    if aborted {
+    let out_snapshot = stdout_lines.lock().map(|g| g.clone()).unwrap_or_default();
+    let err_snapshot = stderr_lines.lock().map(|g| g.clone()).unwrap_or_default();
+
+    QuickCliAttemptOutcome {
+        exit_code,
+        stdout_lines: out_snapshot,
+        stderr_lines: err_snapshot,
+        aborted,
+        timeout_reason,
+        spawn_error: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cli_quick_chat(
+    app: AppHandle,
+    db_handle: Arc<Mutex<Connection>>,
+    workspace_root: PathBuf,
+    mcp_endpoint: String,
+    auto_context_limit: usize,
+    stage_dir: PathBuf,
+    tool_key: String,
+    tool: ToolDef,
+    all_tools: HashMap<String, ToolDef>,
+    req: QuickChatRequest,
+    session_id: String,
+    assistant_message_id: String,
+    enable_workspace_mcp: bool,
+    history: Vec<QuickChatHistoryItem>,
+    files: Vec<SavedQuickFile>,
+    employee: Option<DigitalEmployee>,
+    engine_label: String,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let eff_dir_str = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref());
+    let ws_ctx_block = if enable_workspace_mcp {
+        db_handle.lock().ok().map(|conn| {
+            build_workspace_context_block(
+                &conn,
+                &workspace_root,
+                &mcp_endpoint,
+                &req.prompt,
+                eff_dir_str,
+                auto_context_limit,
+            )
+        })
+    } else {
+        None
+    };
+
+    let prompt_text = build_combined_prompt(
+        &req.prompt,
+        &history,
+        &files,
+        employee.as_ref(),
+        req.work_dir.as_deref(),
+        ws_ctx_block.as_deref(),
+    );
+    let reply_path = stage_dir.join("reply.md");
+    let log_path = stage_dir.join("run.log");
+    let effective_work_dir = eff_dir_str
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| stage_dir.clone());
+    let image_paths: Vec<PathBuf> = files
+        .iter()
+        .filter(|f| f.is_image)
+        .map(|f| f.abs_path.clone())
+        .collect();
+
+    let build_args_for = |td: &ToolDef| -> Vec<String> {
+        let ctx_path = stage_dir.join(context::context_file_name(td));
+        let _ = fs::write(&ctx_path, &prompt_text);
+        let vars = context::TemplateVars {
+            prompt: prompt_text.clone(),
+            context_file: ctx_path.to_string_lossy().to_string(),
+            output_dir: stage_dir.to_string_lossy().to_string(),
+            workspace_root: workspace_root.to_string_lossy().to_string(),
+            task_id: req.request_id.clone(),
+            title: "快捷对话".to_string(),
+            work_dir: effective_work_dir.to_string_lossy().to_string(),
+        };
+        let raw_args: Vec<String> = td
+            .args_template
+            .iter()
+            .map(|arg| context::substitute(arg, &vars))
+            .collect();
+        runner::augment_cli_args_with_image_paths(
+            &td.executable,
+            raw_args,
+            &workspace_root,
+            &image_paths,
+        )
+    };
+
+    emit_event(
+        &app,
+        &req.request_id,
+        &session_id,
+        &assistant_message_id,
+        "status",
+        format!("已启动 {}，正在初始化会话…", tool.name),
+        Some(&engine_label),
+        None,
+        None,
+    );
+
+    let primary_args = build_args_for(&tool);
+    let mut attempt = execute_quick_cli_attempt(
+        &app,
+        &stage_dir,
+        &effective_work_dir,
+        &reply_path,
+        &log_path,
+        &mcp_endpoint,
+        enable_workspace_mcp,
+        &tool,
+        primary_args.clone(),
+        &req.request_id,
+        &session_id,
+        &assistant_message_id,
+        &engine_label,
+        "主引擎",
+        &mut cancel_rx,
+    )
+    .await;
+
+    let mut active_tool = tool.clone();
+    let mut active_label = engine_label.clone();
+    let mut recovery_logs: Vec<ChatToolCallLog> = Vec::new();
+    let mut tried_tools: HashSet<String> = HashSet::from([tool_key.clone()]);
+
+    let is_attempt_success = |a: &QuickCliAttemptOutcome| -> bool {
+        a.spawn_error.is_none()
+            && !a.aborted
+            && a.timeout_reason.is_none()
+            && a.exit_code == 0
+            && crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &a.stdout_lines)
+                .is_some()
+    };
+
+    // 1. Claude Code 模型配置异常自愈（先去 [1m] 后缀，再回退内置 sonnet 别名）
+    if !attempt.aborted
+        && attempt.timeout_reason.is_none()
+        && attempt.spawn_error.is_none()
+        && !is_attempt_success(&attempt)
+    {
+        if let Some(process::CliRuntimeFailure::ModelNotFound { failed_model }) =
+            process::classify_cli_runtime_failure(&attempt.stdout_lines, &attempt.stderr_lines)
+        {
+            if process::is_claude_cli(&tool.executable) {
+                let candidates = process::claude_model_retry_candidates(failed_model.as_deref());
+                if !candidates.is_empty() {
+                    recovery_logs.push(ChatToolCallLog {
+                        tool: tool.name.clone(),
+                        summary: format!(
+                            "模型配置异常（{}），触发自动自愈",
+                            failed_model.as_deref().unwrap_or("unrecognized_model")
+                        ),
+                        status: "error".to_string(),
+                    });
+                    for candidate in candidates {
+                        let _ = fs::remove_file(&reply_path);
+                        let notice = format!(
+                            "检测到 {} 模型配置异常，自动以 --model {candidate} 重试…",
+                            tool.name
+                        );
+                        runner::append_log(&log_path, &format!("[WorkSinan] {notice}"));
+                        emit_event(
+                            &app,
+                            &req.request_id,
+                            &session_id,
+                            &assistant_message_id,
+                            "status",
+                            notice,
+                            Some(&active_label),
+                            None,
+                            None,
+                        );
+                        let retry_args =
+                            process::apply_cli_model_override(&primary_args, &candidate);
+                        let retry = execute_quick_cli_attempt(
+                            &app,
+                            &stage_dir,
+                            &effective_work_dir,
+                            &reply_path,
+                            &log_path,
+                            &mcp_endpoint,
+                            enable_workspace_mcp,
+                            &tool,
+                            retry_args,
+                            &req.request_id,
+                            &session_id,
+                            &assistant_message_id,
+                            &active_label,
+                            &format!("模型自愈:{candidate}"),
+                            &mut cancel_rx,
+                        )
+                        .await;
+                        if retry.aborted || retry.timeout_reason.is_some() {
+                            attempt = retry;
+                            break;
+                        }
+                        if is_attempt_success(&retry) {
+                            recovery_logs.push(ChatToolCallLog {
+                                tool: format!("{} ({candidate})", tool.name),
+                                summary: "自动自愈成功".to_string(),
+                                status: "ok".to_string(),
+                            });
+                            attempt = retry;
+                            break;
+                        }
+                        recovery_logs.push(ChatToolCallLog {
+                            tool: format!("{} ({candidate})", tool.name),
+                            summary: format!("自愈重试未通过（退出码 {}）", retry.exit_code),
+                            status: "error".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 模型/鉴权/限流/启动异常时自动切换备用 CLI 引擎接管
+    if !attempt.aborted && attempt.timeout_reason.is_none() && !is_attempt_success(&attempt) {
+        let recoverable = attempt.spawn_error.is_some()
+            || process::classify_cli_runtime_failure(&attempt.stdout_lines, &attempt.stderr_lines)
+                .is_some();
+        if recoverable {
+            let fallbacks = quick_chat_fallback_cli_tools(&all_tools, &tool, &tried_tools);
+            if !fallbacks.is_empty() && recovery_logs.is_empty() {
+                recovery_logs.push(ChatToolCallLog {
+                    tool: tool.name.clone(),
+                    summary: format!("主引擎异常（退出码 {}），触发自动切换", attempt.exit_code),
+                    status: "error".to_string(),
+                });
+            }
+            for (fb_key, fb_tool) in fallbacks {
+                tried_tools.insert(fb_key.clone());
+                let _ = fs::remove_file(&reply_path);
+                let notice = format!(
+                    "{} 调用异常，自动切换 {} 继续执行…",
+                    tool.name, fb_tool.name
+                );
+                runner::append_log(&log_path, &format!("[WorkSinan] {notice}"));
+                emit_event(
+                    &app,
+                    &req.request_id,
+                    &session_id,
+                    &assistant_message_id,
+                    "status",
+                    notice,
+                    Some(&active_label),
+                    None,
+                    None,
+                );
+                let fb_args = build_args_for(&fb_tool);
+                let fb_label = if employee.is_some() {
+                    engine_label.clone()
+                } else {
+                    format!("{}（已自动切换）", fb_tool.name)
+                };
+                let fb_attempt = execute_quick_cli_attempt(
+                    &app,
+                    &stage_dir,
+                    &effective_work_dir,
+                    &reply_path,
+                    &log_path,
+                    &mcp_endpoint,
+                    enable_workspace_mcp,
+                    &fb_tool,
+                    fb_args,
+                    &req.request_id,
+                    &session_id,
+                    &assistant_message_id,
+                    &fb_label,
+                    &format!("自动降级:{fb_key}"),
+                    &mut cancel_rx,
+                )
+                .await;
+                if fb_attempt.aborted || fb_attempt.timeout_reason.is_some() {
+                    attempt = fb_attempt;
+                    active_tool = fb_tool;
+                    active_label = fb_label;
+                    break;
+                }
+                if is_attempt_success(&fb_attempt) {
+                    recovery_logs.push(ChatToolCallLog {
+                        tool: fb_tool.name.clone(),
+                        summary: "备用引擎接管成功".to_string(),
+                        status: "ok".to_string(),
+                    });
+                    attempt = fb_attempt;
+                    active_tool = fb_tool;
+                    active_label = fb_label;
+                    break;
+                }
+                recovery_logs.push(ChatToolCallLog {
+                    tool: fb_tool.name,
+                    summary: format!("备用引擎执行失败（退出码 {}）", fb_attempt.exit_code),
+                    status: "error".to_string(),
+                });
+            }
+        }
+    }
+
+    if attempt.aborted {
         persist_assistant_outcome(
             &db_handle,
             &app,
@@ -1471,20 +1716,18 @@ async fn run_cli_quick_chat(
             &assistant_message_id,
             "aborted",
             "已停止当前回复".to_string(),
-            &engine_label,
-            Vec::new(),
+            &active_label,
+            recovery_logs,
             Vec::new(),
         );
         return;
     }
 
-    let out_snapshot = stdout_lines.lock().map(|g| g.clone()).unwrap_or_default();
-    let err_snapshot = stderr_lines.lock().map(|g| g.clone()).unwrap_or_default();
-    let err_detail = build_cli_error_detail(&out_snapshot, &err_snapshot);
+    let err_detail = build_cli_error_detail(&attempt.stdout_lines, &attempt.stderr_lines);
 
-    if let Some(reason) = timeout_reason {
+    if let Some(reason) = attempt.timeout_reason {
         let partial_reply =
-            crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &out_snapshot);
+            crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &attempt.stdout_lines);
         let msg = format_cli_timeout_message(
             &reason,
             partial_reply.as_deref(),
@@ -1499,21 +1742,53 @@ async fn run_cli_quick_chat(
             &assistant_message_id,
             "error",
             msg,
-            &engine_label,
-            Vec::new(),
+            &active_label,
+            recovery_logs,
             Vec::new(),
         );
         return;
     }
 
+    if let Some(spawn_err) = attempt.spawn_error {
+        persist_assistant_outcome(
+            &db_handle,
+            &app,
+            &req.request_id,
+            &session_id,
+            &assistant_message_id,
+            "error",
+            spawn_err,
+            &active_label,
+            recovery_logs,
+            Vec::new(),
+        );
+        return;
+    }
+
+    let model_hint = match process::classify_cli_runtime_failure(
+        &attempt.stdout_lines,
+        &attempt.stderr_lines,
+    ) {
+        Some(process::CliRuntimeFailure::ModelNotFound { failed_model }) => {
+            let model_label = failed_model
+                .as_deref()
+                .map(|m| format!("（`{m}`）"))
+                .unwrap_or_default();
+            format!(
+                "\n> 排查建议：当前 CLI 选用的模型{model_label}不存在或无访问权限，请检查本机 `~/.claude/settings.json`（或 CC Switch 当前供应商配置），或在「系统设置 → tools.yaml」中显式指定可用 `--model`。"
+            )
+        }
+        _ => String::new(),
+    };
+
     if let Some(final_reply) =
-        crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &out_snapshot)
+        crate::chat_orchestrator::extract_cli_reply_opt(&reply_path, &attempt.stdout_lines)
     {
         let linked_tasks = db_handle
             .lock()
             .map(|conn| crate::chat_orchestrator::extract_existing_task_ids(&final_reply, &conn))
             .unwrap_or_default();
-        if exit_code == 0 {
+        if attempt.exit_code == 0 {
             persist_assistant_outcome(
                 &db_handle,
                 &app,
@@ -1522,20 +1797,22 @@ async fn run_cli_quick_chat(
                 &assistant_message_id,
                 "done",
                 final_reply,
-                &engine_label,
-                Vec::new(),
+                &active_label,
+                recovery_logs,
                 linked_tasks,
             );
         } else {
             let suffix = match err_detail {
                 Some(detail) => format!(
-                    "\n\n> {} 退出码异常（{exit_code}）：\n{detail}\n> 运行日志：`{}`",
-                    tool.name,
+                    "\n\n> {} 退出码异常（{}）：\n{detail}\n> 运行日志：`{}`{model_hint}",
+                    active_tool.name,
+                    attempt.exit_code,
                     log_path.display()
                 ),
                 None => format!(
-                    "\n\n> {} 退出码异常（{exit_code}），运行日志：`{}`",
-                    tool.name,
+                    "\n\n> {} 退出码异常（{}），运行日志：`{}`{model_hint}",
+                    active_tool.name,
+                    attempt.exit_code,
                     log_path.display()
                 ),
             };
@@ -1547,8 +1824,8 @@ async fn run_cli_quick_chat(
                 &assistant_message_id,
                 "error",
                 format!("{final_reply}{suffix}"),
-                &engine_label,
-                Vec::new(),
+                &active_label,
+                recovery_logs,
                 linked_tasks,
             );
         }
@@ -1561,15 +1838,15 @@ async fn run_cli_quick_chat(
             &assistant_message_id,
             "error",
             format!(
-                "{} 执行结束但未返回正文：\n\n```text\n{detail}\n```\n\n> 完整运行日志：`{}`",
-                tool.name,
+                "{} 执行结束但未返回正文：\n\n```text\n{detail}\n```\n\n> 完整运行日志：`{}`{model_hint}",
+                active_tool.name,
                 log_path.display()
             ),
-            &engine_label,
-            Vec::new(),
+            &active_label,
+            recovery_logs,
             Vec::new(),
         );
-    } else if exit_code != 0 {
+    } else if attempt.exit_code != 0 {
         persist_assistant_outcome(
             &db_handle,
             &app,
@@ -1578,12 +1855,13 @@ async fn run_cli_quick_chat(
             &assistant_message_id,
             "error",
             format!(
-                "{} 执行失败（退出码 {exit_code}），未输出内容\n\n> 完整运行日志：`{}`",
-                tool.name,
+                "{} 执行失败（退出码 {}），未输出内容\n\n> 完整运行日志：`{}`{model_hint}",
+                active_tool.name,
+                attempt.exit_code,
                 log_path.display()
             ),
-            &engine_label,
-            Vec::new(),
+            &active_label,
+            recovery_logs,
             Vec::new(),
         );
     } else {
@@ -1595,8 +1873,8 @@ async fn run_cli_quick_chat(
             &assistant_message_id,
             "done",
             "（执行完成，未输出正文内容）".to_string(),
-            &engine_label,
-            Vec::new(),
+            &active_label,
+            recovery_logs,
             Vec::new(),
         );
     }
@@ -2042,7 +2320,8 @@ pub fn launch_quick_chat(
                 }
             });
         }
-        QuickChatTarget::Tool(_, tool) if tool.mode.eq_ignore_ascii_case("cli") => {
+        QuickChatTarget::Tool(tool_key, tool) if tool.mode.eq_ignore_ascii_case("cli") => {
+            let all_tools = bundle.tools.tools.clone();
             tauri::async_runtime::spawn(async move {
                 run_cli_quick_chat(
                     app,
@@ -2051,7 +2330,9 @@ pub fn launch_quick_chat(
                     mcp_endpoint,
                     auto_context_limit,
                     stage_dir,
+                    tool_key,
                     *tool,
+                    all_tools,
                     req,
                     session_id,
                     assistant_message_id,

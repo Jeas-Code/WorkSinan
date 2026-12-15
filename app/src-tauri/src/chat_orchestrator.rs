@@ -428,6 +428,45 @@ fn resolve_cli_tool(
     Err("当前没有可用的 CLI 模式 AI 工具，请先检查 tools.yaml 配置与额度".to_string())
 }
 
+/// 收集主 CLI 工具运行期异常时的备用 CLI 工具列表：
+/// 优先使用该工具配置的 `fallback_tools`，再补充 `tools.yaml` 中其余可用且未超额的 CLI 工具（最多 2 个）。
+fn fallback_cli_tools(
+    conn: &Connection,
+    bundle: &ConfigBundle,
+    primary_tool: &ToolDef,
+    tried: &HashSet<String>,
+) -> Vec<(String, ToolDef)> {
+    let mut out: Vec<(String, ToolDef)> = Vec::new();
+    let mut seen: HashSet<String> = tried.clone();
+    let candidate_keys: Vec<String> = primary_tool
+        .fallback_tools
+        .iter()
+        .cloned()
+        .chain(config::ordered_tool_keys(&bundle.tools.tools))
+        .collect();
+    for key in candidate_keys {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(tool) = bundle.tools.tools.get(&key) else {
+            continue;
+        };
+        if tool.mode != "cli" {
+            continue;
+        }
+        if db::evaluate_quota(conn, &key, tool)
+            .map(|q| q.level != "exceeded")
+            .unwrap_or(false)
+        {
+            out.push((key, tool.clone()));
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn extract_cli_reply_opt(
     reply_path: &Path,
     raw_stdout_lines: &[String],
@@ -665,6 +704,18 @@ fn finalize_cli_chat_reply(
     };
 
     if !stderr_excerpt.is_empty() {
+        let model_hint = match runner::classify_cli_runtime_failure(stdout_lines, stderr_lines) {
+            Some(runner::CliRuntimeFailure::ModelNotFound { failed_model }) => {
+                let model_label = failed_model
+                    .as_deref()
+                    .map(|m| format!("（`{m}`）"))
+                    .unwrap_or_default();
+                format!(
+                    "\n> 排查建议：当前 CLI 选用的模型{model_label}不存在或无访问权限，请检查本机 `~/.claude/settings.json`（或 CC Switch 当前供应商配置），或在「系统设置 → tools.yaml」中显式指定可用 `--model`。"
+                )
+            }
+            _ => String::new(),
+        };
         let footer = if exit_code == 0 {
             "> 执行未产生正文输出（常见原因：无头模式工具/MCP 权限受限），请检查工具配置或查看运行日志排查。"
                 .to_string()
@@ -673,7 +724,7 @@ fn finalize_cli_chat_reply(
         };
         return (
             format!(
-                "执行未输出正文内容，CLI 错误输出：\n\n```text\n{stderr_excerpt}\n```\n\n{footer}"
+                "执行未输出正文内容，CLI 错误输出：\n\n```text\n{stderr_excerpt}\n```\n\n{footer}{model_hint}"
             ),
             "failed",
         );
@@ -3081,6 +3132,259 @@ async fn run_cloud_llm_reply(
     ))
 }
 
+const CHAT_CLI_TERMINAL_GRACE_SECS: u64 = 5;
+
+struct ChatCliAttemptOutcome {
+    exit_code: i32,
+    stdout_lines: Vec<String>,
+    stderr_lines: Vec<String>,
+    aborted: bool,
+    timed_out: bool,
+    timeout_seconds: u64,
+    spawn_error: Option<String>,
+    elapsed_secs: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_chat_cli_attempt(
+    ctx: &RelayContext,
+    employee: &DigitalEmployee,
+    reply_id: &str,
+    running_key: &str,
+    cancel: &Arc<tokio::sync::watch::Sender<bool>>,
+    relay_cancel: &Arc<RelayCancel>,
+    bundle: &ConfigBundle,
+    tool_key: &str,
+    tool: &ToolDef,
+    raw_args: Vec<String>,
+    run_dir: &Path,
+    out_dir: &Path,
+    mcp_url: &str,
+    log_path: &Path,
+    attempt_tag: &str,
+) -> ChatCliAttemptOutcome {
+    let is_cancelled =
+        || runner::is_aborted(&ctx.running, running_key) || relay_cancel.is_cancelled();
+    let timeout_seconds = tool
+        .timeout_seconds
+        .unwrap_or(bundle.tools.scheduler.default_timeout_seconds);
+    let (args, mounted_mcp_cfg) =
+        runner::mount_claude_mcp_config(&tool.executable, raw_args, out_dir, mcp_url, true);
+
+    runner::append_log(
+        log_path,
+        &format!(
+            "========== {} | 群聊员工: {} (@{}) | 工具: {} ({attempt_tag}) ==========",
+            db::now_string(),
+            employee.name,
+            employee.handle,
+            tool_key
+        ),
+    );
+    if let Some(ref cfg_path) = mounted_mcp_cfg {
+        runner::append_log(
+            log_path,
+            &format!(
+                "[WorkSinan] 已自动挂载本地 MCP 配置: {} -> {mcp_url}",
+                cfg_path.display()
+            ),
+        );
+    }
+
+    let mut cmd = runner::build_cli_command(tool, &args);
+    cmd.current_dir(run_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let err_msg = format!("启动 {} 子进程失败: {e}", tool.name);
+            runner::append_log(log_path, &format!("[WorkSinan] {err_msg}"));
+            return ChatCliAttemptOutcome {
+                exit_code: -1,
+                stdout_lines: Vec::new(),
+                stderr_lines: vec![err_msg.clone()],
+                aborted: false,
+                timed_out: false,
+                timeout_seconds,
+                spawn_error: Some(err_msg),
+                elapsed_secs: 0,
+            };
+        }
+    };
+
+    let pid = child.id().unwrap_or(0);
+    if let Ok(mut map) = ctx.running.lock() {
+        if let Some(proc) = map.get_mut(running_key) {
+            proc.pid = pid;
+            proc.tool_key = tool_key.to_string();
+        }
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<(bool, String)>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send((false, line)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send((true, line)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let usage_parser = runner::parser_for_mode(tool.usage_format.as_deref());
+    let usage_aggregate = tool
+        .usage_aggregate
+        .clone()
+        .unwrap_or_else(|| "last".to_string());
+    let mut cumulative = runner::Usage::default();
+    let mut incremental = runner::Usage::default();
+    let mut usage_source = "unavailable";
+
+    let started = Instant::now();
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut timed_out = false;
+    let mut aborted_in_loop = is_cancelled();
+    let mut terminal_seen_at: Option<Instant> = None;
+    let mut force_reclaimed_after_terminal = false;
+    let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
+
+    if !aborted_in_loop {
+        loop {
+            tokio::select! {
+                item = rx.recv() => {
+                    let Some((is_err, line)) = item else { break };
+                    let log_line = if is_err {
+                        stderr_lines.push(line.clone());
+                        format!("[stderr] {line}")
+                    } else {
+                        if terminal_seen_at.is_none() && is_cli_terminal_json_line(&line) {
+                            terminal_seen_at = Some(Instant::now());
+                        }
+                        stdout_lines.push(line.clone());
+                        line.clone()
+                    };
+                    runner::append_log(log_path, &log_line);
+                    if let Some(parsed) = usage_parser.parse_line(&log_line) {
+                        if !parsed.cumulative.is_empty() {
+                            cumulative.merge(parsed.cumulative);
+                        }
+                        if !parsed.incremental.is_empty() {
+                            incremental.add(parsed.incremental);
+                        }
+                        usage_source = parsed.source;
+                    }
+                    if let Some(chunk) = format_cli_stream_chunk(&line, is_err) {
+                        emit_progress_chunk(&ctx.app, &ctx.group.id, reply_id, &chunk);
+                    }
+                }
+                _ = runner::wait_cancel(cancel) => {
+                    aborted_in_loop = true;
+                    break;
+                }
+                _ = relay_cancel.wait() => {
+                    aborted_in_loop = true;
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if is_cancelled() {
+                        aborted_in_loop = true;
+                        break;
+                    }
+                    if let Some(seen_at) = terminal_seen_at {
+                        if seen_at.elapsed().as_secs() >= CHAT_CLI_TERMINAL_GRACE_SECS {
+                            runner::append_log(
+                                log_path,
+                                "[WorkSinan] 子进程在终态事件后仍未退出（常见于 MCP 子进程未释放），已强制回收进程组",
+                            );
+                            force_reclaimed_after_terminal = true;
+                            break;
+                        }
+                    }
+                    if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let exit_code = if aborted_in_loop || timed_out || is_cancelled() {
+        runner::stop_child_process(&mut child, pid).await
+    } else if force_reclaimed_after_terminal {
+        let _ = runner::stop_child_process(&mut child, pid).await;
+        if extract_cli_error_opt(&stdout_lines).is_some() {
+            1
+        } else {
+            0
+        }
+    } else {
+        child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1)
+    };
+
+    let aborted = aborted_in_loop || is_cancelled();
+
+    let usage = if usage_aggregate == "sum" {
+        if !incremental.is_empty() {
+            incremental
+        } else {
+            cumulative
+        }
+    } else if !cumulative.is_empty() {
+        cumulative
+    } else {
+        incremental
+    };
+    let final_usage_source = if usage.is_empty() {
+        "unavailable"
+    } else {
+        usage_source
+    };
+
+    if let Ok(conn) = ctx.db.lock() {
+        let _ = db::add_quota_log(
+            &conn,
+            tool_key,
+            None,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cost_usd,
+            1,
+            final_usage_source,
+        );
+    }
+
+    ChatCliAttemptOutcome {
+        exit_code,
+        stdout_lines,
+        stderr_lines,
+        aborted,
+        timed_out,
+        timeout_seconds,
+        spawn_error: None,
+        elapsed_secs: started.elapsed().as_secs(),
+    }
+}
+
 async fn run_cli_agent_reply(
     ctx: &RelayContext,
     employee: &DigitalEmployee,
@@ -3154,7 +3458,7 @@ async fn run_cli_agent_reply(
         ));
     }
 
-    let (tool_key, tool, context_md) = {
+    let (primary_tool_key, primary_tool, context_md) = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let (tk, td) = resolve_cli_tool(&conn, &bundle, employee)?;
         let history_limit = ctx.group.context_message_limit.clamp(1, 100);
@@ -3204,24 +3508,27 @@ async fn run_cli_agent_reply(
         title: format!("群聊回复-{}", employee.name),
         work_dir: run_dir.to_string_lossy().to_string(),
     };
-    let base_args: Vec<String> = tool
-        .args_template
-        .iter()
-        .map(|a| runner::substitute(a, &vars))
-        .collect();
-    let args = runner::augment_cli_args(
-        &tool.executable,
-        base_args,
-        &workspace_root,
-        &ctx.user_message.attachments,
-    );
+
+    let build_args_for = |td: &ToolDef| -> Vec<String> {
+        let base_args: Vec<String> = td
+            .args_template
+            .iter()
+            .map(|a| runner::substitute(a, &vars))
+            .collect();
+        runner::augment_cli_args(
+            &td.executable,
+            base_args,
+            &workspace_root,
+            &ctx.user_message.attachments,
+        )
+    };
 
     if is_cancelled() {
         return Ok((
             "本次回复已被手动中止。".to_string(),
             Vec::new(),
             vec![ChatToolCallLog {
-                tool: tool.name,
+                tool: primary_tool.name,
                 summary: "用户手动中止".to_string(),
                 status: "cancelled".to_string(),
             }],
@@ -3229,215 +3536,293 @@ async fn run_cli_agent_reply(
         ));
     }
 
-    runner::append_log(
-        &log_path,
-        &format!(
-            "========== {} | 群聊员工: {} (@{}) | 工具: {} ==========",
-            db::now_string(),
-            employee.name,
-            employee.handle,
-            tool_key
-        ),
-    );
     emit_progress_chunk(
         &ctx.app,
         &ctx.group.id,
         reply_id,
         &ChatProgressChunk {
-            line: format!("已启动 {}，准备读取群聊上下文…", tool.name),
+            line: format!("已启动 {}，准备读取群聊上下文…", primary_tool.name),
             phase: "init",
             kind: "status",
             status: "done",
             step_id: Some("cli:init".to_string()),
-            detail: Some(format!("执行引擎：{}", tool.name)),
+            detail: Some(format!("执行引擎：{}", primary_tool.name)),
             progress: Some(12),
         },
     );
 
-    let mut cmd = runner::build_cli_command(&tool, &args);
-    cmd.current_dir(&run_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let primary_args = build_args_for(&primary_tool);
+    let mut attempt = execute_chat_cli_attempt(
+        ctx,
+        employee,
+        reply_id,
+        &running_key,
+        &cancel,
+        relay_cancel,
+        &bundle,
+        &primary_tool_key,
+        &primary_tool,
+        primary_args.clone(),
+        &run_dir,
+        &out_dir,
+        &mcp_url,
+        &log_path,
+        "主引擎",
+    )
+    .await;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动数字员工 CLI 子进程失败: {e}"))?;
-    let pid = child.id().unwrap_or(0);
-    if let Ok(mut map) = ctx.running.lock() {
-        if let Some(proc) = map.get_mut(&running_key) {
-            proc.pid = pid;
-            proc.tool_key = tool_key.clone();
-        }
-    }
+    let mut active_tool = primary_tool.clone();
+    let mut attempt_logs: Vec<ChatToolCallLog> = Vec::new();
+    let mut tried_tools: HashSet<String> = HashSet::from([primary_tool_key.clone()]);
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<(bool, String)>();
-    if let Some(stdout) = child.stdout.take() {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send((false, line)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send((true, line)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    drop(tx);
-
-    let timeout_seconds = tool
-        .timeout_seconds
-        .unwrap_or(bundle.tools.scheduler.default_timeout_seconds);
-    let usage_parser = runner::parser_for_mode(tool.usage_format.as_deref());
-    let usage_aggregate = tool
-        .usage_aggregate
-        .clone()
-        .unwrap_or_else(|| "last".to_string());
-    let mut cumulative = runner::Usage::default();
-    let mut incremental = runner::Usage::default();
-    let mut usage_source = "unavailable";
-
-    let started = Instant::now();
-    let mut ticker = tokio::time::interval(Duration::from_secs(2));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut timed_out = false;
-    let mut aborted_in_loop = is_cancelled();
-    let mut stdout_lines: Vec<String> = Vec::new();
-    let mut stderr_lines: Vec<String> = Vec::new();
-
-    if !aborted_in_loop {
-        loop {
-            tokio::select! {
-                item = rx.recv() => {
-                    let Some((is_err, line)) = item else { break };
-                    let log_line = if is_err {
-                        stderr_lines.push(line.clone());
-                        format!("[stderr] {line}")
-                    } else {
-                        stdout_lines.push(line.clone());
-                        line.clone()
-                    };
-                    runner::append_log(&log_path, &log_line);
-                    if let Some(parsed) = usage_parser.parse_line(&log_line) {
-                        if !parsed.cumulative.is_empty() {
-                            cumulative.merge(parsed.cumulative);
-                        }
-                        if !parsed.incremental.is_empty() {
-                            incremental.add(parsed.incremental);
-                        }
-                        usage_source = parsed.source;
-                    }
-                    if let Some(chunk) = format_cli_stream_chunk(&line, is_err) {
-                        emit_progress_chunk(&ctx.app, &ctx.group.id, reply_id, &chunk);
-                    }
-                }
-                _ = runner::wait_cancel(&cancel) => {
-                    aborted_in_loop = true;
-                    break;
-                }
-                _ = relay_cancel.wait() => {
-                    aborted_in_loop = true;
-                    break;
-                }
-                _ = ticker.tick() => {
-                    // 兜底检查中止标志，避免极少数竞态下错过即时唤醒
-                    if is_cancelled() {
-                        aborted_in_loop = true;
-                        break;
-                    }
-                    if timeout_seconds > 0 && started.elapsed().as_secs() >= timeout_seconds {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let exit_code = if aborted_in_loop || timed_out || is_cancelled() {
-        runner::stop_child_process(&mut child, pid).await
-    } else {
-        child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1)
-    };
-
-    let aborted = aborted_in_loop || is_cancelled();
-
-    let usage = if usage_aggregate == "sum" {
-        if !incremental.is_empty() {
-            incremental
-        } else {
-            cumulative
-        }
-    } else if !cumulative.is_empty() {
-        cumulative
-    } else {
-        incremental
-    };
-    let final_usage_source = if usage.is_empty() {
-        "unavailable"
-    } else {
-        usage_source
-    };
-
-    if let Ok(conn) = ctx.db.lock() {
-        let _ = db::add_quota_log(
-            &conn,
-            &tool_key,
-            None,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cost_usd,
-            1,
-            final_usage_source,
-        );
-    }
-
-    if aborted {
+    if attempt.aborted {
         return Ok((
             "本次回复已被手动中止。".to_string(),
             Vec::new(),
             vec![ChatToolCallLog {
-                tool: tool.name,
+                tool: active_tool.name,
                 summary: "用户手动中止".to_string(),
                 status: "cancelled".to_string(),
             }],
             "cancelled".to_string(),
         ));
     }
-
-    if timed_out {
-        return Err(format!("执行超过 {timeout_seconds} 秒触发超时熔断"));
+    if attempt.timed_out {
+        return Err(format!(
+            "执行超过 {} 秒触发超时熔断",
+            attempt.timeout_seconds
+        ));
     }
 
-    let (final_text, status) =
-        finalize_cli_chat_reply(&reply_path, &stdout_lines, &stderr_lines, exit_code);
+    let (mut final_text, mut status) = if let Some(ref spawn_err) = attempt.spawn_error {
+        (spawn_err.clone(), "failed")
+    } else {
+        finalize_cli_chat_reply(
+            &reply_path,
+            &attempt.stdout_lines,
+            &attempt.stderr_lines,
+            attempt.exit_code,
+        )
+    };
+
+    // 1. 若 Claude Code 报模型不可用（如本机 settings.json / CC Switch 残留失效模型或 [1m] 后缀），先做同工具模型自愈
+    if status != "done" && attempt.spawn_error.is_none() {
+        if let Some(runner::CliRuntimeFailure::ModelNotFound { failed_model }) =
+            runner::classify_cli_runtime_failure(&attempt.stdout_lines, &attempt.stderr_lines)
+        {
+            if runner::is_claude_cli(&primary_tool.executable) {
+                let candidates = runner::claude_model_retry_candidates(failed_model.as_deref());
+                if !candidates.is_empty() {
+                    attempt_logs.push(ChatToolCallLog {
+                        tool: primary_tool.name.clone(),
+                        summary: format!(
+                            "模型配置异常（{}），触发自动自愈",
+                            failed_model.as_deref().unwrap_or("unrecognized_model")
+                        ),
+                        status: "error".to_string(),
+                    });
+                    for candidate in candidates {
+                        let _ = fs::remove_file(&reply_path);
+                        let notice = format!(
+                            "检测到 {} 模型配置异常，自动以 --model {candidate} 重试…",
+                            primary_tool.name
+                        );
+                        runner::append_log(&log_path, &format!("[WorkSinan] {notice}"));
+                        emit_progress_chunk(
+                            &ctx.app,
+                            &ctx.group.id,
+                            reply_id,
+                            &ChatProgressChunk {
+                                line: notice,
+                                phase: "init",
+                                kind: "status",
+                                status: "running",
+                                step_id: Some(format!("cli:heal:{candidate}")),
+                                detail: None,
+                                progress: Some(18),
+                            },
+                        );
+                        let retry_args =
+                            runner::apply_cli_model_override(&primary_args, &candidate);
+                        let retry = execute_chat_cli_attempt(
+                            ctx,
+                            employee,
+                            reply_id,
+                            &running_key,
+                            &cancel,
+                            relay_cancel,
+                            &bundle,
+                            &primary_tool_key,
+                            &primary_tool,
+                            retry_args,
+                            &run_dir,
+                            &out_dir,
+                            &mcp_url,
+                            &log_path,
+                            &format!("模型自愈:{candidate}"),
+                        )
+                        .await;
+                        if retry.aborted {
+                            return Ok((
+                                "本次回复已被手动中止。".to_string(),
+                                Vec::new(),
+                                vec![ChatToolCallLog {
+                                    tool: primary_tool.name,
+                                    summary: "用户手动中止".to_string(),
+                                    status: "cancelled".to_string(),
+                                }],
+                                "cancelled".to_string(),
+                            ));
+                        }
+                        if retry.timed_out {
+                            return Err(format!(
+                                "执行超过 {} 秒触发超时熔断",
+                                retry.timeout_seconds
+                            ));
+                        }
+                        let (retry_text, retry_status) = finalize_cli_chat_reply(
+                            &reply_path,
+                            &retry.stdout_lines,
+                            &retry.stderr_lines,
+                            retry.exit_code,
+                        );
+                        if retry_status == "done" {
+                            attempt = retry;
+                            final_text = retry_text;
+                            status = retry_status;
+                            break;
+                        }
+                        attempt_logs.push(ChatToolCallLog {
+                            tool: format!("{} ({candidate})", primary_tool.name),
+                            summary: format!("自愈重试未通过（退出码 {}）", retry.exit_code),
+                            status: "error".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 若仍因模型/鉴权/限流/启动故障失败，自动按 fallback_tools 与其他健康 CLI 顺序跨引擎降级接管
+    if status != "done" {
+        let recoverable = attempt.spawn_error.is_some()
+            || runner::classify_cli_runtime_failure(&attempt.stdout_lines, &attempt.stderr_lines)
+                .is_some();
+        if recoverable {
+            let fallbacks = ctx
+                .db
+                .lock()
+                .map(|conn| fallback_cli_tools(&conn, &bundle, &primary_tool, &tried_tools))
+                .unwrap_or_default();
+            if !fallbacks.is_empty() && attempt_logs.is_empty() {
+                attempt_logs.push(ChatToolCallLog {
+                    tool: primary_tool.name.clone(),
+                    summary: format!("主引擎异常（退出码 {}），触发自动切换", attempt.exit_code),
+                    status: "error".to_string(),
+                });
+            }
+            for (fb_key, fb_tool) in fallbacks {
+                tried_tools.insert(fb_key.clone());
+                let _ = fs::remove_file(&reply_path);
+                let notice = format!(
+                    "{} 调用异常，自动切换备用工具 {} 继续执行…",
+                    primary_tool.name, fb_tool.name
+                );
+                runner::append_log(&log_path, &format!("[WorkSinan] {notice}"));
+                emit_progress_chunk(
+                    &ctx.app,
+                    &ctx.group.id,
+                    reply_id,
+                    &ChatProgressChunk {
+                        line: notice,
+                        phase: "init",
+                        kind: "status",
+                        status: "running",
+                        step_id: Some(format!("cli:fallback:{fb_key}")),
+                        detail: Some(format!("备用引擎：{}", fb_tool.name)),
+                        progress: Some(22),
+                    },
+                );
+                let fb_args = build_args_for(&fb_tool);
+                let fb_attempt = execute_chat_cli_attempt(
+                    ctx,
+                    employee,
+                    reply_id,
+                    &running_key,
+                    &cancel,
+                    relay_cancel,
+                    &bundle,
+                    &fb_key,
+                    &fb_tool,
+                    fb_args,
+                    &run_dir,
+                    &out_dir,
+                    &mcp_url,
+                    &log_path,
+                    &format!("自动降级:{fb_key}"),
+                )
+                .await;
+                if fb_attempt.aborted {
+                    return Ok((
+                        "本次回复已被手动中止。".to_string(),
+                        Vec::new(),
+                        vec![ChatToolCallLog {
+                            tool: fb_tool.name,
+                            summary: "用户手动中止".to_string(),
+                            status: "cancelled".to_string(),
+                        }],
+                        "cancelled".to_string(),
+                    ));
+                }
+                if fb_attempt.timed_out {
+                    return Err(format!(
+                        "备用工具 {} 执行超过 {} 秒触发超时熔断",
+                        fb_tool.name, fb_attempt.timeout_seconds
+                    ));
+                }
+                let (fb_text, fb_status) = if let Some(ref spawn_err) = fb_attempt.spawn_error {
+                    (spawn_err.clone(), "failed")
+                } else {
+                    finalize_cli_chat_reply(
+                        &reply_path,
+                        &fb_attempt.stdout_lines,
+                        &fb_attempt.stderr_lines,
+                        fb_attempt.exit_code,
+                    )
+                };
+                if fb_status == "done" {
+                    attempt = fb_attempt;
+                    active_tool = fb_tool;
+                    final_text = fb_text;
+                    status = fb_status;
+                    break;
+                }
+                attempt_logs.push(ChatToolCallLog {
+                    tool: fb_tool.name,
+                    summary: format!("备用工具执行失败（退出码 {}）", fb_attempt.exit_code),
+                    status: "error".to_string(),
+                });
+            }
+        }
+    }
+
     let linked_tasks = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         extract_existing_task_ids(&final_text, &conn)
     };
 
-    let logs = vec![ChatToolCallLog {
-        tool: tool.name,
+    attempt_logs.push(ChatToolCallLog {
+        tool: active_tool.name,
         summary: format!(
-            "退出码 {exit_code} · 耗时 {}s · 关联任务 {} 个",
-            started.elapsed().as_secs(),
+            "退出码 {} · 耗时 {}s · 关联任务 {} 个",
+            attempt.exit_code,
+            attempt.elapsed_secs,
             linked_tasks.len()
         ),
         status: if status == "done" { "ok" } else { "error" }.to_string(),
-    }];
+    });
 
-    Ok((final_text, linked_tasks, logs, status.to_string()))
+    Ok((final_text, linked_tasks, attempt_logs, status.to_string()))
 }
 
 pub fn abort_chat_message(
@@ -4128,5 +4513,38 @@ mod tests {
             extract_cli_error_opt(&agy_err).as_deref(),
             Some("model unavailable")
         );
+    }
+
+    #[test]
+    fn finalize_cli_chat_reply_adds_actionable_hint_on_unrecognized_model() {
+        let missing = Path::new("/nonexistent/REPLY.md");
+        let stdout = vec![
+            r#"{"type":"result","is_error":true,"api_error_status":404,"result":"There's an issue with the selected model (gpt-6.1-terra[1m])."}"#
+                .to_string(),
+        ];
+        let stderr = vec![
+            r#"[claude-code:unrecognized_model] {"model":"gpt-6.1-terra[1m]","query_source":"sdk"}"#
+                .to_string(),
+        ];
+        let (text, status) = finalize_cli_chat_reply(missing, &stdout, &stderr, 1);
+        assert_eq!(status, "failed");
+        assert!(text.contains("gpt-6.1-terra[1m]"));
+        assert!(text.contains("~/.claude/settings.json"));
+        assert!(text.contains("CC Switch"));
+    }
+
+    #[test]
+    fn fallback_cli_tools_prioritizes_configured_fallbacks_and_skips_tried_or_non_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("fb.db")).unwrap();
+        let bundle = config::load_config(dir.path()).unwrap();
+        let claude = bundle.tools.tools.get("claude_cli").unwrap();
+        let tried = HashSet::from(["claude_cli".to_string()]);
+        let fallbacks = fallback_cli_tools(&conn, &bundle, claude, &tried);
+        assert!(!fallbacks.is_empty());
+        assert_eq!(fallbacks[0].0, "codex_cli");
+        assert!(fallbacks
+            .iter()
+            .all(|(k, t)| k != "claude_cli" && t.mode == "cli"));
     }
 }

@@ -303,6 +303,18 @@ async fn handle_rpc(
     };
     let origin_ref = origin.as_deref();
 
+    // 公网回调隧道会把整个 MCP 端口暴露出去。隧道开启期间，MCP 与 Webhook
+    // 共用已生成的 webhook_token，避免公网 URL 成为未鉴权的任务执行入口。
+    if !mcp_request_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "公网 MCP 已启用鉴权，请携带 Bearer webhook_token 或 X-WorkSinan-Token"
+            })),
+        )
+            .into_response();
+    }
+
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(e) => {
@@ -365,6 +377,43 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn mcp_request_authorized(state: &Arc<McpShared>, headers: &HeaderMap) -> bool {
+    let (public_callback_enabled, expected_token) = state
+        .cfg
+        .read()
+        .map(|bundle| {
+            let public_callback_enabled = bundle
+                .tools
+                .im_push
+                .public_callback_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty());
+            let expected_token = bundle
+                .tools
+                .mcp_server
+                .webhook_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(ToString::to_string);
+            (public_callback_enabled, expected_token)
+        })
+        .unwrap_or((true, None));
+
+    // 本机 MCP 客户端与 cloudflared 都会连接到 127.0.0.1。仅对隧道转发时附带的
+    // Cloudflare / 代理标记启用 Token 校验，避免开启 IM 隧道后破坏本机 MCP 客户端。
+    let tunneled_request = headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("cf-ray")
+        || headers.contains_key("x-forwarded-for");
+    if !public_callback_enabled || !tunneled_request {
+        return true;
+    }
+
+    expected_token.is_some_and(|expected| {
+        extract_webhook_token(headers).is_some_and(|provided| constant_time_eq(&expected, provided))
+    })
 }
 
 fn extract_webhook_token(headers: &HeaderMap) -> Option<&str> {
@@ -1110,6 +1159,13 @@ mod tests {
         (dir, state)
     }
 
+    fn public_mcp_test_state(token: Option<&str>) -> (tempfile::TempDir, Arc<McpShared>) {
+        let (dir, state) = webhook_test_state(token);
+        state.cfg.write().unwrap().tools.im_push.public_callback_url =
+            Some("https://demo.trycloudflare.com".to_string());
+        (dir, state)
+    }
+
     #[test]
     fn loopback_origin_only_accepts_local_hosts() {
         assert!(loopback_origin("http://127.0.0.1:1420").is_some());
@@ -1120,6 +1176,47 @@ mod tests {
         assert!(loopback_origin("http://localhost.evil.com:80").is_none());
         assert!(loopback_origin("https://example.com").is_none());
         assert!(loopback_origin("http://127.0.0.1:abc").is_none());
+    }
+
+    #[test]
+    fn public_mcp_requires_webhook_token() {
+        let (_dir, state) = public_mcp_test_state(Some("wsn_public_token"));
+        assert!(mcp_request_authorized(&state, &HeaderMap::new()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-ray", "test-ray".parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer wsn_public_token".parse().unwrap(),
+        );
+        assert!(mcp_request_authorized(&state, &headers));
+
+        let (_dir2, missing_token) = public_mcp_test_state(None);
+        let mut tunneled = HeaderMap::new();
+        tunneled.insert("cf-ray", "test-ray".parse().unwrap());
+        assert!(!mcp_request_authorized(&missing_token, &tunneled));
+
+        // 本机 MCP 客户端没有 Cloudflare 标记，即使隧道开启也保持可用。
+        assert!(mcp_request_authorized(&state, &HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn public_mcp_rpc_rejects_without_token() {
+        let (_dir, state) = public_mcp_test_state(Some("wsn_public_token"));
+        let body =
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
+        let mut public_headers = HeaderMap::new();
+        public_headers.insert("cf-ray", "test-ray".parse().unwrap());
+        let denied = handle_rpc(State(state.clone()), public_headers, body.clone()).await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer wsn_public_token".parse().unwrap(),
+        );
+        let allowed = handle_rpc(State(state), headers, body).await;
+        assert_eq!(allowed.status(), StatusCode::OK);
     }
 
     #[tokio::test]

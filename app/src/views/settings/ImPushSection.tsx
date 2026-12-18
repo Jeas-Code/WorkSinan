@@ -345,7 +345,7 @@ export function ImPushSection({
                   disabled={tunnelBusy || !tunnel?.cloudflaredAvailable}
                   title={
                     tunnel?.cloudflaredAvailable
-                      ? "通过 cloudflared 一键暴露本地 MCP 端口供手机 IM 回调"
+                      ? "通过 cloudflared 一键暴露本地回调端口；公网 MCP 请求需要 Webhook Token"
                       : "请先安装 cloudflared（brew install cloudflared）"
                   }
                 >
@@ -363,6 +363,9 @@ export function ImPushSection({
           {tunnel ? (
             <p className="text-[11px] text-slate-500">{tunnel.message}</p>
           ) : null}
+          <p className="text-[11px] leading-5 text-amber-700">
+            公网隧道会转发本地回调端口。配置公网回调地址后，MCP 请求也必须携带 Webhook Token。
+          </p>
 
           <div>
             <label className="mb-1 block text-[11px] font-medium text-slate-600">

@@ -35,6 +35,13 @@ jobs:
       - name: 安装前端依赖
         run: npm ci
 
+      - name: 前端依赖安全审计
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: MCP 桥接器测试
+        working-directory: .
+        run: npm test --prefix packages/worksinan-mcp
+
       - name: 文档一致性门禁（硬事实校验）
         working-directory: .
         run: node scripts/check-docs-sync.mjs --facts

@@ -31,7 +31,19 @@ jobs:
         run: npm ci
       - name: Frontend build & test
         working-directory: app
-        run: npm run build && npm test
+        run: npm run lint && npm run build && npm test
+      - name: Documentation and dependency gates
+        run: |
+          node scripts/check-docs-sync.mjs --facts
+          npm audit --prefix app --omit=dev --audit-level=high
+      - name: MCP bridge tests
+        run: npm test --prefix packages/worksinan-mcp
+      - name: Rust quality gates
+        working-directory: app/src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
       - name: Smoke test MCP bridge CLI
         run: node packages/worksinan-mcp/cli.js --config
 
@@ -97,11 +109,7 @@ jobs:
         working-directory: app
         run: npm ci
 
-      - name: Run Rust unit & integration tests
-        working-directory: app/src-tauri
-        run: cargo test
-
-      - name: Configure optional signing environment
+      - name: Configure signing environment
         shell: bash
         env:
           _TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -136,6 +144,17 @@ jobs:
             if [ -n "$_APPLE_TEAM" ]; then
               echo "APPLE_TEAM_ID=$_APPLE_TEAM" >> "$GITHUB_ENV"
             fi
+          fi
+
+      - name: Require updater signing key for formal release
+        shell: bash
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_PRIVATE_KEY" ] || [ -z "$TAURI_PRIVATE_KEY_PASSWORD" ]; then
+            echo "正式发布必须配置 TAURI_SIGNING_PRIVATE_KEY 与 TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+            exit 1
           fi
 
       - name: Build and publish Tauri bundle & Release

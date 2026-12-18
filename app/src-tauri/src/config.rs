@@ -120,7 +120,8 @@ pub struct McpServerConfig {
     pub host: String,
     #[serde(default = "default_mcp_port")]
     pub port: u16,
-    /// Webhook 自动建单接口的鉴权 Token（留空表示默认关闭 Webhook 入口）
+    /// Webhook 自动建单接口的鉴权 Token（留空表示默认关闭 Webhook 入口）。
+    /// 配置公网回调地址后，该 Token 也用于保护同端口的 MCP 请求。
     #[serde(default)]
     pub webhook_token: Option<String>,
 }

@@ -21,3 +21,5 @@ worksinan-mcp --config
 # 作为 stdio MCP 桥接供不支持 Streamable HTTP 的客户端调用
 worksinan-mcp
 ```
+
+开发校验可在本目录执行 `npm test`，覆盖配置输出、帮助信息和健康检查。

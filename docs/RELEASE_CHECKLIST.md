@@ -8,6 +8,7 @@
 - [ ] `cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test` 全量通过
 - [ ] GitHub Actions `release.yml` 产出 macOS（arm64 / x64）与 Windows（NSIS / MSI）安装包
 - [ ] 如开启自动更新：确认 `latest.json` 与 `.sig` 签名文件已生成且与设置页公钥匹配
+- [ ] 正式发布已配置 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，缺少签名密钥时发布工作流应主动失败
 
 ## 2. 安装、首次启动与基础驻留
 - [ ] 全新安装包安装无报错，首次启动后自动初始化工作区目录与 SQLite 数据库

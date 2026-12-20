@@ -197,7 +197,9 @@ WorkSinan/
 | `trae_cn_desktop` | TRAE CN | `desktop` | 以本地工作目录唤起 |
 | `cursor_desktop` | Cursor | `desktop` | 以本地工作目录唤起 |
 
-> Codex、Claude Code 和 Antigravity CLI 默认由各工具自行读取模型配置。若旧版 `tools.yaml` 的 `args_template` 中有 `--model` 和模型名，移除这两个参数即可恢复跟随 CLI 配置。未配置模型时由工具自行选择默认值。Antigravity 桌面端的选择可能与 CLI 不同。快捷对话遇到个人额度 429 时会根据 CLI 返回的信息显示实际模型和重置倒计时。
+> Codex 和 Claude Code 默认沿用各自的模型配置。WorkSinan 每次为快捷对话、群聊或任务启动非交互式 `agy` 时，读取 Antigravity 客户端最近保存的全局模型选择（含推理档位），临时通过 `--model` 传给 CLI 解析。已运行的进程和独立终端不受影响。显式传入 `--model` 或 `--settings` 时跳过联动。旧版 `tools.yaml` 如有固定的 `--model` 和模型名，移除这两个参数即可启用联动。
+
+> Windows 上实测 agy 1.6.1 从 `%USERPROFILE%\.gemini\antigravity-cli\settings.json` 读取 `model`。请使用 `agy models` 列出的完整显示名（含推理档位），保留其他设置。用不带参数的 `agy` 核对启动栏。非交互模式可能省略模型名，快捷对话会明确提示该字段缺失。
 
 > 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`：当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐 `--verbose`；Claude Code 默认沿用本机配置模型（运行期不会强行注入 `--model`，如需通过 CC Switch 等第三方网关指定模型，可在 `tools.yaml` 的 `args_template` 中显式添加 `--model`）；当 Claude Code 或 Antigravity CLI（`agy`）处于非交互打印模式（`-p`/`--print`/`--prompt`）且未显式声明权限/沙箱策略时，运行期也会自动补齐 `--dangerously-skip-permissions`，避免无头模式下 MCP、写文件与终端工具被静默自动拒绝。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
 
@@ -382,6 +384,7 @@ app/src-tauri/src/
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/api`（外观同步 Tauri 命令参数键契约回归）、`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
   - 缩窄快捷对话悬浮窗，确认长日志路径和错误代码块在气泡内换行，消息区不出现横向滚动条。
+  - 在 Antigravity 客户端切换模型或档位后新发起快捷对话，核对运行日志的 init.model 与客户端保存的编号一致。单测覆盖连续切换、显式参数优先、文件缺失和异常格式。
   1. 11 套主题皮肤、浅色 / 深色 / 跟随系统切换、侧栏快捷换肤弹窗以及自定义壁纸/毛玻璃参数调节正常，状态徽章、审核备注与提示条颜色可读。
   2. 知识库 / 会议全文检索（含中文双字与中英混排）能按相关性命中并显示上下文片段。
   3. Markdown 渲染（表格与宽表横向滚动、代码块、任务列表、链接、群聊紧凑排版以及 `worksinan-asset://` 多媒体预览）正常。
@@ -401,6 +404,8 @@ app/src-tauri/src/
   17. 通过 MCP `get_app_appearance` 能读到与界面一致的当前皮肤/明暗模式/毛玻璃参数；`update_app_appearance` 切换皮肤或传 `clear_wallpaper: true` 后，正在运行的主窗口无需重启即时换肤并弹出提示，自定义背景图被清除，`config/appearance.json` 同步落盘；传入非法皮肤或明暗模式返回明确错误。
 
 ## 数据与隐私
+
+Antigravity 联动只读本机 `~/.gemini/antigravity/antigravity_state.pbtxt`，仅使用顶层 `last_selected_agent_model` 的 `MODEL_PLACEHOLDER_M` 加数字编号，不改写客户端或 CLI 配置。文件不可读、字段缺失或格式不匹配时沿用 CLI 默认设置。编号能否解析取决于本机 agy 版本。
 
 任务、文档、日志与产物都保存在本地工作区。应用日志超过 5MB 后自动轮转并保留最近三份历史文件，避免长期运行无限增长。Git 双机同步与离线「文档与脱敏配置快照」默认自动排除 `config/cloud_llm.json`、敏感密钥文件与 `work_assistant.db` 并对 `tools.yaml` 脱敏，同步前自动保存本地恢复点以便冲突时一键回退；外部 IM 原生回调（`/webhook/im/{feishu,dingtalk,wecom}`）默认强制鉴权并校验 ±300 秒时间戳窗口防重放，未配置密钥时禁止开启 Cloudflare 公网隧道，并支持在设置页一键撤销全部外部回调凭据。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；配置公网回调地址后，同端口 MCP 也强制使用该 Token 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页或公网隧道直接调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。流量监控的底层连接视图仅在本地读取操作系统连接表、网卡、代理配置与本机 DNS 缓存，不抓包；可选启用的本地 API 转发网关仅监听本机回环地址（默认 `127.0.0.1:18766`），直接透传客户端认证头、绝不落盘 API Key（配置文件 `config/traffic_gateway.json` 仅保存路由地址与端口），原生会话采集仅以只读方式解析本机 CLI 会话日志中的模型与 Token 字段，Web 端采集端点（`/ingest/web`）仅接受本机与白名单 AI 站点 Origin 的请求元数据（不含对话内容或 Cookie），所有实时请求日志仅保留在应用内存中并支持随时清空，不会上传任何外部服务。界面偏好与状态（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录、群聊未读红点记录）只写入本机 `localStorage`，其中外观配置（皮肤、明暗模式、毛玻璃与模糊参数）会额外镜像到本机 `config/appearance.json`（已加入 `.gitignore`，不含任何图片数据），仅供本机 MCP 工具 `get_app_appearance` / `update_app_appearance` 读取与热切换；自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
 

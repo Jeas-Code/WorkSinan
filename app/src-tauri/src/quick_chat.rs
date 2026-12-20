@@ -1076,15 +1076,21 @@ fn build_cli_error_detail(stdout_lines: &[String], stderr_lines: &[String]) -> O
             if event["event"] != "init" {
                 return None;
             }
-            event["init"]["model"].as_str().map(str::to_owned)
+            event["init"]["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
         });
+        let model = model
+            .map(|name| format!("模型 {name}"))
+            .unwrap_or_else(|| "当前模型（CLI 未返回模型名）".to_string());
         let reset = message
             .split_once("Resets in ")
             .map(|(_, time)| format!("，预计 {} 后重置", time.trim_end_matches('.')))
             .unwrap_or_default();
         return Some(format!(
-            "Antigravity CLI 模型 {} 的个人额度已用尽（429）{reset}。\n请检查 Antigravity CLI 自身的模型设置，桌面端选择可能与 CLI 不同。可用 agy models 查询可用模型。",
-            model.as_deref().unwrap_or("（未知）")
+            "Antigravity CLI {model} 的个人额度已用尽（429）{reset}。\n请检查客户端最近选择的模型、CLI 默认设置或显式模型参数。"
         ));
     }
     let mut parts: Vec<String> = Vec::new();
@@ -2652,6 +2658,10 @@ mod tests {
         assert!(detail.contains("16h43m21s"));
         assert!(!detail.contains("AGY_ERROR"));
         assert!(!detail.contains("Individual quota"));
+        let no_model = [r#"{"event":"init","init":{"tools":[]}}"#.into()];
+        let detail = build_cli_error_detail(&no_model, &stderr).unwrap();
+        assert!(detail.contains("CLI 未返回模型名"));
+        assert!(detail.contains("16h43m21s"));
         assert!(build_cli_error_detail(&[], &["AGY_ERROR: invalid".into()])
             .unwrap()
             .contains("invalid"));

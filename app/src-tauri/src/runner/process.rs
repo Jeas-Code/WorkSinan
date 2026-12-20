@@ -547,8 +547,45 @@ pub(crate) fn apply_cli_model_override(args: &[String], model: &str) -> Vec<Stri
     out
 }
 
+fn follow_agy_desktop_model(executable: &str, args: &mut Vec<String>, home: Option<&Path>) {
+    if executable_stem(executable) != "agy"
+        || !args.iter().any(|a| is_agy_print_flag(a))
+        || args.iter().any(|a| {
+            matches!(a.as_str(), "--model" | "--settings" | "-model")
+                || a.starts_with("--model=")
+                || a.starts_with("-model=")
+                || a.starts_with("--settings=")
+        })
+    {
+        return;
+    }
+    let Some(home) = home else { return };
+    let path = home.join(".gemini/antigravity/antigravity_state.pbtxt");
+    let Ok(state) = fs::read_to_string(path) else {
+        return;
+    };
+    // agy 自行解析桌面端枚举（含推理档位），不在本地维护模型映射。
+    let Some(model) = state
+        .lines()
+        .find_map(|line| line.strip_prefix("last_selected_agent_model:"))
+        .map(str::trim)
+    else {
+        return;
+    };
+    if model.strip_prefix("MODEL_PLACEHOLDER_M").is_some_and(|id| {
+        !id.is_empty() && id.len() <= 10 && id.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        args.splice(0..0, ["--model".to_string(), model.to_string()]);
+    }
+}
+
 pub(crate) fn build_cli_command(tool: &ToolDef, args: &[String]) -> TokioCommand {
-    let effective_args = normalize_cli_args(&tool.executable, args);
+    let mut effective_args = normalize_cli_args(&tool.executable, args);
+    follow_agy_desktop_model(
+        &tool.executable,
+        &mut effective_args,
+        dirs::home_dir().as_deref(),
+    );
     #[cfg(target_os = "windows")]
     {
         let exe = resolve_executable(&tool.executable);
@@ -827,6 +864,41 @@ mod tests {
             super::normalize_cli_args("/Users/dev/.antigravity/bin/agy", &agy_args),
             agy_args
         );
+    }
+
+    /// agy 非交互模式应跟随桌面端最近选择的模型，且不覆盖显式 --model / --settings
+    #[test]
+    fn agy_follows_desktop_changes_without_overriding_explicit_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".gemini/antigravity");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("antigravity_state.pbtxt");
+        let run = |exe: &str, input: &[&str]| {
+            let mut args = input.iter().map(|s| s.to_string()).collect();
+            super::follow_agy_desktop_model(exe, &mut args, Some(home.path()));
+            args
+        };
+        let print = ["-p", "hello"];
+        assert_eq!(run("agy", &print), print);
+        for model in ["MODEL_PLACEHOLDER_M404", "MODEL_PLACEHOLDER_M405"] {
+            std::fs::write(&path, format!("last_selected_agent_model: {model}\r\n")).unwrap();
+            assert_eq!(run("agy.exe", &print), ["--model", model, "-p", "hello"]);
+        }
+        for input in [
+            vec!["--model", "custom", "-p", "hello"],
+            vec!["--model=custom", "-p", "hello"],
+            vec!["--settings", "{}", "-p", "hello"],
+            vec!["models"],
+        ] {
+            assert_eq!(run("agy", &input), input);
+        }
+        assert_eq!(run("claude", &print), print);
+        std::fs::write(
+            &path,
+            "last_selected_agent_model: MODEL_PLACEHOLDER_M1 --other",
+        )
+        .unwrap();
+        assert_eq!(run("agy", &print), print);
     }
 
     /// Antigravity CLI (agy / jetski) 在非交互打印模式缺少权限策略时应自动补齐 --dangerously-skip-permissions

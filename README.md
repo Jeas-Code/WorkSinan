@@ -188,7 +188,7 @@ WorkSinan/
 | --- | --- | --- | --- |
 | `codex_cli` | Codex CLI | `cli` | `codex exec --dangerously-bypass-approvals-and-sandbox --json`，按增量累加 Token，5 小时 50 次上限，超限自动降级至 `claude_cli` / `antigravity_cli` |
 | `claude_cli` | Claude Code | `cli` | `claude -p --verbose --output-format stream-json --dangerously-skip-permissions`，月度预算 100 美元 |
-| `antigravity_cli` | Antigravity CLI | `cli` | `agy --model gemini-pro-orchestrator --output-format stream-json --dangerously-skip-permissions --add-dir {output_dir} --add-dir {workspace_root}/data -p {prompt}`，每日 200 次上限 |
+| `antigravity_cli` | Antigravity CLI | `cli` | `agy --output-format stream-json --dangerously-skip-permissions --add-dir {output_dir} --add-dir {workspace_root}/data -p {prompt}`，每日 200 次上限 |
 | `codex_desktop` | Codex Desktop | `desktop` | `codex app <工作目录>` 唤起桌面端（未安装时打开安装包），Prompt 与附件进剪贴板 |
 | `antigravity_desktop` | Antigravity IDE | `desktop` | 唤起 IDE（可带本地工作目录），Prompt 与附件进剪贴板 |
 | `claude_desktop` | Claude Desktop | `desktop` | 无 CLI 参数，Prompt 与附件进剪贴板，可配合 MCP 回传进度 |
@@ -196,6 +196,8 @@ WorkSinan/
 | `workbuddy_desktop` | WorkBuddy | `desktop` | 无 CLI 参数，Prompt 与附件进剪贴板 |
 | `trae_cn_desktop` | TRAE CN | `desktop` | 以本地工作目录唤起 |
 | `cursor_desktop` | Cursor | `desktop` | 以本地工作目录唤起 |
+
+> Codex、Claude Code 和 Antigravity CLI 默认由各工具自行读取模型配置。若旧版 `tools.yaml` 的 `args_template` 中有 `--model` 和模型名，移除这两个参数即可恢复跟随 CLI 配置。未配置模型时由工具自行选择默认值。Antigravity 桌面端的选择可能与 CLI 不同。快捷对话遇到个人额度 429 时会根据 CLI 返回的信息显示实际模型和重置倒计时。
 
 > 默认 Codex 预设带 `--dangerously-bypass-approvals-and-sandbox`（同时跳过审批确认与沙箱限制，支持后台非交互执行与 MCP 调用），只在信任任务来源时使用；需要收紧时把参数改成 `-s workspace-write`。对于存量旧版 `tools.yaml`：当 Claude Code 使用 `-p`/`--print` 搭配 `--output-format stream-json` 但缺少 `--verbose` 时，运行期会自动补齐 `--verbose`；Claude Code 默认沿用本机配置模型（运行期不会强行注入 `--model`，如需通过 CC Switch 等第三方网关指定模型，可在 `tools.yaml` 的 `args_template` 中显式添加 `--model`）；当 Claude Code 或 Antigravity CLI（`agy`）处于非交互打印模式（`-p`/`--print`/`--prompt`）且未显式声明权限/沙箱策略时，运行期也会自动补齐 `--dangerously-skip-permissions`，避免无头模式下 MCP、写文件与终端工具被静默自动拒绝。桌面模式在 macOS 上既支持 `.app` 内的绝对路径，也可以只写应用名，由客户端用 `open -a` 解析。
 
@@ -379,6 +381,7 @@ app/src-tauri/src/
 - Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 Webhook 鉴权与公网隧道 MCP 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/api`（外观同步 Tauri 命令参数键契约回归）、`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
+  - 缩窄快捷对话悬浮窗，确认长日志路径和错误代码块在气泡内换行，消息区不出现横向滚动条。
   1. 11 套主题皮肤、浅色 / 深色 / 跟随系统切换、侧栏快捷换肤弹窗以及自定义壁纸/毛玻璃参数调节正常，状态徽章、审核备注与提示条颜色可读。
   2. 知识库 / 会议全文检索（含中文双字与中英混排）能按相关性命中并显示上下文片段。
   3. Markdown 渲染（表格与宽表横向滚动、代码块、任务列表、链接、群聊紧凑排版以及 `worksinan-asset://` 多媒体预览）正常。

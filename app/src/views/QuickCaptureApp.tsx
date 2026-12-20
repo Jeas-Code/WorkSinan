@@ -1088,7 +1088,7 @@ export default function QuickCaptureApp() {
             ) : null}
 
             {/* 对话消息流 */}
-            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
+            <div className="min-w-0 flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
               {messages.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center text-center px-6">
                   <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 text-indigo-600 ring-1 ring-indigo-100">
@@ -1150,7 +1150,7 @@ export default function QuickCaptureApp() {
                         {msg.content ? (
                           <div
                             className={cn(
-                              "prose prose-xs max-w-none break-words text-xs leading-relaxed",
+                              "prose prose-xs max-w-none [overflow-wrap:anywhere] [&_pre]:whitespace-pre-wrap [&_code]:whitespace-pre-wrap text-xs leading-relaxed",
                               msg.status === "error" ? "text-rose-700" : "text-slate-700",
                             )}
                           >

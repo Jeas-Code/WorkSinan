@@ -1063,6 +1063,30 @@ fn resolve_quick_chat_cli_timeout_secs(tool_timeout: Option<u64>) -> u64 {
 }
 
 fn build_cli_error_detail(stdout_lines: &[String], stderr_lines: &[String]) -> Option<String> {
+    if let Some(message) = stderr_lines.iter().rev().find_map(|line| {
+        let raw = line.trim().strip_prefix("AGY_ERROR:")?;
+        let error = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+        let message = error["short_error"].as_str()?;
+        message
+            .contains("RESOURCE_EXHAUSTED (code 429): Individual quota reached")
+            .then(|| message.to_owned())
+    }) {
+        let model = stdout_lines.iter().find_map(|line| {
+            let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            if event["event"] != "init" {
+                return None;
+            }
+            event["init"]["model"].as_str().map(str::to_owned)
+        });
+        let reset = message
+            .split_once("Resets in ")
+            .map(|(_, time)| format!("，预计 {} 后重置", time.trim_end_matches('.')))
+            .unwrap_or_default();
+        return Some(format!(
+            "Antigravity CLI 模型 {} 的个人额度已用尽（429）{reset}。\n请检查 Antigravity CLI 自身的模型设置，桌面端选择可能与 CLI 不同。可用 agy models 查询可用模型。",
+            model.as_deref().unwrap_or("（未知）")
+        ));
+    }
     let mut parts: Vec<String> = Vec::new();
     if let Some(json_err) = crate::chat_orchestrator::extract_cli_error_opt(stdout_lines) {
         parts.push(json_err);
@@ -2614,6 +2638,23 @@ mod tests {
             resolve_quick_chat_cli_timeout_secs(Some(1800)),
             QUICK_CHAT_CLI_MAX_TIMEOUT_SECS
         );
+    }
+
+    #[test]
+    fn agy_quota_error_reports_actual_model_and_reset_once() {
+        let stdout = [r#"{"event":"init","init":{"model":"gemini-pro-orchestrator"}}"#.into()];
+        let stderr = [
+            "error: Individual quota reached.".into(),
+            r#"AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 16h43m21s."}"#.into(),
+        ];
+        let detail = build_cli_error_detail(&stdout, &stderr).unwrap();
+        assert!(detail.contains("gemini-pro-orchestrator"));
+        assert!(detail.contains("16h43m21s"));
+        assert!(!detail.contains("AGY_ERROR"));
+        assert!(!detail.contains("Individual quota"));
+        assert!(build_cli_error_detail(&[], &["AGY_ERROR: invalid".into()])
+            .unwrap()
+            .contains("invalid"));
     }
 
     #[test]

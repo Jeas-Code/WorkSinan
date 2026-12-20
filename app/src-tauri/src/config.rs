@@ -338,6 +338,27 @@ fn escape_yaml_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(test)]
+#[test]
+fn cli_defaults_use_native_model_settings() {
+    let defaults = default_tools_yaml(Path::new("workspace"));
+    for yaml in [
+        defaults.as_str(),
+        include_str!("../../../config/tools.example.yaml"),
+        include_str!("../../../config/tools.macos.example.yaml"),
+    ] {
+        let config: ToolsConfig = serde_yaml::from_str(yaml).unwrap();
+        for (key, tool) in config.tools.iter().filter(|(_, tool)| tool.mode == "cli") {
+            assert!(
+                !tool.args_template.iter().any(|arg| {
+                    matches!(arg.as_str(), "--model" | "-m") || arg.starts_with("--model=")
+                }),
+                "{key} overrides the CLI model"
+            );
+        }
+    }
+}
+
 pub fn default_tools_yaml(root: &Path) -> String {
     let root = escape_yaml_string(&root.to_string_lossy());
     format!(
@@ -387,8 +408,8 @@ tools:
     name: "Antigravity CLI"
     mode: "cli"
     executable: "agy"
-    # 非交互无头模式默认使用 Orchestrator (Carbon)（gemini-pro-orchestrator），并自动放行文件写入与终端命令。
-    args_template: ["--model", "gemini-pro-orchestrator", "--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "-p", "{{prompt}}"]
+    # 由 agy 自行读取本机模型配置，桌面端当前选择可能与 CLI 不同。
+    args_template: ["--output-format", "stream-json", "--dangerously-skip-permissions", "--add-dir", "{{output_dir}}", "--add-dir", "{{workspace_root}}/data", "-p", "{{prompt}}"]
     context_file: "GEMINI.md"
     usage_format: "json"
     fallback_tools: ["codex_cli", "claude_cli"]

@@ -1,13 +1,14 @@
 #[cfg(target_os = "macos")]
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 use tauri::State;
 
 use crate::config;
 use crate::db::{self, QuotaLog};
-use crate::{runner, AppState};
+#[cfg(not(target_os = "windows"))]
+use crate::runner;
+use crate::AppState;
 
 use super::{ToolProbeDto, ToolQuotaDto};
 
@@ -142,39 +143,35 @@ struct ProbeTarget {
     launcher: &'static str,
 }
 
-/// 按命令名解析真实可执行文件。
-///
-/// 旧实现直接取 `command -v` 的第一行，如果用户在 zsh 里把 codex 定义成了
-/// 带代理环境的 shell 函数，得到的是函数名而不是文件路径，结果既无法校验
-/// 也存在误报。这里要求结果必须是真实文件，并补查 whence / type -P。
-async fn resolve_command_path(executable: &str) -> Option<String> {
-    let trimmed = executable.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
+/// 只查文件，避免把配置中的工具名作为 shell 命令执行。
+fn resolve_command_path(name: &str) -> Option<std::path::PathBuf> {
     #[cfg(not(target_os = "windows"))]
-    if let Some(path) = runner::locate_executable(trimmed) {
-        return Some(path.to_string_lossy().to_string());
+    {
+        runner::locate_executable(name)
     }
 
-    let line = if cfg!(target_os = "windows") {
-        format!("where {trimmed}")
-    } else {
-        format!(
-            "command -v {trimmed} 2>/dev/null; whence -p {trimmed} 2>/dev/null; type -P {trimmed} 2>/dev/null"
-        )
-    };
-    let mut cmd = runner::shell_command(&line);
-    let output = match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
-        Ok(Ok(output)) if output.status.success() => output,
-        _ => return None,
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && Path::new(line).is_file())
-        .map(str::to_string)
+    #[cfg(target_os = "windows")]
+    {
+        let path = std::env::var_os("PATH")?;
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let mut names = Vec::new();
+        if Path::new(name).extension().is_none() {
+            names.extend(
+                extensions
+                    .split(';')
+                    .filter(|ext| !ext.is_empty())
+                    .map(|ext| format!("{name}{ext}")),
+            );
+        }
+        // npm 可能同时安装同名的 Unix 脚本和 Windows .cmd 启动器。
+        names.push(name.to_string());
+        std::env::split_paths(&path).find_map(|dir| {
+            names
+                .iter()
+                .map(|file| dir.join(file))
+                .find(|p| p.is_file())
+        })
+    }
 }
 
 /// 解析工具的真实启动目标。
@@ -183,7 +180,7 @@ async fn resolve_command_path(executable: &str) -> Option<String> {
 /// 它们既不是 PATH 命令也不是普通文件，必须先按 .app 包匹配，否则监控页会
 /// 把已安装的桌面应用误报成「未安装」；反之，桌面工具配置成 codex 这类
 /// CLI 时也要如实标记为「经命令行唤起」，不能谎称桌面应用已安装。
-async fn resolve_probe_target(executable: &str, mode: &str) -> Option<ProbeTarget> {
+fn resolve_probe_target(executable: &str, mode: &str) -> Option<ProbeTarget> {
     let trimmed = executable.trim();
     if trimmed.is_empty() {
         return None;
@@ -227,8 +224,8 @@ async fn resolve_probe_target(executable: &str, mode: &str) -> Option<ProbeTarge
         });
     }
 
-    resolve_command_path(trimmed).await.map(|path| ProbeTarget {
-        path,
+    resolve_command_path(trimmed).map(|path| ProbeTarget {
+        path: path.to_string_lossy().into_owned(),
         launcher: "cli",
     })
 }
@@ -270,23 +267,6 @@ fn plist_string(text: &str, key: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-async fn probe_version(executable: &str) -> Option<String> {
-    let line = format!("{executable} --version");
-    let mut cmd = runner::shell_command(&line);
-    match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let text = if !stdout.is_empty() { stdout } else { stderr };
-            text.lines()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty())
-                .map(|l| l.chars().take(120).collect::<String>())
-        }
-        _ => None,
-    }
-}
-
 #[tauri::command]
 pub async fn probe_tools(state: State<'_, AppState>) -> Result<Vec<ToolProbeDto>, String> {
     let tools: Vec<(String, String, String, String)> = {
@@ -309,44 +289,87 @@ pub async fn probe_tools(state: State<'_, AppState>) -> Result<Vec<ToolProbeDto>
             .collect()
     };
 
-    let mut result = Vec::new();
-    for (key, name, mode, executable) in tools {
-        let target = resolve_probe_target(&executable, &mode).await;
-        let found = target.is_some();
-        let (path, launcher, mut version) = match target {
-            Some(target) => {
-                #[cfg(target_os = "macos")]
-                let version = if target.launcher == "app" {
-                    macos_app_version(Path::new(&target.path))
-                } else {
-                    None
-                };
-                #[cfg(not(target_os = "macos"))]
-                let version = None;
-                (
-                    Some(target.path),
-                    Some(target.launcher.to_string()),
-                    version,
-                )
-            }
-            None => (None, None, None),
-        };
-        // 应用包读不到版本时，桌面工具若实际是 CLI 唤起，仍可用 --version 补全
-        if found && version.is_none() && launcher.as_deref() != Some("app") {
-            version = probe_version(&executable).await;
+    Ok(tools
+        .into_iter()
+        .map(|(key, name, mode, executable)| probe_tool(key, name, mode, executable))
+        .collect())
+}
+
+fn probe_tool(key: String, name: String, mode: String, executable: String) -> ToolProbeDto {
+    // 命令行入口也可能是桌面应用的启动脚本，不能执行 --version。
+    let target = resolve_probe_target(&executable, &mode);
+    let found = target.is_some();
+    let (path, launcher, version) = match target {
+        Some(target) => {
+            #[cfg(target_os = "macos")]
+            let version = if target.launcher == "app" {
+                macos_app_version(Path::new(&target.path))
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let version = None;
+            (
+                Some(target.path),
+                Some(target.launcher.to_string()),
+                version,
+            )
         }
-        result.push(ToolProbeDto {
-            key,
-            name,
-            mode,
-            executable,
-            found,
-            version,
-            path,
-            launcher,
-        });
+        None => (None, None, None),
+    };
+    ToolProbeDto {
+        key,
+        name,
+        mode,
+        executable,
+        found,
+        version,
+        path,
+        launcher,
     }
-    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probing_tools_never_runs_the_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        #[cfg(windows)]
+        let (file, script) = ("tool.cmd", "@echo started > \"%~dp0started\"\r\n");
+        #[cfg(unix)]
+        let (file, script) = ("tool", "#!/bin/sh\ntouch \"$(dirname \"$0\")/started\"\n");
+        let path = dir.path().join(file);
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for mode in ["desktop", "cli"] {
+            let probe = probe_tool(
+                "test".into(),
+                "Test".into(),
+                mode.into(),
+                path.to_string_lossy().into_owned(),
+            );
+            assert!(probe.found);
+            assert_eq!(probe.path.as_deref(), path.to_str());
+            assert!(probe.version.is_none());
+            assert!(!marker.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_command_on_path_is_detected_without_running_it() {
+        let probe = probe_tool("test".into(), "Test".into(), "desktop".into(), "cmd".into());
+        assert!(probe.found);
+        assert_eq!(probe.launcher.as_deref(), Some("cli"));
+        assert!(probe.version.is_none());
+    }
 }
 
 /// 采集当前正在运行的所有 AI 工具的实时流量与请求连接日志

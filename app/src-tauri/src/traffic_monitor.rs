@@ -7,6 +7,14 @@ use serde::Serialize;
 
 use crate::config::ToolDef;
 
+#[cfg(target_os = "windows")]
+fn monitor_command(program: &str) -> tokio::process::Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW).kill_on_drop(true);
+    cmd
+}
+
 /// 内存中保留的最近流量请求日志上限
 const MAX_HISTORY_ENTRIES: usize = 300;
 /// 反向 DNS 缓存有效期（秒）
@@ -1244,7 +1252,7 @@ async fn reverse_dns_lookup(ip: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         let ip_owned = ip.to_string();
-        let mut cmd = tokio::process::Command::new("nslookup");
+        let mut cmd = monitor_command("nslookup");
         cmd.arg(&ip_owned);
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(450), cmd.output()).await {
             if out.status.success() {
@@ -1513,7 +1521,7 @@ async fn collect_local_interfaces() -> Vec<LocalInterfaceDto> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = tokio::process::Command::new("powershell");
+        let mut cmd = monitor_command("powershell");
         cmd.args([
             "-NoProfile",
             "-Command",
@@ -1588,7 +1596,7 @@ async fn collect_system_proxy() -> SystemProxyDto {
             tun_interfaces: Vec::new(),
             summary: String::new(),
         };
-        let mut cmd = tokio::process::Command::new("powershell");
+        let mut cmd = monitor_command("powershell");
         cmd.args([
             "-NoProfile",
             "-Command",
@@ -1665,7 +1673,7 @@ async fn collect_processes() -> HashMap<u32, ProcessInfo> {
     #[cfg(target_os = "windows")]
     {
         let mut map = HashMap::new();
-        let mut cmd = tokio::process::Command::new("powershell");
+        let mut cmd = monitor_command("powershell");
         cmd.args([
             "-NoProfile",
             "-Command",
@@ -1796,7 +1804,7 @@ async fn collect_sockets() -> (Vec<RawSocket>, bool) {
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = tokio::process::Command::new("netstat");
+        let mut cmd = monitor_command("netstat");
         cmd.args(["-ano"]);
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await {
             if out.status.success() {
@@ -2034,6 +2042,37 @@ fn split_colon_addr(addr: &str) -> (String, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn monitor_command_captures_output_without_a_console() {
+        const CHILD: &str = "WORKSINAN_MONITOR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            }
+            // SAFETY: GetConsoleWindow 只查询当前进程关联的控制台，无入参。
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            println!("monitor child verified");
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = monitor_command(exe.to_str().unwrap());
+        assert!(cmd.get_kill_on_drop());
+        let output = cmd
+            .env(CHILD, "1")
+            .args([
+                "monitor_command_captures_output_without_a_console",
+                "--nocapture",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("monitor child verified"));
+    }
 
     #[test]
     fn parses_macos_ifconfig_physical_and_tun() {

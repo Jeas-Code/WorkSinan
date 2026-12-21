@@ -2464,6 +2464,7 @@ mod tests {
             default_verify_cmd: None,
             permission_level: "full_local".to_string(),
             allowed_mcp_tools: vec!["*".to_string()],
+            profile: Default::default(),
             enabled: true,
             created_at: String::new(),
             updated_at: String::new(),

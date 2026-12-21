@@ -13,12 +13,18 @@ import {
   Wrench,
 } from "lucide-react";
 import { api } from "../lib/api";
+import {
+  describeEmployee, emptyProfile, families, familyKeys, matchesEmployee, mergeSkills, sameSkillPeers,
+} from "../lib/employeeDirectory";
+import { roleTemplates } from "../lib/employeeTemplates";
 import { useConfirm } from "../lib/confirm";
 import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
   Bootstrap,
   DigitalEmployee,
   EmployeeInput,
+  EmployeeProfile,
+  JobFamily,
   EmployeePermissionLevel,
   EmployeeRuntimeMode,
   EmployeeSkill,
@@ -60,6 +66,7 @@ function permissionMeta(level: string): { label: string; tone: string } {
 }
 
 interface EmployeeFormState {
+  profile: EmployeeProfile;
   name: string;
   handle: string;
   role: string;
@@ -88,7 +95,8 @@ function emptyForm(defaultCliTool: string): EmployeeFormState {
     toolKey: defaultCliTool,
     defaultWorkDir: "",
     defaultVerifyCmd: "",
-    permissionLevel: "full_local",
+    permissionLevel: "workspace",
+    profile: { ...emptyProfile },
     enabled: true,
   };
 }
@@ -98,6 +106,7 @@ function formFromEmployee(emp: DigitalEmployee): EmployeeFormState {
     name: emp.name,
     handle: emp.handle,
     role: emp.role,
+    profile: { ...emptyProfile, ...emp.profile },
     avatarColor: emp.avatarColor || "indigo",
     bio: emp.bio,
     personaPrompt: emp.personaPrompt,
@@ -125,6 +134,9 @@ export default function EmployeesView({
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [loading, setLoading] = useState(true);
   const [keyword, setKeyword] = useState("");
+  const [family, setFamily] = useState<JobFamily | "">("");
+  const [department, setDepartment] = useState("");
+  const [status, setStatus] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<DigitalEmployee | null>(null);
   const [saving, setSaving] = useState(false);
@@ -163,18 +175,39 @@ export default function EmployeesView({
     return map;
   }, [bootstrap.tools]);
 
-  const filtered = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    if (!kw) return employees;
-    return employees.filter(
-      (emp) =>
-        emp.name.toLowerCase().includes(kw) ||
-        emp.handle.toLowerCase().includes(kw) ||
-        emp.role.toLowerCase().includes(kw) ||
-        emp.bio.toLowerCase().includes(kw) ||
-        emp.skills.some((s) => s.name.toLowerCase().includes(kw)),
-    );
-  }, [employees, keyword]);
+  const directory = useMemo(() => employees.map(emp => ({ emp, ...describeEmployee(emp) })), [employees]);
+  const peers = useMemo(() => sameSkillPeers(employees), [employees]);
+  const departments = [...new Set(directory.map(item => item.department).filter(Boolean))].sort();
+  const candidates = directory.filter(item =>
+    (!department || item.department === department) &&
+    (!status || (status === "pending" && item.pending) || (status === "similar" && peers.has(item.emp.id)) ||
+      item.emp.permissionLevel === status) &&
+    matchesEmployee(item.emp, keyword));
+  const filtered = family ? candidates.filter(item => item.family === family) : candidates;
+  const draft = describeEmployee({ ...form, profile: undefined });
+  const patchProfile = (patch: Partial<EmployeeProfile>) =>
+    setForm(prev => ({ ...prev, profile: { ...prev.profile, ...patch } }));
+
+  const applyTemplate = (index: number) => {
+    const template = roleTemplates[index];
+    if (!template) return;
+    const skills = mergeSkills(form.skills, template.skills);
+    if (skills.length > 20) {
+      notify("应用后将超过 20 项技能，请先精简已有技能。", "error");
+      return;
+    }
+    setForm(prev => ({
+      ...prev,
+      role: prev.role || template.role,
+      skills,
+      profile: {
+        ...prev.profile,
+        family: prev.profile.family ?? (prev.role ? null : template.family),
+        deliverables: prev.profile.deliverables || template.deliverables,
+        boundaries: prev.profile.boundaries || template.boundaries,
+      },
+    }));
+  };
 
   const openCreate = () => {
     setEditing(null);
@@ -292,6 +325,13 @@ export default function EmployeesView({
         name: form.name.trim(),
         handle: form.handle.trim(),
         role: form.role.trim(),
+        profile: {
+          ...form.profile,
+          department: form.profile.department.trim(),
+          tags: form.profile.tags.trim(),
+          deliverables: form.profile.deliverables.trim(),
+          boundaries: form.profile.boundaries.trim(),
+        },
         avatarColor: form.avatarColor,
         bio: form.bio.trim(),
         personaPrompt: form.personaPrompt.trim(),
@@ -325,10 +365,10 @@ export default function EmployeesView({
         <div>
           <h1 className="text-base font-semibold text-slate-900">数字员工管理</h1>
           <p className="mt-0.5 text-xs text-slate-500">
-            自定义 AI 角色人设、技能 SOP、底层工具与本地权限；可在「聊天群组」中直接 @ 调度或在「任务工作台」指派执行
+            {filtered.length} / {employees.length} 位员工 · {directory.filter(item => item.pending).length} 位分工待确认
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search
               size={14}
@@ -337,10 +377,25 @@ export default function EmployeesView({
             <input
               value={keyword}
               onChange={(event) => setKeyword(event.target.value)}
-              placeholder="搜索姓名、@标识、技能…"
+              placeholder="搜索岗位、姓名、技能、交付物…"
+              aria-label="搜索数字员工"
               className="w-52 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-700 outline-none transition focus:border-indigo-400 focus:bg-white"
             />
           </div>
+          <select aria-label="部门" value={department} onChange={e => setDepartment(e.target.value)}
+            className="max-w-36 rounded-lg border border-slate-200 bg-white p-2 text-xs">
+            <option value="">所有部门</option>
+            {departments.map(org => <option key={org}>{org}</option>)}
+          </select>
+          <select aria-label="分工或权限" value={status} onChange={e => setStatus(e.target.value)}
+            className="rounded-lg border border-slate-200 bg-white p-2 text-xs">
+            <option value="">全部状态</option>
+            <option value="pending">分工待确认</option>
+            <option value="similar">技能名称相同</option>
+            <option value="full_local">完整本地权限</option>
+            <option value="workspace">工作区权限</option>
+            <option value="readonly">只读分析</option>
+          </select>
           <SecondaryButton onClick={() => void handleSeedDefaults()}>
             <RotateCcw size={13} /> 补齐内置预设
           </SecondaryButton>
@@ -351,24 +406,35 @@ export default function EmployeesView({
       </header>
 
       <div className="flex-1 overflow-y-auto p-6">
+        <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="主能力分类">
+          {(["", ...familyKeys] as const).map(key => (
+            <button type="button" key={key} aria-pressed={key === family} onClick={() => setFamily(key)}
+              className={cn("rounded-full border px-3 py-1.5 text-xs font-medium",
+                key === family ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300")}>
+              {key ? families[key] : "全部能力"} · {key ? candidates.filter(item => item.family === key).length : candidates.length}
+            </button>
+          ))}
+        </div>
         {loading ? (
           <div className="py-16 text-center text-xs text-slate-400">正在加载数字员工…</div>
         ) : filtered.length === 0 ? (
           <EmptyState
             icon={<Bot size={22} />}
-            title={keyword ? "没有匹配的数字员工" : "还没有数字员工"}
-            description="点击右上角「新建数字员工」或「补齐内置预设」快速启用 Jase、晓诗与司南资料官。"
+            title={employees.length ? "没有匹配的数字员工" : "还没有数字员工"}
+            description={employees.length ? "试试其他岗位、部门或技能关键词。" : "新建数字员工，或启用 Jase、晓诗与司南资料官。"}
             action={
-              !keyword ? (
+              !employees.length ? (
                 <PrimaryButton onClick={() => void handleSeedDefaults()}>
                   <Sparkles size={13} /> 初始化内置预设
                 </PrimaryButton>
-              ) : undefined
+              ) : <SecondaryButton onClick={() => {
+                setKeyword(""); setDepartment(""); setFamily(""); setStatus("");
+              }}>清除筛选</SecondaryButton>
             }
           />
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-            {filtered.map((emp) => {
+            {filtered.map(({ emp, family: group, department: org, pending, position, example }) => {
               const perm = permissionMeta(emp.permissionLevel);
               const engineLabel =
                 emp.runtimeMode === "cloud_llm"
@@ -396,15 +462,15 @@ export default function EmployeesView({
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <h2 className="truncate text-sm font-semibold text-slate-900">
-                            {emp.name}
+                          <h2 title={position} className="truncate text-sm font-semibold text-slate-900">
+                            {position}
                           </h2>
                           <span className="shrink-0 rounded-md bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-600">
                             @{emp.handle}
                           </span>
                         </div>
                         <p className="mt-0.5 truncate text-xs text-slate-500">
-                          {emp.role || "通用数字助手"}
+                          {[emp.name, org].filter(Boolean).join(" · ")}
                         </p>
                       </div>
                     </div>
@@ -414,12 +480,30 @@ export default function EmployeesView({
                     />
                   </div>
 
+                  <div className="mt-3 flex flex-wrap gap-2 text-[11px]">
+                    <span className="font-medium text-indigo-600">{families[group]}</span>
+                    {!emp.profile?.family && group !== "other" && <span className="text-slate-400">自动归类</span>}
+                    {pending && <span className="font-medium text-amber-700">分工待确认</span>}
+                    {!emp.enabled && <span className="text-slate-500">已停用</span>}
+                    {emp.profile?.tags && <span className="break-all text-slate-500">{emp.profile.tags}</span>}
+                  </div>
                   {emp.bio ? (
                     <p className="mt-3 line-clamp-2 text-xs leading-5 text-slate-600">
                       {emp.bio}
                     </p>
                   ) : null}
 
+                  {(emp.profile?.deliverables || example) && (
+                    <p className="mt-2 break-words text-xs text-slate-700">
+                      <strong className="mr-2">{example ? "交付示例" : "交付物"}</strong>
+                      {example || emp.profile?.deliverables}
+                    </p>
+                  )}
+                  {emp.profile?.boundaries && (
+                    <p className="mt-2 break-words text-xs text-slate-500">
+                      <strong className="mr-2">边界</strong>{emp.profile.boundaries}
+                    </p>
+                  )}
                   <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
                     <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-slate-600">
                       <Wrench size={11} /> {engineLabel}
@@ -448,6 +532,11 @@ export default function EmployeesView({
                     </div>
                   ) : null}
 
+                  {peers.has(emp.id) && (
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      与 {peers.get(emp.id)?.join("、")} 的技能名称相同，具体 SOP 可能不同。
+                    </p>
+                  )}
                   <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
                     <span
                       className="max-w-[180px] truncate text-[11px] text-slate-400"
@@ -495,6 +584,12 @@ export default function EmployeesView({
         }
       >
         <div className="space-y-4">
+          <Field label="复用岗位模板" hint="只补充空白岗位、交付要求和缺失技能，保存后独立维护">
+            <select className={inputClass} value="" onChange={e => applyTemplate(Number(e.target.value))}>
+              <option value="" disabled>选择模板，保留已有同名 SOP</option>
+              {roleTemplates.map((t, i) => <option key={t.role} value={i}>{t.role}</option>)}
+            </select>
+          </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <Field label="员工名称">
               <input
@@ -522,6 +617,41 @@ export default function EmployeesView({
             </Field>
           </div>
 
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="主能力">
+              <select className={inputClass} value={form.profile.family ?? ""}
+                onChange={e => patchProfile({ family: (e.target.value as JobFamily) || null })}>
+                <option value="">自动 · {families[draft.family]}</option>
+                {familyKeys.map(key => <option key={key} value={key}>{families[key]}</option>)}
+              </select>
+            </Field>
+            <Field label="部门">
+              <input className={inputClass} value={form.profile.department}
+                placeholder={draft.department || "例如 咨询部"} onChange={e => patchProfile({ department: e.target.value })} />
+            </Field>
+            <Field label="分工状态">
+              <select className={inputClass} value={String(form.profile.pending ?? "")}
+                onChange={e => patchProfile({ pending: e.target.value ? e.target.value === "true" : null })}>
+                <option value="">自动{draft.pending ? " · 待确认" : ""}</option>
+                <option value="true">待确认</option>
+                <option value="false">已确认</option>
+              </select>
+            </Field>
+          </div>
+          <Field label="专业与地区标签" hint="用于搜索和推荐">
+            <input className={inputClass} value={form.profile.tags} placeholder="例如 香港、越南、跨境架构"
+              onChange={e => patchProfile({ tags: e.target.value })} />
+          </Field>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="预期交付物" hint="写入执行上下文">
+              <textarea className={textareaClass} rows={2} value={form.profile.deliverables}
+                placeholder="例如 架构对比表、依据及材料清单" onChange={e => patchProfile({ deliverables: e.target.value })} />
+            </Field>
+            <Field label="职责边界与人工复核" hint="写入执行上下文">
+              <textarea className={textareaClass} rows={2} value={form.profile.boundaries}
+                placeholder="例如 仅拟草稿，对外发布前由负责人复核" onChange={e => patchProfile({ boundaries: e.target.value })} />
+            </Field>
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-slate-600">头像色系</span>
@@ -606,6 +736,11 @@ export default function EmployeesView({
             </Field>
           </div>
 
+          <div className="break-words rounded-lg bg-slate-50 p-3 text-xs leading-5 text-slate-600">
+            MCP 白名单 · {editing?.allowedMcpTools.length && !editing.allowedMcpTools.includes("*")
+              ? editing.allowedMcpTools.join("、") : "使用权限级别允许的全部工具"}
+            <p>岗位模板不会改变授权。CLI 的实际读写范围还取决于本机工具配置。</p>
+          </div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="默认工作目录（可选）">
               <div className="flex gap-2">

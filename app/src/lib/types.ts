@@ -1113,7 +1113,19 @@ export interface EmployeeSkill {
   instructions: string;
 }
 
+export type JobFamily = "management" | "marketing" | "sales" | "delivery" | "engineering" | "support" | "other";
+
+export interface EmployeeProfile {
+  family: JobFamily | null;
+  department: string;
+  tags: string;
+  pending: boolean | null;
+  deliverables: string;
+  boundaries: string;
+}
+
 export interface DigitalEmployee {
+  profile?: EmployeeProfile;
   id: string;
   name: string;
   handle: string;
@@ -1134,6 +1146,7 @@ export interface DigitalEmployee {
 }
 
 export interface EmployeeInput {
+  profile?: EmployeeProfile;
   name: string;
   handle: string;
   role?: string;

@@ -1011,6 +1011,7 @@ pub fn execute_insight_action(
                     default_verify_cmd: emp.default_verify_cmd.clone(),
                     permission_level: Some(emp.permission_level.clone()),
                     allowed_mcp_tools: Some(emp.allowed_mcp_tools.clone()),
+                    profile: None,
                     enabled: Some(emp.enabled),
                 },
             )?;

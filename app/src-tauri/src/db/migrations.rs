@@ -29,10 +29,11 @@ const MIGRATIONS: &[Migration] = &[
     (18, migrate_trigger_employee),
     (19, migrate_doc_embedding_chunks),
     (20, migrate_quick_chat_sessions),
+    (21, migrate_employee_profile),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 20;
+pub const LATEST_VERSION: i64 = 21;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -738,10 +739,41 @@ fn migrate_quick_chat_sessions(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建悬浮助手会话记录表失败: {e}"))
 }
 
+fn migrate_employee_profile(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(
+        conn,
+        "digital_employees",
+        "profile",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )
+}
+
 #[cfg(test)]
 mod fts_migration_tests {
     use super::*;
     use crate::db;
+
+    #[test]
+    fn v21_preserves_existing_employee_identity_and_permissions() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (_, migrate) in &MIGRATIONS[..20] {
+            migrate(&conn).unwrap();
+        }
+        conn.execute_batch(
+            r#"PRAGMA user_version = 20;
+               INSERT INTO digital_employees
+               (id, name, handle, permission_level, allowed_mcp_tools, created_at, updated_at)
+               VALUES ('old', '资料', 'docs', 'readonly', '["list_tasks"]', 'a', 'b');"#,
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        let emp = db::get_employee_by_handle(&conn, "docs").unwrap().unwrap();
+        assert_eq!(emp.id, "old");
+        assert_eq!(emp.permission_level, "readonly");
+        assert_eq!(emp.allowed_mcp_tools, ["list_tasks"]);
+        assert_eq!(emp.profile, Default::default());
+    }
 
     #[test]
     fn migrates_v6_documents_into_fts5_automatically() {

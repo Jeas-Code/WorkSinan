@@ -783,6 +783,14 @@ pub(crate) fn format_employee_context_section(emp: &db::DigitalEmployee) -> Stri
         _ => "完整本地权限（可读写本地项目目录、执行测试命令并调用 WorkSinan MCP）",
     };
     out.push_str(&format!("- 权限边界: {perm_label}\n"));
+    for (label, value) in [
+        ("预期交付物", &emp.profile.deliverables),
+        ("职责边界与人工复核", &emp.profile.boundaries),
+    ] {
+        if !value.trim().is_empty() {
+            out.push_str(&format!("- {label}：{}\n", value.trim()));
+        }
+    }
     if !emp.persona_prompt.trim().is_empty() {
         out.push_str("\n### 角色人设与行为准则\n\n");
         out.push_str(emp.persona_prompt.trim());

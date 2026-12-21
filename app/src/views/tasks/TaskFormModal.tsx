@@ -6,6 +6,7 @@ import type {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Check, Loader2, Paperclip, Play, Search, Sparkles, X } from "lucide-react";
 import { api } from "../../lib/api";
+import { employeeSummary, matchesEmployee, recommendEmployees } from "../../lib/employeeDirectory";
 import type {
   Attachment,
   AttachmentInput,
@@ -76,6 +77,7 @@ export function TaskFormModal({
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tool, setTool] = useState(defaultTool);
   const [employeeId, setEmployeeId] = useState("");
+  const [employeeQuery, setEmployeeQuery] = useState("");
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [autoRun, setAutoRun] = useState(false);
   const [priority, setPriority] = useState(0);
@@ -116,6 +118,7 @@ export function TaskFormModal({
         if (!cancelled) setCandidateTasks([]);
       });
     setDepQuery("");
+    setEmployeeQuery("");
     if (task) {
       setTitle(task.title);
       setDescription(task.description);
@@ -311,6 +314,25 @@ export function TaskFormModal({
     );
     await api.saveTaskAttachments(taskId, files);
     setPendingAttachments([]);
+  };
+
+  const selectedEmployee = employees.find(emp => emp.id === employeeId);
+  const employeeOptions = employees.filter(emp => matchesEmployee(emp, employeeQuery));
+  const suggestions = useMemo(() => recommendEmployees(employees, title + " " + description),
+    [employees, title, description]);
+
+  const assignEmployee = (nextId: string) => {
+    setEmployeeId(nextId);
+    setEmployeeQuery("");
+    const chosen = employees.find(emp => emp.id === nextId);
+    if (!chosen) return;
+    if (chosen.runtimeMode === "cloud_llm") {
+      if (bootstrap.tools.some(item => item.key === "cloud_llm")) setTool("cloud_llm");
+    } else if (chosen.toolKey) {
+      setTool(chosen.toolKey);
+    }
+    if (!workDir.trim() && chosen.defaultWorkDir) setWorkDir(chosen.defaultWorkDir);
+    if (!verifyCmd.trim() && chosen.defaultVerifyCmd) setVerifyCmd(chosen.defaultVerifyCmd);
   };
 
   const filteredCandidates = useMemo(() => {
@@ -533,39 +555,48 @@ export function TaskFormModal({
           notify={notify}
         />
 
+        {employees.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input className={inputClass + " min-w-48 flex-1"} value={employeeQuery} type="search"
+              aria-label="搜索可指派员工" placeholder="按岗位、姓名、技能或交付物找人"
+              onChange={event => setEmployeeQuery(event.target.value)} />
+            {employeeQuery ? (
+              <span className="text-xs text-slate-500">匹配 {employeeOptions.length} 人</span>
+            ) : !employeeId && suggestions.length > 0 && (
+              <>
+                <span className="text-xs text-slate-500">按任务关键词推荐</span>
+                {suggestions.map(({ emp, hits }) => (
+                  <button key={emp.id} type="button" onClick={() => assignEmployee(emp.id)}
+                    title={employeeSummary(emp)} className="rounded-lg bg-indigo-50 px-2 py-1 text-xs text-indigo-700 hover:bg-indigo-100">
+                    {emp.name} · {hits.slice(0, 2).join("、")}
+                  </button>
+                ))}
+              </>
+            )}
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-4">
-          <Field label="指派数字员工（可选）" hint="自动注入人设与技能 SOP">
-            <select
-              value={employeeId}
-              onChange={(event) => {
-                const nextId = event.target.value;
-                setEmployeeId(nextId);
-                const chosen = employees.find((e) => e.id === nextId);
-                if (chosen) {
-                  if (chosen.runtimeMode === "cloud_llm") {
-                    const hasCloud = bootstrap.tools.some((item) => item.key === "cloud_llm");
-                    if (hasCloud) setTool("cloud_llm");
-                  } else if (chosen.toolKey) {
-                    setTool(chosen.toolKey);
-                  }
-                  if (!workDir.trim() && chosen.defaultWorkDir) {
-                    setWorkDir(chosen.defaultWorkDir);
-                  }
-                  if (!verifyCmd.trim() && chosen.defaultVerifyCmd) {
-                    setVerifyCmd(chosen.defaultVerifyCmd);
-                  }
-                }
-              }}
-              className={inputClass}
-            >
-              <option value="">不指定数字员工</option>
-              {employees.map((emp) => (
-                <option key={emp.id} value={emp.id}>
-                  {emp.name}（@{emp.handle} · {emp.role || "数字员工"}）
-                </option>
-              ))}
-            </select>
-          </Field>
+          <div className="min-w-0">
+            <Field label="指派数字员工（可选）" hint="自动注入人设与技能 SOP">
+              <select value={employeeId} onChange={event => assignEmployee(event.target.value)} className={inputClass}>
+                <option value="">不指定数字员工</option>
+                {employeeId && !employeeOptions.some(emp => emp.id === employeeId) && (
+                  <option value={employeeId}>{selectedEmployee?.name || "原指派员工"}（保留当前选择）</option>
+                )}
+                {employeeOptions.map(emp => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.name}（@{emp.handle}）· {employeeSummary(emp)}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {selectedEmployee && (
+              <p className="mt-1 break-words text-xs leading-5 text-slate-500">
+                {employeeSummary(selectedEmployee)}
+                {selectedEmployee.profile?.boundaries && " · " + selectedEmployee.profile.boundaries}
+              </p>
+            )}
+          </div>
           <Field label="执行工具">
             <select
               value={tool}

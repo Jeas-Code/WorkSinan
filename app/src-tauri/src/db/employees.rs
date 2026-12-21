@@ -14,6 +14,36 @@ pub struct EmployeeSkill {
     pub instructions: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobFamily {
+    Management,
+    Marketing,
+    Sales,
+    Delivery,
+    Engineering,
+    Support,
+    Other,
+}
+
+/// 未指定的分类和状态由界面临时推断，避免变更历史员工的实际职责。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EmployeeProfile {
+    pub family: Option<JobFamily>,
+    pub department: String,
+    pub tags: String,
+    pub pending: Option<bool>,
+    pub deliverables: String,
+    pub boundaries: String,
+}
+
+impl EmployeeProfile {
+    fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| format!("序列化员工岗位资料失败: {e}"))
+    }
+}
+
 /// 数字员工实体
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +53,8 @@ pub struct DigitalEmployee {
     /// 唯一 `@` 标识（不含 `@`，例如 `Jase`、`晓诗`）
     pub handle: String,
     pub role: String,
+    #[serde(default)]
+    pub profile: EmployeeProfile,
     pub avatar_color: String,
     pub bio: String,
     pub persona_prompt: String,
@@ -51,6 +83,7 @@ pub struct EmployeeInput {
     pub name: String,
     pub handle: String,
     pub role: Option<String>,
+    pub profile: Option<EmployeeProfile>,
     pub avatar_color: Option<String>,
     pub bio: Option<String>,
     pub persona_prompt: Option<String>,
@@ -64,7 +97,7 @@ pub struct EmployeeInput {
     pub enabled: Option<bool>,
 }
 
-const EMPLOYEE_COLUMNS: &str = "id, name, handle, COALESCE(role,''), COALESCE(avatar_color,'indigo'), COALESCE(bio,''), COALESCE(persona_prompt,''), COALESCE(skills,'[]'), COALESCE(runtime_mode,'cli_agent'), tool_key, default_work_dir, default_verify_cmd, COALESCE(permission_level,'full_local'), COALESCE(allowed_mcp_tools,'[\"*\"]'), COALESCE(enabled,1), COALESCE(created_at,''), COALESCE(updated_at,'')";
+const EMPLOYEE_COLUMNS: &str = "id, name, handle, COALESCE(role,''), COALESCE(avatar_color,'indigo'), COALESCE(bio,''), COALESCE(persona_prompt,''), COALESCE(skills,'[]'), COALESCE(runtime_mode,'cli_agent'), tool_key, default_work_dir, default_verify_cmd, COALESCE(permission_level,'full_local'), COALESCE(allowed_mcp_tools,'[\"*\"]'), COALESCE(enabled,1), COALESCE(created_at,''), COALESCE(updated_at,''), profile";
 
 const HANDLE_MAX_LEN: usize = 32;
 const NAME_MAX_LEN: usize = 40;
@@ -92,6 +125,13 @@ fn employee_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DigitalEmploye
         enabled: row.get::<_, i64>(14)? != 0,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
+        profile: serde_json::from_str(&row.get::<_, String>(17)?).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                17,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?,
     })
 }
 
@@ -140,7 +180,7 @@ fn normalize_permission_level(raw: Option<&str>) -> Result<String, String> {
     let level = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("full_local");
+        .unwrap_or("workspace");
     match level {
         "readonly" | "workspace" | "full_local" => Ok(level.to_string()),
         other => Err(format!(
@@ -281,6 +321,7 @@ pub fn insert_employee(
     let permission_level = normalize_permission_level(input.permission_level.as_deref())?;
     let allowed_mcp_tools = normalize_mcp_tools(input.allowed_mcp_tools.clone());
     let enabled = input.enabled.unwrap_or(true);
+    let profile = input.profile.clone().unwrap_or_default();
     let now = now_string();
     let id = uuid::Uuid::new_v4().to_string();
 
@@ -288,8 +329,8 @@ pub fn insert_employee(
         "INSERT INTO digital_employees (
             id, name, handle, role, avatar_color, bio, persona_prompt, skills,
             runtime_mode, tool_key, default_work_dir, default_verify_cmd,
-            permission_level, allowed_mcp_tools, enabled, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+            permission_level, allowed_mcp_tools, enabled, created_at, updated_at, profile
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16, ?17)",
         params![
             id,
             name,
@@ -307,6 +348,7 @@ pub fn insert_employee(
             serde_json::to_string(&allowed_mcp_tools).unwrap_or_else(|_| "[\"*\"]".to_string()),
             if enabled { 1 } else { 0 },
             now,
+            profile.to_json()?,
         ],
     )
     .map_err(|e| format!("创建数字员工失败: {e}"))?;
@@ -328,6 +370,7 @@ pub fn insert_employee(
         allowed_mcp_tools,
         enabled,
         created_at: now.clone(),
+        profile,
         updated_at: now,
     })
 }
@@ -362,8 +405,17 @@ pub fn update_employee(
     let tool_key = trim_opt(input.tool_key.clone());
     let default_work_dir = trim_opt(input.default_work_dir.clone());
     let default_verify_cmd = trim_opt(input.default_verify_cmd.clone());
-    let permission_level = normalize_permission_level(input.permission_level.as_deref())?;
-    let allowed_mcp_tools = normalize_mcp_tools(input.allowed_mcp_tools.clone());
+    let permission_level = match input.permission_level.as_deref() {
+        Some(level) if !level.trim().is_empty() => normalize_permission_level(Some(level))?,
+        _ => existing.permission_level,
+    };
+    let allowed_mcp_tools = match &input.allowed_mcp_tools {
+        Some(tools) if tools.iter().any(|tool| !tool.trim().is_empty()) => {
+            normalize_mcp_tools(Some(tools.clone()))
+        }
+        _ => existing.allowed_mcp_tools,
+    };
+    let profile = input.profile.clone().unwrap_or(existing.profile);
     let enabled = input.enabled.unwrap_or(existing.enabled);
     let now = now_string();
 
@@ -372,7 +424,7 @@ pub fn update_employee(
             name=?1, handle=?2, role=?3, avatar_color=?4, bio=?5, persona_prompt=?6,
             skills=?7, runtime_mode=?8, tool_key=?9, default_work_dir=?10,
             default_verify_cmd=?11, permission_level=?12, allowed_mcp_tools=?13,
-            enabled=?14, updated_at=?15
+            enabled=?14, updated_at=?15, profile=?17
          WHERE id=?16",
         params![
             name,
@@ -391,6 +443,7 @@ pub fn update_employee(
             if enabled { 1 } else { 0 },
             now,
             id,
+            profile.to_json()?,
         ],
     )
     .map_err(|e| format!("更新数字员工失败: {e}"))?;
@@ -412,6 +465,7 @@ pub fn update_employee(
         allowed_mcp_tools,
         enabled,
         created_at: existing.created_at,
+        profile,
         updated_at: now,
     })
 }
@@ -466,6 +520,7 @@ pub fn default_employee_presets() -> Vec<EmployeeInput> {
             default_work_dir: None,
             default_verify_cmd: None,
             permission_level: Some("full_local".to_string()),
+            profile: None,
             allowed_mcp_tools: Some(vec!["*".to_string()]),
             enabled: Some(true),
         },
@@ -496,6 +551,7 @@ pub fn default_employee_presets() -> Vec<EmployeeInput> {
             default_work_dir: None,
             default_verify_cmd: None,
             permission_level: Some("full_local".to_string()),
+            profile: None,
             allowed_mcp_tools: Some(vec!["*".to_string()]),
             enabled: Some(true),
         },
@@ -526,6 +582,7 @@ pub fn default_employee_presets() -> Vec<EmployeeInput> {
             default_work_dir: None,
             default_verify_cmd: None,
             permission_level: Some("workspace".to_string()),
+            profile: None,
             allowed_mcp_tools: Some(vec![
                 "search_workspace_docs".to_string(),
                 "read_workspace_doc".to_string(),
@@ -598,6 +655,7 @@ mod tests {
                 default_work_dir: None,
                 default_verify_cmd: Some("cargo test".to_string()),
                 permission_level: Some("full_local".to_string()),
+                profile: None,
                 allowed_mcp_tools: None,
                 enabled: Some(true),
             },
@@ -622,6 +680,7 @@ mod tests {
                 default_work_dir: None,
                 default_verify_cmd: None,
                 permission_level: None,
+                profile: None,
                 allowed_mcp_tools: None,
                 enabled: None,
             },
@@ -651,6 +710,7 @@ mod tests {
                 default_work_dir: None,
                 default_verify_cmd: None,
                 permission_level: Some("workspace".to_string()),
+                profile: None,
                 allowed_mcp_tools: Some(vec!["search_workspace_docs".to_string()]),
                 enabled: Some(false),
             },
@@ -681,6 +741,38 @@ mod tests {
             .unwrap()
             .employee_id
             .is_none());
+    }
+
+    #[test]
+    fn profile_and_restricted_tools_survive_partial_updates() {
+        let (_dir, conn) = test_conn();
+        let mut input = default_employee_presets().pop().unwrap();
+        input.permission_level = None;
+        input.profile = Some(EmployeeProfile {
+            family: Some(JobFamily::Support),
+            pending: Some(false),
+            deliverables: "文档索引".into(),
+            boundaries: "归档前复核".into(),
+            ..Default::default()
+        });
+        let original = insert_employee(&conn, &input).unwrap();
+        assert_eq!(original.permission_level, "workspace");
+        assert!(!original.allowed_mcp_tools.contains(&"*".to_string()));
+        input.profile = None;
+        for tools in [None, Some(vec![]), Some(vec![" ".into()])] {
+            input.allowed_mcp_tools = tools;
+            update_employee(&conn, &original.id, &input).unwrap();
+            let saved = get_employee(&conn, &original.id).unwrap().unwrap();
+            assert_eq!(saved.allowed_mcp_tools, original.allowed_mcp_tools);
+            assert_eq!(saved.profile, original.profile);
+            let prompt = crate::runner::format_employee_context_section(&saved);
+            assert!(prompt.contains("文档索引") && prompt.contains("归档前复核"));
+        }
+        input.profile = Some(EmployeeProfile::default());
+        input.allowed_mcp_tools = Some(vec!["list_tasks".into()]);
+        let saved = update_employee(&conn, &original.id, &input).unwrap();
+        assert_eq!(saved.profile, EmployeeProfile::default());
+        assert_eq!(saved.allowed_mcp_tools, ["list_tasks"]);
     }
 
     #[test]
@@ -715,6 +807,7 @@ mod tests {
                 default_work_dir: None,
                 default_verify_cmd: None,
                 permission_level: None,
+                profile: None,
                 allowed_mcp_tools: None,
                 enabled: None,
             },
@@ -736,6 +829,7 @@ mod tests {
                 default_work_dir: None,
                 default_verify_cmd: None,
                 permission_level: Some("root".to_string()),
+                profile: None,
                 allowed_mcp_tools: None,
                 enabled: None,
             },

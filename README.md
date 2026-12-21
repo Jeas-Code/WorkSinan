@@ -19,7 +19,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 
 - **任务看板（多维统计与效率透视）**：独立「任务看板」视图基于全库 SQLite 实时聚合（不受分页截断影响），覆盖六项核心 KPI（任务总量与完成率、累计 AI 执行时长与均耗时、端到端平均交付周期、一次通过率与平均轮次、进行中/待拍板与自动执行占比、Token/费用估算）、每日任务吞吐与执行耗时双模式趋势图、状态环形图与优先级分布、多维度效率对比矩阵（按 AI 工具 / 数字员工 / 分类标签 / 工作目录 / 优先级，含状态构成条与点击联动过滤）以及可排序任务明细（展示群聊来源与数字员工徽章）与「耗时排行 Top 10」。支持按时间范围（全部 / 近7天 / 近30天 / 本月 / 近90天 / 自定义）、状态、AI 工具、数字员工、任务来源（工作台任务 / 群聊 `@` 派发）、分类标签、工作目录、优先级与关键词组合筛选，并随任务状态实时刷新。
 - **任务工作台与司南主动简报**：创建任务、挂载知识文档作为上下文（关联面板支持「从本地目录导入」，导入后自动勾选新文档），支持直接指派数字员工或一键派发给 CLI / 桌面 AI 工具；支持任务编辑与多次执行历史（token 用量与费用估算在「额度与工具监控」页按执行记录核对）。顶部提供可折叠的**司南主动简报**横幅，汇总最近 24 小时交付成果、待审核/待回复的 AI 提问、启用的定时触发器与工具额度提醒，并可一键跳转处理。详情抽屉分「产物 / 代码变更 / 附件 / 执行历史 / 运行日志」页签（任务绑定本地工作目录时自动展示「代码变更」Git Diff 审查页签，支持分支与文件变更统计、语法高亮与一键复制 Diff），支持最大化 / 还原切换与从触发按钮位置平滑弹出/收起，运行日志实时流式刷新并按轮次追加分隔线。任务列表支持关键词搜索（匹配标题、描述与所分配的工具）、状态筛选与分页加载（每页 50 条，未加载完时提示「剩余 N 条」并提供「加载更多」，不会静默截断）。
-- **数字员工管理**：独立「数字员工」视图，支持为不同岗位创建专属 AI 员工，配置名称、唯一 `@handle`、角色定位、头像配色、人设提示词（`persona_prompt`）与最多 20 项技能 SOP（`skills`），以及默认工作目录与默认验收命令。支持两种执行模式：**`cli_agent`**（默认，绑定本地 CLI 工具并结合 MCP 能力执行，额度超限时自动按 `fallback_tools` 降级）与 **`cloud_llm`**（复用云端 OpenAI 兼容模型，支持最多 8 轮 Function Calling 进程内直接调用工作台工具）。提供三级权限级别（`readonly` / `workspace` / `full_local`）与 MCP 工具白名单控制。首次启动自动初始化三名内置预设员工——**Jase**（`@Jase`，AI 开发工程师）、**晓诗**（`@晓诗`，代码审查与测试工程师）与**司南资料官**（`@资料官`，知识库与会议管家），并支持幂等补齐；任务指派数字员工后会自动将其人设与技能注入执行上下文。
+- **数字员工管理**：独立「数字员工」视图，支持为不同岗位创建专属 AI 员工，配置名称、唯一 `@handle`、角色定位、头像配色、人设提示词（`persona_prompt`）与最多 20 项技能 SOP（`skills`），以及默认工作目录与默认验收命令。支持两种执行模式：**`cli_agent`**（默认，绑定本地 CLI 工具并结合 MCP 能力执行，额度超限时自动按 `fallback_tools` 降级）与 **`cloud_llm`**（复用云端 OpenAI 兼容模型，支持最多 8 轮 Function Calling 进程内直接调用工作台工具）。提供三级权限级别（`readonly` / `workspace` / `full_local`）与 MCP 工具白名单控制。首次启动自动初始化三名内置预设员工——**Jase**（`@Jase`，AI 开发工程师）、**晓诗**（`@晓诗`，代码审查与测试工程师）与**司南资料官**（`@资料官`，知识库与会议管家），并支持幂等补齐；任务、群聊和私聊会在员工上下文中加入人设、技能和已填写的交付物与职责边界。
 - **多员工群聊编排**：独立「聊天群组」视图，支持组建多数字员工协作群组、置顶、配置群默认工作目录与历史上下文条数（默认 15 条，支持 1–100 条自定义），消息支持附带图片与多格式文档附件（存 `data/attachments/chat-<msg_id>/`）。用户自己发送的消息卡片支持**右键菜单**：一键复制内容、重新编辑或删除消息；「重新编辑」会把正文载回输入框，发送后替换原消息、移除其旧回复并重新触发被 `@` 的员工，「删除消息」会连同该消息的员工回复一起删除。在群聊中可按顺序 `@` 多个数字员工（如 `@Jase ... @晓诗 ...`）或使用 `@all` / `@全体` / `@全体成员`，编排器按提及顺序去重并**串行接力执行**（后一位员工自动看到前一位的回复与关联任务 ID）。执行前自动构造 `CHAT_CONTEXT.md`（聚合群组信息、员工人设/技能、项目长期记忆卡、个人工作画像、历史群聊记录与 FTS5 召回文档），实时将 Codex / Claude Code / Antigravity JSONL 事件与云端工具调用解析为中文可读执行过程，在回复气泡内展示动态交互进度条、四阶段里程碑筛选（准备 / 分析 / 执行 / 生成）、实时耗时计时器与可折叠步骤时间线（原始完整流仍留存 `run.log` 供「运行日志」排查）、支持随时手动中止（按进程组回收整棵 CLI 进程树，避免中止后同目录写锁被孤儿进程占住导致后续消息排队不执行），并自动识别回复中的真实任务 UUID 渲染为可跳转的任务卡片。群聊编排支持**可控并行与保序展示**：锁粒度已从群级串行锁细化为「`full_local` CLI 同目录写锁」（`cloud_llm` 员工、只读/工作区员工及不同工作目录的指令可直接并行，仅对同一本地目录的写操作自动排队防踩踏）；云端员工单轮批量 `dispatch_task` 会并发派发并由 `JoinSet` 并发等待（遇本轮或跨群/工作台同目录及并发上限冲突时自动排队等待释放并补发），完成后严格按原始调用顺序回填结果；前端渲染层按 `replyToId` 将回复稳定锚定在对应用户消息正下方，确保并行任务即使乱序完成也始终按指令顺序展示。群聊回复占位与真实任务并发配额相互隔离（不会因群聊执行占满并发位而阻塞 `dispatch_task`）；云端员工派发后台任务后最长实时等待 180 秒并每 3 秒推送状态与进度，超长后台任务完成后自动将结果与 `RESULT.md` 摘要回传至原群组，并优先**原地更新**触发该任务的同一张消息卡片避免刷屏重复。消息卡片采用群聊专用紧凑 Markdown 排版（`compact` 模式，放宽回复宽度至 `94%`、宽表格自动包裹横向滚动容器、长哈希与行内代码自动断行防截断，并适配浅色/深色模式）。当非当前查看的群组或离开群聊视图期间收到数字员工新回复（完成或失败）时，对应群组卡片与左侧导航「聊天群组」入口会实时显示微信风格红点与未读回复数量（超出 99 显示 `99+`），点击切入群组后自动清零。
 - **任务状态、进度、产物校验与重启接管**：状态固定为待办（`todo`）→ 执行中（`running`）→ 待审核（`waiting_review`）→ 已完成（`done`）或失败（`failed`），审核打回会退回待办并保留上次的审核备注。筛选栏展示各状态数量，存在失败任务时角标标红。CLI 输出百分比时优先采用，未输出时按运行时长渐进到 92%，收尾才置 100%，进度条不会长时间停在起点。CLI 退出码为 0 时仍会校验产物目录中至少存在一个非空有效交付文件（排除内部上下文文件与 `run.log`），防止因权限受阻或环境缺失静默空跑后误标成功；执行失败时同步把最新失败原因写入审核备注。应用异常退出后重启，仅把遗留的本地 CLI 执行中任务复位为失败并结束未收尾的执行记录；桌面工具与 MCP 领取的外部执行任务会被**自动接管**（恢复 `running` 占位并重新挂上产物监听），避免误判失败或令 `claimToken` 失效。
 - **任务自治闭环（优先级 / 依赖链 / 验收门禁 / 自愈重试 / 澄清协作）**：
@@ -58,7 +58,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 | 任务工作台 | 查看司南主动简报、新建待办或拉起 Playbook 流水线、指派数字员工、配置高级自治策略与项目记忆卡、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
 | 任务看板 | 按时间、状态、AI 工具、数字员工、任务来源（工作台 / 群聊）、分类标签、工作目录与优先级多维统计任务量、执行时长、交付周期与效率排行 |
 | 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、查看实时运行日志与关联任务卡片；非当前群收到数字员工新回复时展示微信风格红点与未读数量；用户消息支持右键复制 / 重新编辑 / 删除 |
-| 数字员工 | 管理 AI 员工人设、技能 SOP、执行模式（本地 CLI / 云端模型）、权限级别与 MCP 工具白名单 |
+| 数字员工 | 按主能力、部门、分工状态或权限筛选，编辑人设、岗位资料、技能 SOP、执行模式与权限，查看 MCP 白名单 |
 | 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入（含 PDF） |
 | 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务（或自动提取）、批量导入已有纪要 |
 | 额度与工具监控 | 查看工具在线状态、运行中 AI 工具实时流量与代理/直连请求日志、额度等级、Token / 费用与消耗流水 |
@@ -252,7 +252,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **20**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）。
+当前 schema 版本为 **21**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）。
 
 ## MCP 与 Webhook 集成
 
@@ -324,6 +324,15 @@ claude mcp add --transport http worksinan http://127.0.0.1:18765/mcp
 
 桥接器源码位于仓库 `config/mcp_stdio_bridge.js`。安装版工作区不会自动生成该文件，使用 Claude Desktop 的「一键写入」前，请先把它复制到工作区的 `config/` 目录（写入的配置会指向该路径）；也可以按上面的示例手工指定任意绝对路径。
 
+## 数字员工选人与岗位模板
+
+员工卡片优先显示岗位和 `@handle`，下方保留姓名、部门与技能。未填写交付物时，部分岗位会显示「交付示例」，可用于检索，不写入配置、执行上下文或推荐依据。「技能名称相同」筛选比较全部非空技能列表的名称，忽略顺序，不判断 SOP 内容是否相同，也不会合并或删除员工。
+
+- **找人**。按经营管理与决策、市场增长与内容、销售与客户发展、财税咨询与业务交付、技术研发与实施、知识管理与组织支持筛选。未命中者归入「其他 / 未分类」。主能力优先使用手工选择，留空时按角色文字、技能名称依次推断。部门可从「部门 · 岗位」等文字推断。分工状态默认识别「待确认」「分工待补充」，手动选择优先。推断结果仅供界面显示和选人，不会写回旧员工或改变权限。
+- **选人**。目录、任务指派和群成员选择支持姓名、@ 标识、部门、岗位、主能力、简介、专业与地区标签、技能名称和描述、交付物检索，空格分隔多个条件。群聊输入 `@` 加单个关键词可筛选本群启用成员，选中后插入实际 handle。建单未指定员工时，按标题和描述前 2,000 个字符与岗位、标签、交付物、技能名的本地关键词重合程度推荐最多 3 人，排除停用和分工待确认者。点击推荐与从下拉框选人效果一致，会选用员工绑定的 CLI 或可用的云端工具，并用员工默认值补齐空白的工作目录和验收命令，不会自动派发。筛选不取消已选员工。
+- **复用**。新建或编辑员工时可套用销售顾问、内容运营、任务协调助手、财税交付复核助手、经营分析助手模板。模板补充空白岗位、交付要求和缺失技能，保留同名 SOP，超过 20 项时整次不应用。保存后每位员工独立维护。模板不创建新身份、不改变权限，也不接入外部业务系统。
+- **授权**。新建普通员工默认工作区权限，内置预设沿用各自的权限。编辑时未提交白名单、提交空列表或仅含空白项均保留现有白名单。显式 `*` 代表权限级别允许的全部工具。云端工具按权限和白名单筛选，CLI 的实际文件访问范围还受本机工具配置影响。职责边界和人工复核要求属于模型指令，不提供强制审批。
+
 ## 项目结构
 
 ```text
@@ -338,10 +347,12 @@ app/src/
 ├── components/                    # 通用 UI、Markdown、ErrorBoundary、ConfirmProvider、ThemeBackdropDecor、ThemeQuickModal
 │   └── doc-workbench/             # 知识库与会议共用的文档编辑器、侧栏与弹窗
 ├── lib/                           # Tauri invoke 封装、类型定义、useTauriEvent、theme 主题配置、wallpaperDb 壁纸存储与工具函数
+│   ├── employeeDirectory.ts       # 员工分类、能力搜索、任务推荐与技能去重
+│   └── employeeTemplates.ts       # 可选的岗位交付要求与 SOP
 └── views/
     ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片（内置「AI 私聊记录」模式切换）
     ├── PrivateChatsView.tsx       # AI 私聊记录：悬浮助手与 1v1 历史会话检索（按工具/员工、内容、创建日期）与续聊
-    ├── EmployeesView.tsx          # 数字员工管理：人设、技能 SOP、执行模式与权限白名单
+    ├── EmployeesView.tsx          # 数字员工管理：分类、岗位模板、交付要求、技能与权限
     ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与持久化 AI 快捷对话（含历史抽屉与知识库/MCP 开关）
     ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 导入导出弹窗、详情抽屉与表单字段
     ├── board/                     # 任务看板：KPI 指标、趋势图与状态环形图、多维效率矩阵、明细与耗时排行
@@ -349,7 +360,7 @@ app/src/
     └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
-├── db/                            # SQLite 模块：migrations(v20) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / quick_chat / watch_folders
+├── db/                            # SQLite 模块：migrations(v21) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
 ├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、20 个 tools 与 Webhook 自动建单/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
@@ -380,7 +391,7 @@ app/src-tauri/src/
 - 发布与包分发（`.github/workflows/release.yml` & `docs/RELEASE_CHECKLIST.md`）：推送 `v*.*.*` 标签后自动构建 macOS（Apple Silicon / Intel）与 Windows（NSIS / MSI）安装包并发布 GitHub Release，同时将 `packages/worksinan-mcp`（`@jeas-code/worksinan-mcp` Stdio-to-HTTP MCP 桥接与健康检查 CLI）发布至 GitHub Packages；发布门禁会复跑前端/Rust 检查、文档一致性、依赖安全审计与桥接器测试，正式发布缺少 Tauri 更新签名密钥时会主动失败；支持在设置页开启启动自动检查更新并一键验签升级。
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、前端依赖高危审计、ESLint、Vitest、前端构建、MCP 桥接器测试、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v19 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 Webhook 鉴权与公网隧道 MCP 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v21 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 Webhook 鉴权与公网隧道 MCP 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/api`（外观同步 Tauri 命令参数键契约回归）、`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
   - 缩窄快捷对话悬浮窗，确认长日志路径和错误代码块在气泡内换行，消息区不出现横向滚动条。
@@ -403,7 +414,13 @@ app/src-tauri/src/
   16. 外部监控目录可探测或添加本地外部文件夹，新增文档自动去重入库，同路径修改后覆写并保留文档历史版本。
   17. 通过 MCP `get_app_appearance` 能读到与界面一致的当前皮肤/明暗模式/毛玻璃参数；`update_app_appearance` 切换皮肤或传 `clear_wallpaper: true` 后，正在运行的主窗口无需重启即时换肤并弹出提示，自定义背景图被清除，`config/appearance.json` 同步落盘；传入非法皮肤或明暗模式返回明确错误。
 
+  18. 验证员工能力和部门交叉筛选、手工分类覆盖、交付物替代示例、同名技能列表提示、模板保留个人 SOP、普通编辑保留受限白名单、群成员筛选保留勾选及群聊按技能补全真实 handle。点击任务推荐后，检查执行工具是否随员工切换、工作目录和验收命令是否仅在空白时补齐，并确认任务未自动派发。
+
+自动回归覆盖员工分类、跨字段搜索、待确认与禁用排除、推荐和技能去重（`employeeDirectory.test.ts`），以及 v20 升级保留身份与权限、岗位资料读写、白名单保留和上下文注入（Rust `db::` 测试）。
+
 ## 数据与隐私
+
+员工岗位资料保存在本机 SQLite 的 `digital_employees.profile`。目录搜索与任务选人推荐在本地进行，不增加网络请求。已填写的交付物与职责边界会随员工上下文提供给所选执行工具或云端模型，请勿填写密钥或不必要的客户信息。
 
 Antigravity 联动只读本机 `~/.gemini/antigravity/antigravity_state.pbtxt`，仅使用顶层 `last_selected_agent_model` 的 `MODEL_PLACEHOLDER_M` 加数字编号，不改写客户端或 CLI 配置。文件不可读、字段缺失或格式不匹配时沿用 CLI 默认设置。编号能否解析取决于本机 agy 版本。
 

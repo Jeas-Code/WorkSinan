@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import { api } from "../lib/api";
+import { employeeSummary, matchesEmployee } from "../lib/employeeDirectory";
 import { useConfirm } from "../lib/confirm";
 import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
@@ -190,6 +191,7 @@ export default function ChatGroupsView({
 
   // 群组编辑弹窗
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [memberSearch, setMemberSearch] = useState("");
   const [editingGroup, setEditingGroup] = useState<ChatGroup | null>(null);
   const [groupForm, setGroupForm] = useState<{
     name: string;
@@ -262,14 +264,18 @@ export default function ChatGroupsView({
   const mentionOptions = useMemo<MentionOption[]>(() => {
     if (mentionQuery === null) return [];
     const enabled = activeMembers.filter((e) => e.enabled);
-    const list: MentionOption[] = enabled.map((e) => ({
+    const q = mentionQuery.trim().toLowerCase();
+    const matches = enabled.filter(e => matchesEmployee(e, q));
+    // 输入完整标识时，优先于简介或技能包含该关键词的其他员工。
+    if (q) matches.sort((a, b) => Number(b.handle.toLowerCase() === q) - Number(a.handle.toLowerCase() === q));
+    const list: MentionOption[] = matches.map((e) => ({
       key: e.id,
       handle: e.handle,
       name: e.name,
-      role: e.role || "数字员工",
+      role: employeeSummary(e),
       color: e.avatarColor,
     }));
-    if (enabled.length > 1) {
+    if (enabled.length > 1 && ("全体成员".includes(q) || q === "all")) {
       list.push({
         key: "__all__",
         handle: "全体",
@@ -278,14 +284,7 @@ export default function ChatGroupsView({
         color: "violet",
       });
     }
-    const q = mentionQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (item) =>
-        item.handle.toLowerCase().includes(q) ||
-        item.name.toLowerCase().includes(q) ||
-        item.role.toLowerCase().includes(q),
-    );
+    return list;
   }, [mentionQuery, activeMembers]);
 
   const loadBase = useCallback(async () => {
@@ -467,6 +466,7 @@ export default function ChatGroupsView({
       pinned: false,
       contextMessageLimit: 15,
     });
+    setMemberSearch("");
     setGroupModalOpen(true);
   };
 
@@ -480,6 +480,7 @@ export default function ChatGroupsView({
       pinned: group.pinned,
       contextMessageLimit: group.contextMessageLimit || 15,
     });
+    setMemberSearch("");
     setGroupModalOpen(true);
   };
 
@@ -1476,7 +1477,7 @@ export default function ChatGroupsView({
               {mentionQuery !== null && mentionOptions.length > 0 ? (
                 <div className="absolute bottom-full left-5 z-20 mb-2 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
                   <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] font-medium text-slate-400">
-                    选择要 @ 的数字员工（↑↓ 选择，Enter 确认）
+                    搜索岗位、技能或姓名（↑↓ 选择，Enter 确认）
                   </div>
                   <div className="max-h-56 overflow-y-auto p-1">
                     {mentionOptions.map((opt, idx) => (
@@ -1507,7 +1508,7 @@ export default function ChatGroupsView({
                               @{opt.handle}
                             </span>
                           </div>
-                          <p className="truncate text-[10px] text-slate-400">{opt.role}</p>
+                          <p className="truncate text-[10px] text-slate-500" title={opt.role}>{opt.role}</p>
                         </div>
                       </button>
                     ))}
@@ -1690,7 +1691,7 @@ export default function ChatGroupsView({
                           @{emp.handle}
                         </span>
                       </p>
-                      <p className="truncate text-[10px] text-slate-400">{emp.role}</p>
+                      <p className="truncate text-[10px] text-slate-500" title={employeeSummary(emp)}>{employeeSummary(emp)}</p>
                     </div>
                   </button>
                 ))}
@@ -1782,9 +1783,11 @@ export default function ChatGroupsView({
             </div>
           </Field>
           <div>
-            <p className="mb-2 text-xs font-medium text-slate-600">选择群成员（数字员工）</p>
+            <p className="mb-2 text-xs font-medium text-slate-600">选择群成员 · {groupForm.memberIds.length || "全部启用员工"}</p>
+            <input className={cn(inputClass, "mb-2")} value={memberSearch} aria-label="搜索群成员"
+              placeholder="按部门、姓名、技能或交付物筛选，已选成员保留" onChange={e => setMemberSearch(e.target.value)} />
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {employees.map((emp) => {
+              {employees.filter(emp => matchesEmployee(emp, memberSearch)).map((emp) => {
                 const checked = groupForm.memberIds.includes(emp.id);
                 return (
                   <label
@@ -1819,7 +1822,7 @@ export default function ChatGroupsView({
                       <p className="truncate text-xs font-medium text-slate-800">
                         {emp.name} <span className="font-mono text-[10px] text-indigo-600">@{emp.handle}</span>
                       </p>
-                      <p className="truncate text-[10px] text-slate-400">{emp.role}</p>
+                      <p className="truncate text-[10px] text-slate-500" title={employeeSummary(emp)}>{employeeSummary(emp)}</p>
                     </div>
                   </label>
                 );

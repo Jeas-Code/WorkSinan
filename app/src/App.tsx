@@ -13,6 +13,7 @@ import {
   Palette,
   Settings2,
   Sparkles,
+  Target,
   XCircle,
 } from "lucide-react";
 import { api } from "./lib/api";
@@ -58,6 +59,7 @@ import TasksView from "./views/TasksView";
 
 // 非首屏主视图按需懒加载，减小首屏 JS 体积
 const BoardView = lazy(() => import("./views/BoardView"));
+const GoalsView = lazy(() => import("./views/GoalsView"));
 const ChatGroupsView = lazy(() => import("./views/ChatGroupsView"));
 const EmployeesView = lazy(() => import("./views/EmployeesView"));
 const KnowledgeView = lazy(() => import("./views/KnowledgeView"));
@@ -68,6 +70,7 @@ const SettingsView = lazy(() => import("./views/SettingsView"));
 type ViewKey =
   | "tasks"
   | "board"
+  | "goals"
   | "chat"
   | "employees"
   | "knowledge"
@@ -88,6 +91,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { key: "tasks", label: "任务工作台", icon: LayoutDashboard },
   { key: "board", label: "任务看板", icon: BarChart3 },
+  { key: "goals", label: "长期目标", icon: Target },
   { key: "chat", label: "聊天群组", icon: MessageSquare },
   { key: "employees", label: "数字员工", icon: Bot },
   { key: "knowledge", label: "知识库", icon: BookOpen },
@@ -586,10 +590,24 @@ export default function App() {
                   notify={notify}
                   initialTaskId={pendingTaskId}
                   onConsumeInitialTaskId={() => setPendingTaskId(null)}
+                  onOpenGoals={() => setView("goals")}
+                  onOpenGroup={(groupId) => {
+                    setActiveChatGroupId(groupId);
+                    setView("chat");
+                  }}
                 />
               )}
               {view === "board" && (
                 <BoardView bootstrap={bootstrap} notify={notify} />
+              )}
+              {view === "goals" && (
+                <GoalsView
+                  notify={notify}
+                  onOpenGroup={(groupId) => {
+                    setActiveChatGroupId(groupId);
+                    setView("chat");
+                  }}
+                />
               )}
               {view === "chat" && (
                 <ChatGroupsView

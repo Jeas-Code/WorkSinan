@@ -51,13 +51,14 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 
 ## 界面导览
 
-左侧导航固定八个入口，覆盖从知识沉淀、多员工协作、任务调度到效率复盘的完整链路：
+左侧导航固定九个入口，覆盖从知识沉淀、长期目标协同、多员工群聊、任务调度到效率复盘的完整链路：
 
 | 页面 | 主要用途 |
 | --- | --- |
-| 任务工作台 | 查看司南主动简报、新建待办或拉起 Playbook 流水线、指派数字员工、配置高级自治策略与项目记忆卡、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
+| 任务工作台 | 查看司南主动简报（含长期目标与每日站会进展）、新建待办或拉起 Playbook 流水线、指派数字员工、配置高级自治策略与项目记忆卡、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
 | 任务看板 | 按时间、状态、AI 工具、数字员工、任务来源（工作台 / 群聊）、分类标签、工作目录与优先级多维统计任务量、执行时长、交付周期与效率排行 |
-| 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、查看实时运行日志与关联任务卡片；非当前群收到数字员工新回复时展示微信风格红点与未读数量；用户消息支持右键复制 / 重新编辑 / 删除 |
+| 长期目标 | 跨群统一管理 AI 团队的长期目标、每日站会心跳排期、单轮 `@` 接力跳数与每日协作轮次预算护栏、活状态看板行内编辑及一键发起站会/直达群聊 |
+| 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、支持 AI 自主 `@` 同事多跳协同与静默巡检、在右侧栏管理本群长期目标、查看实时运行日志与关联任务卡片；非当前群收到数字员工新回复时展示微信风格红点与未读数量；用户消息支持右键复制 / 重新编辑 / 删除 |
 | 数字员工 | 按主能力、部门、分工状态或权限筛选，编辑人设、岗位资料、技能 SOP、执行模式与权限，查看 MCP 白名单 |
 | 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入（含 PDF） |
 | 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务（或自动提取）、批量导入已有纪要 |
@@ -252,7 +253,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **21**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）。
+当前 schema 版本为 **22**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）。
 
 ## MCP 与 Webhook 集成
 
@@ -352,6 +353,7 @@ app/src/
 └── views/
     ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片（内置「AI 私聊记录」模式切换）
     ├── PrivateChatsView.tsx       # AI 私聊记录：悬浮助手与 1v1 历史会话检索（按工具/员工、内容、创建日期）与续聊
+    ├── GoalsView.tsx              # 长期目标总览：跨群目标 KPI、活状态看板行内编辑、每日轮次预算与一键站会
     ├── EmployeesView.tsx          # 数字员工管理：分类、岗位模板、交付要求、技能与权限
     ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与持久化 AI 快捷对话（含历史抽屉与知识库/MCP 开关）
     ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 导入导出弹窗、详情抽屉与表单字段
@@ -359,8 +361,8 @@ app/src/
     ├── monitor/                   # 工具探测、实时流量监控（TrafficMonitorSection）、额度卡片与消耗流水
     └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
-├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / watch_folders
-├── db/                            # SQLite 模块：migrations(v21) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / quick_chat / watch_folders
+├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / goals / watch_folders
+├── db/                            # SQLite 模块：migrations(v22) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
 ├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、20 个 tools 与 Webhook 自动建单/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
@@ -391,7 +393,7 @@ app/src-tauri/src/
 - 发布与包分发（`.github/workflows/release.yml` & `docs/RELEASE_CHECKLIST.md`）：推送 `v*.*.*` 标签后自动构建 macOS（Apple Silicon / Intel）与 Windows（NSIS / MSI）安装包并发布 GitHub Release，同时将 `packages/worksinan-mcp`（`@jeas-code/worksinan-mcp` Stdio-to-HTTP MCP 桥接与健康检查 CLI）发布至 GitHub Packages；发布门禁会复跑前端/Rust 检查、文档一致性、依赖安全审计与桥接器测试，正式发布缺少 Tauri 更新签名密钥时会主动失败；支持在设置页开启启动自动检查更新并一键验签升级。
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、前端依赖高危审计、ESLint、Vitest、前端构建、MCP 桥接器测试、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
-- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v21 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 Webhook 鉴权与公网隧道 MCP 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
+- Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v22 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、长期目标、外部监控目录）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环及 Webhook 鉴权与公网隧道 MCP 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/api`（外观同步 Tauri 命令参数键契约回归）、`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
   - 缩窄快捷对话悬浮窗，确认长日志路径和错误代码块在气泡内换行，消息区不出现横向滚动条。

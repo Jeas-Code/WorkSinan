@@ -186,6 +186,36 @@ pub fn start_scheduler(
                     }
                 }
 
+                // 1.5 检查并触发到期的长期目标心跳（每日站会 / 定期巡检 + A2A 协同接力）
+                let due_goals = match db.lock() {
+                    Ok(conn) => db::list_due_goals(&conn, &now_str).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                for goal in due_goals {
+                    match crate::chat_orchestrator::trigger_goal_heartbeat(
+                        &app, &db, &cfg, &running, &goal.id, false,
+                    ) {
+                        Ok(_) => {
+                            append_patrol_log(
+                                &cfg,
+                                &format!(
+                                    "[scheduler] 已触发长期目标站会：{} ({})",
+                                    goal.title, goal.id
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            append_patrol_log(
+                                &cfg,
+                                &format!(
+                                    "[scheduler] 跳过长期目标站会 {} ({}): {}",
+                                    goal.title, goal.id, err
+                                ),
+                            );
+                        }
+                    }
+                }
+
                 // 2. 扫描待办队列并按优先级派发
                 let pending = match db.lock() {
                     Ok(conn) => db::pending_tasks(&conn, 100).unwrap_or_default(),

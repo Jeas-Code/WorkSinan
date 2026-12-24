@@ -829,6 +829,27 @@ pub struct DigestQuotaAlert {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DigestGoalItem {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub owner_employee_id: String,
+    pub owner_name: String,
+    pub schedule_kind: String,
+    pub schedule_value: String,
+    pub turns_used_today: i64,
+    pub daily_turn_budget: i64,
+    pub max_hops: i64,
+    pub current_state: String,
+    pub last_heartbeat_at: Option<String>,
+    pub next_heartbeat_at: Option<String>,
+    pub needs_human: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DailyDigestDto {
     pub generated_at: String,
     pub completed_24h: Vec<DigestTaskItem>,
@@ -839,6 +860,113 @@ pub struct DailyDigestDto {
     pub active_triggers: usize,
     pub next_trigger_at: Option<String>,
     pub quota_alerts: Vec<DigestQuotaAlert>,
+    pub active_goals: usize,
+    pub goals_needing_human: usize,
+    pub next_goal_heartbeat_at: Option<String>,
+    pub goal_highlights: Vec<DigestGoalItem>,
+}
+
+fn build_daily_digest_goals(
+    conn: &rusqlite::Connection,
+    since_24h: &str,
+) -> (usize, usize, Option<String>, Vec<DigestGoalItem>) {
+    let goals = db::list_goals(conn, None).unwrap_or_default();
+    if goals.is_empty() {
+        return (0, 0, None, Vec::new());
+    }
+    let group_names: std::collections::HashMap<String, String> = db::list_chat_groups(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| (g.id, g.name))
+        .collect();
+    let emp_names: std::collections::HashMap<String, String> = db::list_employees(conn, false)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id, format!("{} (@{})", e.name, e.handle)))
+        .collect();
+
+    let active_goals = goals.iter().filter(|g| g.status == "active").count();
+    let next_goal_heartbeat_at = goals
+        .iter()
+        .filter(|g| g.status == "active")
+        .filter_map(|g| g.next_heartbeat_at.as_ref())
+        .min()
+        .cloned();
+
+    // 缓存每个群组最近 24h 员工消息是否请求人类拍板，避免同群多目标重复查询
+    let mut group_needs_human_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut items: Vec<(u8, String, DigestGoalItem)> = Vec::new();
+    let mut goals_needing_human = 0usize;
+
+    for g in goals {
+        if g.status == "archived" {
+            continue;
+        }
+        let group_flagged = *group_needs_human_cache
+            .entry(g.group_id.clone())
+            .or_insert_with(|| {
+                db::list_chat_messages(conn, &g.group_id, 15)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|m| {
+                        m.sender_type == "employee"
+                            && m.created_at.as_str() >= since_24h
+                            && crate::chat_orchestrator::needs_human_attention(&m.content)
+                    })
+            });
+        let needs_human = g.status != "completed"
+            && (group_flagged || crate::chat_orchestrator::needs_human_attention(&g.current_state));
+        if needs_human {
+            goals_needing_human += 1;
+        }
+        let rank = match (needs_human, g.status.as_str()) {
+            (true, "active") => 0,
+            (true, _) => 1,
+            (false, "active") => 2,
+            (false, "paused") => 3,
+            _ => 4,
+        };
+        let group_name = group_names
+            .get(&g.group_id)
+            .cloned()
+            .unwrap_or_else(|| "未命名群组".to_string());
+        let owner_name = emp_names
+            .get(&g.owner_employee_id)
+            .cloned()
+            .unwrap_or_else(|| "未指定".to_string());
+        let updated_at = g.updated_at.clone();
+        items.push((
+            rank,
+            updated_at,
+            DigestGoalItem {
+                id: g.id,
+                title: g.title,
+                status: g.status,
+                group_id: g.group_id,
+                group_name,
+                owner_employee_id: g.owner_employee_id,
+                owner_name,
+                schedule_kind: g.schedule_kind,
+                schedule_value: g.schedule_value,
+                turns_used_today: g.turns_used_today,
+                daily_turn_budget: g.daily_turn_budget,
+                max_hops: g.max_hops,
+                current_state: g.current_state,
+                last_heartbeat_at: g.last_heartbeat_at,
+                next_heartbeat_at: g.next_heartbeat_at,
+                needs_human,
+            },
+        ));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let goal_highlights = items.into_iter().take(6).map(|(_, _, item)| item).collect();
+    (
+        active_goals,
+        goals_needing_human,
+        next_goal_heartbeat_at,
+        goal_highlights,
+    )
 }
 
 fn read_result_excerpt(root: &std::path::Path, task: &Task) -> String {
@@ -928,6 +1056,9 @@ pub fn get_daily_digest(state: State<'_, AppState>) -> Result<DailyDigestDto, St
         }
     }
 
+    let (active_goals, goals_needing_human, next_goal_heartbeat_at, goal_highlights) =
+        build_daily_digest_goals(&conn, &since_24h);
+
     Ok(DailyDigestDto {
         generated_at: db::now_string(),
         completed_24h,
@@ -938,6 +1069,10 @@ pub fn get_daily_digest(state: State<'_, AppState>) -> Result<DailyDigestDto, St
         active_triggers,
         next_trigger_at,
         quota_alerts,
+        active_goals,
+        goals_needing_human,
+        next_goal_heartbeat_at,
+        goal_highlights,
     })
 }
 
@@ -991,4 +1126,99 @@ pub fn save_project_memory(
         content,
         path: path.to_string_lossy().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_daily_digest_goals;
+    use crate::db::{self, ChatGroupInput, ChatMessage, GoalInput};
+
+    #[test]
+    fn daily_digest_goals_aggregates_active_counts_and_human_escalations() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("digest_goals.db")).unwrap();
+        let emps = db::seed_default_employees(&conn, true).unwrap();
+        let owner = &emps[0];
+        let group = db::insert_chat_group(
+            &conn,
+            &ChatGroupInput {
+                name: "核心研发群".to_string(),
+                description: Some(String::new()),
+                default_work_dir: None,
+                member_ids: Some(vec![owner.id.clone()]),
+                context_message_limit: Some(15),
+                pinned: None,
+            },
+        )
+        .unwrap();
+
+        let g1 = db::insert_goal(
+            &conn,
+            &GoalInput {
+                title: "冲刺 v0.4 版本".to_string(),
+                description: "完成 Phase 3".to_string(),
+                success_criteria: "测试全绿".to_string(),
+                status: Some("active".to_string()),
+                group_id: group.id.clone(),
+                owner_employee_id: owner.id.clone(),
+                work_dir: None,
+                schedule_kind: Some("daily".to_string()),
+                schedule_value: Some("09:30".to_string()),
+                max_hops: Some(3),
+                daily_turn_budget: Some(10),
+                current_state: Some("常规推进中".to_string()),
+            },
+        )
+        .unwrap();
+        let g2 = db::insert_goal(
+            &conn,
+            &GoalInput {
+                title: "上线前合规确认".to_string(),
+                description: String::new(),
+                success_criteria: String::new(),
+                status: Some("paused".to_string()),
+                group_id: group.id.clone(),
+                owner_employee_id: owner.id.clone(),
+                work_dir: None,
+                schedule_kind: Some("daily".to_string()),
+                schedule_value: Some("10:00".to_string()),
+                max_hops: Some(2),
+                daily_turn_budget: Some(5),
+                current_state: Some("[[NEED_HUMAN]] 请确认发布窗口".to_string()),
+            },
+        )
+        .unwrap();
+
+        let now = db::now_string();
+        db::insert_chat_message(
+            &conn,
+            &ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                group_id: group.id.clone(),
+                sender_type: "employee".to_string(),
+                sender_id: owner.id.clone(),
+                content: "接口已修好，请 @用户 确认是否今晚发版".to_string(),
+                mentions: Vec::new(),
+                reply_to_id: None,
+                linked_task_ids: Vec::new(),
+                tool_calls_log: Vec::new(),
+                attachments: Vec::new(),
+                status: "done".to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        )
+        .unwrap();
+
+        let (active_cnt, need_human_cnt, next_hb, highlights) =
+            build_daily_digest_goals(&conn, "2000-01-01 00:00:00");
+        assert_eq!(active_cnt, 1);
+        assert_eq!(need_human_cnt, 2);
+        assert!(next_hb.is_some());
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].id, g1.id);
+        assert!(highlights[0].needs_human);
+        assert_eq!(highlights[0].group_name, "核心研发群");
+        assert_eq!(highlights[1].id, g2.id);
+    }
 }

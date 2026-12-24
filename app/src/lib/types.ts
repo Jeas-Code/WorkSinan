@@ -831,6 +831,25 @@ export interface DigestQuotaAlert {
   message: string;
 }
 
+export interface DigestGoalItem {
+  id: string;
+  title: string;
+  status: string;
+  groupId: string;
+  groupName: string;
+  ownerEmployeeId: string;
+  ownerName: string;
+  scheduleKind: string;
+  scheduleValue: string;
+  turnsUsedToday: number;
+  dailyTurnBudget: number;
+  maxHops: number;
+  currentState: string;
+  lastHeartbeatAt?: string | null;
+  nextHeartbeatAt?: string | null;
+  needsHuman: boolean;
+}
+
 export interface DailyDigest {
   generatedAt: string;
   completed24h: DigestTaskItem[];
@@ -841,6 +860,10 @@ export interface DailyDigest {
   activeTriggers: number;
   nextTriggerAt?: string | null;
   quotaAlerts: DigestQuotaAlert[];
+  activeGoals: number;
+  goalsNeedingHuman: number;
+  nextGoalHeartbeatAt?: string | null;
+  goalHighlights: DigestGoalItem[];
 }
 
 export interface ProjectMemory {
@@ -1333,4 +1356,43 @@ export interface QuickChatSessionPatch {
   workDir?: string | null;
   clearWorkDir?: boolean;
   enableWorkspaceMcp?: boolean;
+}
+
+export type GoalStatus = "active" | "paused" | "completed" | "archived";
+
+export interface Goal {
+  id: string;
+  title: string;
+  description: string;
+  successCriteria: string;
+  status: GoalStatus | string;
+  groupId: string;
+  ownerEmployeeId: string;
+  workDir?: string | null;
+  scheduleKind: "daily" | "weekly" | "interval" | string;
+  scheduleValue: string;
+  maxHops: number;
+  dailyTurnBudget: number;
+  turnsUsedToday: number;
+  turnsDate: string;
+  currentState: string;
+  lastHeartbeatAt?: string | null;
+  nextHeartbeatAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoalInput {
+  title: string;
+  description?: string;
+  successCriteria?: string;
+  status?: GoalStatus | string;
+  groupId: string;
+  ownerEmployeeId: string;
+  workDir?: string | null;
+  scheduleKind?: "daily" | "weekly" | "interval" | string;
+  scheduleValue?: string;
+  maxHops?: number;
+  dailyTurnBudget?: number;
+  currentState?: string;
 }

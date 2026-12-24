@@ -212,6 +212,7 @@ pub fn send_chat_message(
             group,
             user_message: user_message.clone(),
             targets,
+            a2a: None,
         });
     }
 
@@ -390,6 +391,7 @@ pub fn edit_chat_message(
             group,
             user_message: user_message.clone(),
             targets,
+            a2a: None,
         });
     }
 

@@ -63,6 +63,8 @@ interface Props {
   notify: (message: string, tone?: ToastTone) => void;
   initialTaskId?: string | null;
   onConsumeInitialTaskId?: () => void;
+  onOpenGoals?: () => void;
+  onOpenGroup?: (groupId: string) => void;
 }
 
 const TASK_PROGRESS_EVENTS = ["task-updated", "task-output"] as const;
@@ -72,6 +74,8 @@ export default function TasksView({
   notify,
   initialTaskId,
   onConsumeInitialTaskId,
+  onOpenGoals,
+  onOpenGroup,
 }: Props) {
   const confirm = useConfirm();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -571,6 +575,8 @@ export default function TasksView({
           refreshSignal={digestTick}
           onOpenReviewFilter={() => setFilter("waiting_review")}
           onOpenAdvisor={() => setShowAdvisor(true)}
+          onOpenGoals={onOpenGoals}
+          onOpenGroup={onOpenGroup}
           onTasksMutated={() => void loadTasks()}
           notify={notify}
           onSelectClarification={(taskId) => {

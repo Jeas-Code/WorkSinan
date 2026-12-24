@@ -15,16 +15,20 @@ import {
   GitBranch,
   Lightbulb,
   Loader2,
+  MessageSquare,
   MessageSquareMore,
   Pencil,
+  Play,
   Plus,
   Radar,
   Sparkles,
+  Target,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useConfirm } from "../../lib/confirm";
+import { useTauriEvent } from "../../lib/useTauriEvent";
 import type {
   Bootstrap,
   DailyDigest,
@@ -73,6 +77,8 @@ export function DailyDigestBanner({
   onSelectClarification,
   onOpenReviewFilter,
   onOpenAdvisor,
+  onOpenGoals,
+  onOpenGroup,
   onTasksMutated,
   notify,
 }: {
@@ -80,6 +86,8 @@ export function DailyDigestBanner({
   onSelectClarification: (taskId: string) => void;
   onOpenReviewFilter: () => void;
   onOpenAdvisor: () => void;
+  onOpenGoals?: () => void;
+  onOpenGroup?: (groupId: string) => void;
   onTasksMutated: () => void;
   notify: (message: string, tone?: ToastTone) => void;
 }) {
@@ -89,6 +97,7 @@ export function DailyDigestBanner({
   const [collapsed, setCollapsed] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [reflecting, setReflecting] = useState(false);
+  const [runningGoalId, setRunningGoalId] = useState<string | null>(null);
   const [busyInsightId, setBusyInsightId] = useState("");
   const [dismissTargetId, setDismissTargetId] = useState<string | null>(null);
   const [dismissFeedback, setDismissFeedback] = useState("");
@@ -111,6 +120,23 @@ export function DailyDigestBanner({
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
+
+  useTauriEvent("goals-changed", () => {
+    void load();
+  });
+
+  const handleRunGoalHeartbeat = async (goalId: string, title: string) => {
+    setRunningGoalId(goalId);
+    try {
+      await api.runGoalHeartbeatNow(goalId);
+      notify(`已发起「${title}」站会，AI 团队正在群内自主协同`, "success");
+      await load();
+    } catch (error) {
+      notify(`发起站会失败：${errText(error)}`, "error");
+    } finally {
+      setRunningGoalId(null);
+    }
+  };
 
   const handleScan = async () => {
     setScanning(true);
@@ -210,6 +236,27 @@ export function DailyDigestBanner({
             <span className="inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
               <Lightbulb size={11} /> 优化建议 {insights.length}
             </span>
+          ) : null}
+          {digest.activeGoals > 0 ? (
+            <button
+              type="button"
+              onClick={onOpenGoals}
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-100/80 px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-200/70"
+            >
+              <Target size={11} /> 长期目标 {digest.activeGoals}
+              {digest.nextGoalHeartbeatAt
+                ? `（下次 ${digest.nextGoalHeartbeatAt.slice(5, 16)}）`
+                : ""}
+            </button>
+          ) : null}
+          {digest.goalsNeedingHuman > 0 ? (
+            <button
+              type="button"
+              onClick={onOpenGoals}
+              className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-200/80"
+            >
+              <AlertTriangle size={11} /> 目标待确认 {digest.goalsNeedingHuman}
+            </button>
           ) : null}
           {digest.activeTriggers > 0 ? (
             <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
@@ -402,6 +449,84 @@ export function DailyDigestBanner({
                     {item.summary ? ` — ${item.summary}` : ""}
                   </p>
                 ))}
+              </div>
+            ) : null}
+
+            {digest.goalHighlights.length > 0 ? (
+              <div className="space-y-1.5 md:col-span-2">
+                <div className="flex items-center justify-between">
+                  <p className="flex items-center gap-1 font-medium text-indigo-800">
+                    <Target size={12} /> 长期目标与每日站会进展
+                  </p>
+                  {onOpenGoals ? (
+                    <button
+                      type="button"
+                      onClick={onOpenGoals}
+                      className="text-[11px] font-medium text-indigo-600 hover:underline"
+                    >
+                      查看全部目标 →
+                    </button>
+                  ) : null}
+                </div>
+                <div className="grid gap-2 md:grid-cols-2">
+                  {digest.goalHighlights.slice(0, 4).map((goal) => (
+                    <div
+                      key={goal.id}
+                      className={cn(
+                        "rounded-xl border bg-white/95 p-2.5 shadow-xs",
+                        goal.needsHuman ? "border-amber-300 bg-amber-50/40" : "border-indigo-100",
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate font-semibold text-slate-800">
+                              {goal.title}
+                            </span>
+                            {goal.needsHuman ? (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                                待你确认
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="mt-0.5 text-[10.5px] text-slate-500">
+                            {goal.groupName} · {goal.ownerName} · 今日 {goal.turnsUsedToday}/
+                            {goal.dailyTurnBudget} 轮
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={runningGoalId === goal.id}
+                            onClick={() => void handleRunGoalHeartbeat(goal.id, goal.title)}
+                            className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                          >
+                            {runningGoalId === goal.id ? (
+                              <Loader2 size={10} className="animate-spin" />
+                            ) : (
+                              <Play size={10} />
+                            )}
+                            站会
+                          </button>
+                          {onOpenGroup ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenGroup(goal.groupId)}
+                              className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-600"
+                            >
+                              <MessageSquare size={10} /> 群聊
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                      {goal.currentState ? (
+                        <p className="mt-1.5 line-clamp-2 whitespace-pre-wrap text-[10.5px] leading-4 text-slate-600">
+                          {goal.currentState}
+                        </p>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : null}
 

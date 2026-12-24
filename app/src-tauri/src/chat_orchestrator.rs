@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,7 +15,7 @@ use crate::cloud_llm;
 use crate::config::{self, ConfigBundle, ToolDef};
 use crate::db::{self, ChatGroup, ChatMessage, ChatToolCallLog, DigitalEmployee};
 use crate::mcp::{self, McpShared};
-use crate::runner::{self, RunningProc};
+use crate::runner::{self, EventSink, RunningProc};
 use crate::{workspace, AppSink};
 
 const RUNNING_KEY_PREFIX: &str = "chat:";
@@ -381,6 +381,76 @@ pub fn build_chat_context_md_with_embedding(
             .join(", ");
         out.push_str(&format!("- 已授权 MCP 工具：{listed}\n"));
     }
+
+    let peers: Vec<&DigitalEmployee> = group
+        .member_ids
+        .iter()
+        .filter_map(|id| employees_by_id.get(id))
+        .filter(|e| e.enabled)
+        .collect();
+    if !peers.is_empty() {
+        out.push_str("\n## 同群协作成员\n\n");
+        for peer in &peers {
+            let self_tag = if peer.id == employee.id {
+                "（你自己）"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- **{}** (`@{}`) — {}{}\n",
+                peer.name, peer.handle, peer.role, self_tag
+            ));
+        }
+    }
+
+    let active_goals: Vec<db::Goal> = db::list_goals(conn, Some(&group.id))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| g.status == "active")
+        .collect();
+    if !active_goals.is_empty() {
+        out.push_str("\n## 当前长期目标（Goal）\n\n");
+        for g in active_goals.iter().take(3) {
+            out.push_str(&format!("### {}\n\n", g.title));
+            if !g.description.trim().is_empty() {
+                out.push_str(&format!("- 目标说明：{}\n", g.description.trim()));
+            }
+            if !g.success_criteria.trim().is_empty() {
+                out.push_str(&format!("- 验收标准：{}\n", g.success_criteria.trim()));
+            }
+            out.push_str(&format!(
+                "- 巡检频率：`{}` `{}` | 今日协作轮次：{}/{}\n",
+                g.schedule_kind, g.schedule_value, g.turns_used_today, g.daily_turn_budget
+            ));
+            if !g.current_state.trim().is_empty() {
+                let clipped: String = g.current_state.chars().take(4000).collect();
+                out.push_str(&format!(
+                    "\n#### 当前最新进展与阻塞\n\n{}\n",
+                    clipped.trim()
+                ));
+                if g.current_state.chars().count() > 4000 {
+                    out.push_str("\n…（目标状态已截断）\n");
+                }
+            }
+            out.push('\n');
+        }
+    }
+
+    if peers.len() >= 2 || !active_goals.is_empty() {
+        out.push_str("\n## 团队自主协作协议\n\n");
+        out.push_str(
+            "- **跨角色接力**：只有当你确实需要同群同事核实信息、评审改动或接手下一步工作时，才在回复中直接 `@对方handle` 并明确写出具体问题或交付物；严禁无意义寒暄或重复 `@` 自己。\n",
+        );
+        out.push_str(
+            "- **静默巡检**：若本次为定期站会/巡检且经检查无新增进展、无风险、也无需打扰同事，请直接回复 `[[SILENT]]`。\n",
+        );
+        out.push_str(
+            "- **更新长期目标状态**：若你是本次站会负责人或完成了阶段性推进，可在回复末尾附带 `[[GOAL_STATE]]` ... `[[/GOAL_STATE]]` 区块（简明列出已完成、进行中、待确认/阻塞、下一步），系统会自动同步到长期目标看板。\n",
+        );
+        out.push_str(
+            "- **升级人类决策**：遇到需要用户拍板、授权或外部依赖卡死时，在回复中标记 `[[NEED_HUMAN]]` 或 `@用户` 并写清需要确认的选项，系统会主动弹窗提醒用户。\n",
+        );
+    }
     out
 }
 
@@ -745,6 +815,116 @@ fn finalize_cli_chat_reply(
     }
 }
 
+pub const DEFAULT_A2A_MAX_HOPS: usize = 2;
+const MAX_A2A_FANOUT_PER_HOP: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct A2aPolicy {
+    pub goal_id: Option<String>,
+    pub max_hops: usize,
+}
+
+impl Default for A2aPolicy {
+    fn default() -> Self {
+        Self {
+            goal_id: None,
+            max_hops: DEFAULT_A2A_MAX_HOPS,
+        }
+    }
+}
+
+pub fn is_silent_reply(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.contains("[[SILENT]]") || upper.contains("[[NO_ACTION]]")
+}
+
+pub fn extract_goal_state_update(content: &str) -> Option<String> {
+    const START: &str = "[[GOAL_STATE]]";
+    const END: &str = "[[/GOAL_STATE]]";
+    let s = content.find(START)?;
+    let after = &content[s + START.len()..];
+    let e = after.find(END)?;
+    let body = after[..e].trim();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+pub fn strip_goal_state_block(content: &str) -> String {
+    const START: &str = "[[GOAL_STATE]]";
+    const END: &str = "[[/GOAL_STATE]]";
+    let Some(s) = content.find(START) else {
+        return content.to_string();
+    };
+    let after = &content[s + START.len()..];
+    let Some(e) = after.find(END) else {
+        return content.to_string();
+    };
+    let before = content[..s].trim_end();
+    let rest = after[e + END.len()..].trim_start();
+    match (before.is_empty(), rest.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => rest.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => format!("{before}\n\n{rest}"),
+    }
+}
+
+pub fn needs_human_attention(content: &str) -> bool {
+    let upper = content.to_ascii_uppercase();
+    if upper.contains("[[NEED_HUMAN]]") {
+        return true;
+    }
+    for token in ["@用户", "@老板", "@human", "@HUMAN", "@Human"] {
+        let mut start = 0;
+        while let Some(pos) = content[start..].find(token) {
+            let abs = start + pos;
+            let prev_ok = content[..abs]
+                .chars()
+                .next_back()
+                .map(|c| !c.is_ascii_alphanumeric())
+                .unwrap_or(true);
+            if prev_ok {
+                return true;
+            }
+            start = abs + token.len();
+        }
+    }
+    false
+}
+
+pub fn extract_a2a_handoff_targets(
+    content: &str,
+    sender_id: &str,
+    members: &[DigitalEmployee],
+    visited_edges: &HashSet<(String, String)>,
+) -> Vec<DigitalEmployee> {
+    if is_silent_reply(content) {
+        return Vec::new();
+    }
+    let mentioned = parse_mentions(content, members);
+    let mut out = Vec::new();
+    for emp in mentioned {
+        if !emp.enabled || emp.id == sender_id {
+            continue;
+        }
+        if visited_edges.contains(&(sender_id.to_string(), emp.id.clone())) {
+            continue;
+        }
+        out.push(emp);
+        if out.len() >= MAX_A2A_FANOUT_PER_HOP {
+            break;
+        }
+    }
+    out
+}
+
 pub struct RelayContext {
     pub app: AppHandle,
     pub db: Arc<Mutex<Connection>>,
@@ -753,6 +933,7 @@ pub struct RelayContext {
     pub group: ChatGroup,
     pub user_message: ChatMessage,
     pub targets: Vec<DigitalEmployee>,
+    pub a2a: Option<A2aPolicy>,
 }
 
 static WORK_DIR_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -974,7 +1155,13 @@ async fn wait_upstream_tasks_for_relay(
     }
 }
 
-/// 异步启动群聊数字员工执行（可控并行 + 同目录写互斥 + 多员工串行接力 + 上游失败熔断 + 全阶段可即时中止）
+struct RelayTurn {
+    employee: DigitalEmployee,
+    hop: usize,
+    trigger_msg: ChatMessage,
+}
+
+/// 异步启动群聊数字员工执行（可控并行 + 同目录写互斥 + 多员工串行接力 + A2A 自主 @ 协同 + 防死循环护栏）
 pub fn spawn_group_relay(ctx: RelayContext) {
     let relay_cancel = register_relay_cancel(&ctx.group.id, &ctx.user_message.id);
     tauri::async_runtime::spawn(async move {
@@ -983,11 +1170,75 @@ pub fn spawn_group_relay(ctx: RelayContext) {
             handle: relay_cancel.clone(),
         };
 
-        for (idx, employee) in ctx.targets.iter().enumerate() {
+        let policy = ctx.a2a.clone().unwrap_or_default();
+        let (group_members, fallback_goal_id) = match ctx.db.lock() {
+            Ok(conn) => {
+                let all = db::list_employees(&conn, true).unwrap_or_default();
+                let member_set: HashSet<&str> =
+                    ctx.group.member_ids.iter().map(String::as_str).collect();
+                let members: Vec<DigitalEmployee> = all
+                    .into_iter()
+                    .filter(|e| member_set.contains(e.id.as_str()))
+                    .collect();
+                let single_active_goal = if policy.goal_id.is_none() {
+                    let active: Vec<db::Goal> = db::list_goals(&conn, Some(&ctx.group.id))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|g| g.status == "active")
+                        .collect();
+                    if active.len() == 1 {
+                        Some(active[0].id.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (members, single_active_goal)
+            }
+            Err(_) => (Vec::new(), None),
+        };
+        let state_goal_id = policy.goal_id.clone().or(fallback_goal_id);
+
+        let mut queue: VecDeque<RelayTurn> = ctx
+            .targets
+            .iter()
+            .cloned()
+            .map(|employee| RelayTurn {
+                employee,
+                hop: 0,
+                trigger_msg: ctx.user_message.clone(),
+            })
+            .collect();
+        let mut visited_edges: HashSet<(String, String)> = HashSet::new();
+
+        while let Some(turn) = queue.pop_front() {
             if relay_cancel.is_cancelled() {
                 break;
             }
 
+            if let Some(ref gid) = policy.goal_id {
+                let today = db::today_date_string();
+                let allowed = ctx
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|conn| db::consume_goal_turn_budget(&conn, gid, &today).ok())
+                    .unwrap_or(false);
+                if !allowed {
+                    emit_system_notice(
+                        &ctx,
+                        "今日长期目标自主协作轮次预算已用完，已暂停后续接力（可在右侧目标面板调高预算或明日继续）。"
+                            .to_string(),
+                        Vec::new(),
+                    );
+                    let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+                    break;
+                }
+                let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+            }
+
+            let employee = &turn.employee;
             // 仅在 full_local CLI 操作同一本地工作目录时按目录粒度串行排队，其余场景直接并行
             let dir_lock_arc =
                 relay_serial_lock_key(&ctx.group, employee).map(|key| work_dir_serial_lock(&key));
@@ -1038,7 +1289,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 sender_id: employee.id.clone(),
                 content: String::new(),
                 mentions: Vec::new(),
-                reply_to_id: Some(ctx.user_message.id.clone()),
+                reply_to_id: Some(turn.trigger_msg.id.clone()),
                 linked_task_ids: Vec::new(),
                 tool_calls_log: Vec::new(),
                 attachments: Vec::new(),
@@ -1052,9 +1303,11 @@ pub fn spawn_group_relay(ctx: RelayContext) {
             let _ = ctx.app.emit("chat-message-created", &placeholder);
 
             let outcome = if employee.runtime_mode == "cloud_llm" {
-                run_cloud_llm_reply(&ctx, employee, &reply_id, &relay_cancel).await
+                run_cloud_llm_reply(&ctx, employee, &turn.trigger_msg, &reply_id, &relay_cancel)
+                    .await
             } else {
-                run_cli_agent_reply(&ctx, employee, &reply_id, &relay_cancel).await
+                run_cli_agent_reply(&ctx, employee, &turn.trigger_msg, &reply_id, &relay_cancel)
+                    .await
             };
             drop(_dir_guard);
 
@@ -1062,21 +1315,60 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 break;
             }
 
-            let (final_status, linked_ids) = match outcome {
-                Ok((content, linked_task_ids, tool_logs, status)) => {
-                    if let Ok(conn) = ctx.db.lock() {
+            let (final_status, linked_ids, finished_msg, silent) = match outcome {
+                Ok((raw_content, linked_task_ids, tool_logs, status)) => {
+                    let mut display_content = raw_content.clone();
+                    let mut is_silent = false;
+                    if status == "done" {
+                        if let Some(state_md) = extract_goal_state_update(&raw_content) {
+                            if let Some(ref gid) = state_goal_id {
+                                if let Ok(conn) = ctx.db.lock() {
+                                    if db::update_goal_state(&conn, gid, &state_md).is_ok() {
+                                        let _ =
+                                            ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+                                    }
+                                }
+                            }
+                            let stripped = strip_goal_state_block(&raw_content);
+                            display_content = if stripped.trim().is_empty() {
+                                state_md
+                            } else {
+                                stripped
+                            };
+                        }
+                        if is_silent_reply(&display_content) {
+                            is_silent = true;
+                            display_content =
+                                "（已完成巡检，当前无新增阻塞或待办，保持静默。）".to_string();
+                        }
+                    }
+                    let saved = if let Ok(conn) = ctx.db.lock() {
                         if let Ok(Some(updated)) = db::update_chat_message(
                             &conn,
                             &reply_id,
-                            &content,
+                            &display_content,
                             &status,
                             &linked_task_ids,
                             &tool_logs,
                         ) {
                             let _ = ctx.app.emit("chat-message-updated", &updated);
+                            Some(updated)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if status == "done" && !is_silent && needs_human_attention(&display_content) {
+                        let sink = AppSink {
+                            app: ctx.app.clone(),
+                        };
+                        sink.notify(
+                            &format!("群聊「{}」需要你确认", ctx.group.name),
+                            &format!("{} 请求你介入决策或确认关键信息", employee.name),
+                        );
                     }
-                    (status, linked_task_ids)
+                    (status, linked_task_ids, saved, is_silent)
                 }
                 Err(err) => {
                     let err_content = format!("执行失败：{err}");
@@ -1092,7 +1384,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                             let _ = ctx.app.emit("chat-message-updated", &updated);
                         }
                     }
-                    ("failed".to_string(), Vec::new())
+                    ("failed".to_string(), Vec::new(), None, false)
                 }
             };
 
@@ -1100,14 +1392,33 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 break;
             }
 
-            let remaining = &ctx.targets[idx + 1..];
-            if remaining.is_empty() {
+            // 若当前回复成功、非静默且未超最大接力跳数，解析其中的 @同事 并追加到协同队列
+            if final_status == "done" && !silent && turn.hop < policy.max_hops {
+                if let Some(ref msg) = finished_msg {
+                    let next_targets = extract_a2a_handoff_targets(
+                        &msg.content,
+                        &employee.id,
+                        &group_members,
+                        &visited_edges,
+                    );
+                    for next_emp in next_targets {
+                        visited_edges.insert((employee.id.clone(), next_emp.id.clone()));
+                        queue.push_back(RelayTurn {
+                            employee: next_emp,
+                            hop: turn.hop + 1,
+                            trigger_msg: msg.clone(),
+                        });
+                    }
+                }
+            }
+
+            if queue.is_empty() {
                 continue;
             }
 
-            let skipped_names: Vec<String> = remaining
+            let skipped_names: Vec<String> = queue
                 .iter()
-                .map(|e| format!("{}（@{}）", e.name, e.handle))
+                .map(|t| format!("{}（@{}）", t.employee.name, t.employee.handle))
                 .collect();
 
             if final_status == "failed" {
@@ -1140,6 +1451,137 @@ pub fn spawn_group_relay(ctx: RelayContext) {
             }
         }
     });
+}
+
+/// 触发一次长期目标的定时站会 / 巡检心跳，唤醒负责人并启动 A2A 协同接力
+pub fn trigger_goal_heartbeat(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    cfg: &Arc<RwLock<ConfigBundle>>,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    goal_id: &str,
+    manual: bool,
+) -> Result<ChatMessage, String> {
+    let now = db::now_string();
+    let today = db::today_date_string();
+    let (group, targets, kickoff_msg, max_hops) = {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let goal =
+            db::get_goal(&conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
+        let next_at = db::compute_next_run(&goal.schedule_kind, &goal.schedule_value)?;
+
+        // 无论后续是否因预算耗尽跳过，定时触发时都必须推进下次心跳时间，防止调度器每分钟空转
+        if !manual {
+            db::mark_goal_heartbeat(&conn, &goal.id, &now, &next_at)?;
+        }
+
+        if !manual && goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
+            return Err("今日自主协作轮次预算已用完".to_string());
+        }
+
+        let group = db::get_chat_group(&conn, &goal.group_id)?
+            .ok_or_else(|| format!("长期目标绑定的群组不存在: {}", goal.group_id))?;
+        let all_emps = db::list_employees(&conn, true)?;
+        let member_set: HashSet<&str> = group.member_ids.iter().map(String::as_str).collect();
+        let members: Vec<DigitalEmployee> = all_emps
+            .into_iter()
+            .filter(|e| member_set.is_empty() || member_set.contains(e.id.as_str()))
+            .collect();
+        if members.is_empty() {
+            return Err("目标所属群组暂无已启用的数字员工".to_string());
+        }
+
+        let owner = members
+            .iter()
+            .find(|e| e.id == goal.owner_employee_id)
+            .cloned()
+            .unwrap_or_else(|| members[0].clone());
+
+        let eff_work_dir = goal
+            .work_dir
+            .as_deref()
+            .or(group.default_work_dir.as_deref());
+        let recent_tasks_md = {
+            let page = db::search_tasks(&conn, None, None, eff_work_dir, 8, 0).ok();
+            match page {
+                Some(p) if !p.items.is_empty() => p
+                    .items
+                    .iter()
+                    .map(|t| format!("- [{}] {} (ID: `{}`)", t.status, t.title, t.id))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => "（暂无关联后台任务）".to_string(),
+            }
+        };
+
+        let state_preview = if goal.current_state.trim().is_empty() {
+            "（尚未记录基线进展，请本次站会梳理现状并输出 `[[GOAL_STATE]]` 区块）".to_string()
+        } else {
+            let clipped: String = goal.current_state.chars().take(2000).collect();
+            clipped
+        };
+
+        let mode_label = if manual {
+            "手动发起站会"
+        } else {
+            "每日自动巡检"
+        };
+        let content = format!(
+            "📌 **长期目标{mode_label}：{title}**\n\n@{handle} 请作为本次站会牵头人，结合当前进展与近期任务状态开展巡检：\n\n**目标说明**\n{desc}\n\n**当前状态看板**\n{state_preview}\n\n**近期相关任务**\n{recent_tasks_md}\n\n请执行以下动作：\n1. 核查最新代码/文档/任务进展，识别阻塞或待验证项；\n2. 如需同群同事协助、核实或接手，直接 `@对方handle` 并提出明确问题；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标最新状态；\n4. 若一切正常且无新动作，直接回复 `[[SILENT]]`。",
+            title = goal.title,
+            handle = owner.handle,
+            desc = if goal.description.trim().is_empty() {
+                "（无补充说明）"
+            } else {
+                goal.description.trim()
+            },
+        );
+
+        let kickoff = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            group_id: group.id.clone(),
+            sender_type: "system".to_string(),
+            sender_id: "goal_heartbeat".to_string(),
+            content,
+            mentions: vec![owner.id.clone()],
+            reply_to_id: None,
+            linked_task_ids: Vec::new(),
+            tool_calls_log: Vec::new(),
+            attachments: Vec::new(),
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db::insert_chat_message(&conn, &kickoff)?;
+        if manual {
+            let _ = db::mark_goal_heartbeat(&conn, &goal.id, &now, &next_at);
+        }
+        (
+            group,
+            vec![owner],
+            kickoff,
+            goal.max_hops.clamp(0, 6) as usize,
+        )
+    };
+
+    let _ = app.emit("chat-message-created", &kickoff_msg);
+    let _ = app.emit("goals-changed", json!({ "goalId": goal_id }));
+
+    spawn_group_relay(RelayContext {
+        app: app.clone(),
+        db: db.clone(),
+        cfg: cfg.clone(),
+        running: running.clone(),
+        group,
+        user_message: kickoff_msg.clone(),
+        targets,
+        a2a: Some(A2aPolicy {
+            goal_id: Some(goal_id.to_string()),
+            max_hops,
+        }),
+    });
+
+    Ok(kickoff_msg)
 }
 
 const CLOUD_TOOL_MAX_ROUNDS: usize = 8;
@@ -2443,6 +2885,7 @@ impl Drop for RunningSlotGuard {
 async fn run_cloud_llm_reply(
     ctx: &RelayContext,
     employee: &DigitalEmployee,
+    trigger_msg: &ChatMessage,
     reply_id: &str,
     relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
@@ -2486,7 +2929,7 @@ async fn run_cloud_llm_reply(
         tokio::select! {
             _ = runner::wait_cancel(&cancel) => None,
             _ = relay_cancel.wait() => None,
-            res = crate::advisor::try_embed_query(&bundle.workspace_root, ctx.user_message.content.trim()) => res,
+            res = crate::advisor::try_embed_query(&bundle.workspace_root, trigger_msg.content.trim()) => res,
         }
     } else {
         None
@@ -2520,7 +2963,7 @@ async fn run_cloud_llm_reply(
             &mcp_url,
             &ctx.group,
             employee,
-            &ctx.user_message,
+            trigger_msg,
             &clean_history,
             &map,
             eff_dir,
@@ -2571,8 +3014,7 @@ async fn run_cloud_llm_reply(
     );
 
     let mut image_urls: Vec<String> = Vec::new();
-    for att in ctx
-        .user_message
+    for att in trigger_msg
         .attachments
         .iter()
         .filter(|a| a.kind == "image")
@@ -3388,6 +3830,7 @@ async fn execute_chat_cli_attempt(
 async fn run_cli_agent_reply(
     ctx: &RelayContext,
     employee: &DigitalEmployee,
+    trigger_msg: &ChatMessage,
     reply_id: &str,
     relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
@@ -3444,7 +3887,7 @@ async fn run_cli_agent_reply(
         tokio::select! {
             _ = runner::wait_cancel(&cancel) => None,
             _ = relay_cancel.wait() => None,
-            res = crate::advisor::try_embed_query(&workspace_root, ctx.user_message.content.trim()) => res,
+            res = crate::advisor::try_embed_query(&workspace_root, trigger_msg.content.trim()) => res,
         }
     } else {
         None
@@ -3474,7 +3917,7 @@ async fn run_cli_agent_reply(
             &mcp_url,
             &ctx.group,
             employee,
-            &ctx.user_message,
+            trigger_msg,
             &clean_history,
             &map,
             effective_work_dir.as_deref(),
@@ -3489,14 +3932,14 @@ async fn run_cli_agent_reply(
     fs::write(&context_path, &context_md).map_err(|e| format!("写入群聊上下文失败: {e}"))?;
 
     let prompt = format!(
-        "群聊「{}」任务指派：{}（@{}）。上下文文件：{}；工作目录：{}；回复输出文件：{}。用户消息：{}",
+        "群聊「{}」任务指派：{}（@{}）。上下文文件：{}；工作目录：{}；回复输出文件：{}。触发消息：{}",
         ctx.group.name,
         employee.name,
         employee.handle,
         context_path.display(),
         run_dir.display(),
         reply_path.display(),
-        ctx.user_message.content.trim()
+        trigger_msg.content.trim()
     );
 
     let vars = runner::TemplateVars {
@@ -3519,7 +3962,7 @@ async fn run_cli_agent_reply(
             &td.executable,
             base_args,
             &workspace_root,
-            &ctx.user_message.attachments,
+            &trigger_msg.attachments,
         )
     };
 
@@ -4546,5 +4989,43 @@ mod tests {
         assert!(fallbacks
             .iter()
             .all(|(k, t)| k != "claude_cli" && t.mode == "cli"));
+    }
+
+    #[test]
+    fn a2a_helpers_detect_silent_state_block_human_escalation_and_ping_pong_edges() {
+        assert!(is_silent_reply("[[SILENT]]"));
+        assert!(is_silent_reply("  [[no_action]]  "));
+        assert!(!is_silent_reply("请 @qa 复核一下"));
+
+        let raw =
+            "已完成接口修复。\n[[GOAL_STATE]]\n- 已完成：支付接口\n- 下一步：联调\n[[/GOAL_STATE]]";
+        assert_eq!(
+            extract_goal_state_update(raw).as_deref(),
+            Some("- 已完成：支付接口\n- 下一步：联调")
+        );
+        assert_eq!(strip_goal_state_block(raw), "已完成接口修复。");
+
+        assert!(needs_human_attention("此处有风险，请 @用户 拍板"));
+        assert!(needs_human_attention("[[NEED_HUMAN]] 请确认发布窗口"));
+        assert!(!needs_human_attention("发邮件给 foo@human.com 即可"));
+
+        let (_dir, _conn, emps) = seeded_employees();
+        let first_emp = &emps[0];
+        let second_emp = &emps[1];
+        let mut visited = HashSet::new();
+        let mention_both = format!("@{} @{} 请帮我回归", first_emp.handle, second_emp.handle);
+        let first = extract_a2a_handoff_targets(&mention_both, &first_emp.id, &emps, &visited);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, second_emp.id);
+
+        visited.insert((first_emp.id.clone(), second_emp.id.clone()));
+        let mention_second = format!("@{} 再看一眼", second_emp.handle);
+        let repeat = extract_a2a_handoff_targets(&mention_second, &first_emp.id, &emps, &visited);
+        assert!(repeat.is_empty());
+
+        let mention_first = format!("@{} 发现一个边界问题", first_emp.handle);
+        let back = extract_a2a_handoff_targets(&mention_first, &second_emp.id, &emps, &visited);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, first_emp.id);
     }
 }

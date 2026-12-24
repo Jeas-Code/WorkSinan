@@ -3,6 +3,7 @@ mod chat;
 mod documents;
 mod employees;
 mod evolution;
+mod goals;
 mod migrations;
 mod quick_chat;
 mod quota;
@@ -51,6 +52,10 @@ pub use evolution::{
     update_memory_item, upsert_doc_embedding, upsert_insight_with_cooldown, upsert_memory_item,
     CustomPlaybook, CustomPlaybookStep, DocChunkRecord, EmbeddingIndexStatus, InsightEvidence,
     MemoryConsolidateResult, MemoryItem, ProactiveInsight, ReflectionRun,
+};
+pub use goals::{
+    consume_goal_turn_budget, delete_goal, get_goal, insert_goal, list_due_goals, list_goals,
+    mark_goal_heartbeat, today_date_string, update_goal, update_goal_state, Goal, GoalInput,
 };
 pub use migrations::{init, LATEST_VERSION};
 pub use quick_chat::{

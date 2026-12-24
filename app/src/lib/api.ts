@@ -34,6 +34,8 @@ import type {
   ExecuteInsightResult,
   GitSyncResult,
   GitSyncStatus,
+  Goal,
+  GoalInput,
   ImPushConfig,
   ImportResult,
   McpClient,
@@ -597,4 +599,17 @@ export const api = {
       docIds: params.docIds ?? null,
       limit: params.limit ?? null,
     }),
+
+  listGoals: (groupId?: string | null) =>
+    invoke<Goal[]>("list_goals", {
+      groupId: groupId ?? null,
+    }),
+  createGoal: (input: GoalInput) => invoke<Goal>("create_goal", { input }),
+  updateGoal: (id: string, input: GoalInput) =>
+    invoke<Goal>("update_goal", { id, input }),
+  updateGoalState: (id: string, currentState: string) =>
+    invoke<Goal>("update_goal_state", { id, currentState }),
+  deleteGoal: (id: string) => invoke<boolean>("delete_goal", { id }),
+  runGoalHeartbeatNow: (id: string) =>
+    invoke<ChatMessage>("run_goal_heartbeat_now", { id }),
 };

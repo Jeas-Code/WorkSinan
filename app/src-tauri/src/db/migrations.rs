@@ -30,10 +30,11 @@ const MIGRATIONS: &[Migration] = &[
     (19, migrate_doc_embedding_chunks),
     (20, migrate_quick_chat_sessions),
     (21, migrate_employee_profile),
+    (22, migrate_goals),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 21;
+pub const LATEST_VERSION: i64 = 22;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -746,6 +747,39 @@ fn migrate_employee_profile(conn: &Connection) -> Result<(), String> {
         "profile",
         "TEXT NOT NULL DEFAULT '{}'",
     )
+}
+
+/// v22：长期目标（goals）表，支持目标级活状态、每日心跳巡检与 AI 自主 @ 接力预算护栏
+fn migrate_goals(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS goals (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            success_criteria TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active','paused','completed','archived')),
+            group_id TEXT NOT NULL,
+            owner_employee_id TEXT NOT NULL,
+            work_dir TEXT,
+            schedule_kind TEXT NOT NULL DEFAULT 'daily',
+            schedule_value TEXT NOT NULL DEFAULT '09:30',
+            max_hops INTEGER NOT NULL DEFAULT 3,
+            daily_turn_budget INTEGER NOT NULL DEFAULT 8,
+            turns_used_today INTEGER NOT NULL DEFAULT 0,
+            turns_date TEXT NOT NULL DEFAULT '',
+            current_state TEXT NOT NULL DEFAULT '',
+            last_heartbeat_at DATETIME,
+            next_heartbeat_at DATETIME,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_goals_due ON goals(status, next_heartbeat_at);
+        CREATE INDEX IF NOT EXISTS idx_goals_group ON goals(group_id, status);
+        "#,
+    )
+    .map_err(|e| format!("创建长期目标表失败: {e}"))
 }
 
 #[cfg(test)]

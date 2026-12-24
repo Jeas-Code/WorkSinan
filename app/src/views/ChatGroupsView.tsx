@@ -22,10 +22,13 @@ import {
   Loader2,
   MessageSquare,
   Paperclip,
+  Pause,
   Pencil,
   Pin,
+  Play,
   Plus,
   Send,
+  Target,
   Terminal,
   Trash2,
   Users,
@@ -43,6 +46,8 @@ import type {
   ChatGroupInput,
   ChatMessage,
   DigitalEmployee,
+  Goal,
+  GoalInput,
   ToastTone,
 } from "../lib/types";
 import {
@@ -229,6 +234,35 @@ export default function ChatGroupsView({
     kind: string;
     content: string;
   } | null>(null);
+  // 长期目标（每日心跳 + A2A 自主协同）
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [goalModalOpen, setGoalModalOpen] = useState(false);
+  const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [runningGoalId, setRunningGoalId] = useState<string | null>(null);
+  const [goalForm, setGoalForm] = useState<{
+    title: string;
+    description: string;
+    successCriteria: string;
+    ownerEmployeeId: string;
+    status: "active" | "paused" | "completed" | "archived";
+    scheduleKind: "daily" | "weekly" | "interval";
+    scheduleValue: string;
+    maxHops: number;
+    dailyTurnBudget: number;
+    currentState: string;
+  }>({
+    title: "",
+    description: "",
+    successCriteria: "",
+    ownerEmployeeId: "",
+    status: "active",
+    scheduleKind: "daily",
+    scheduleValue: "09:30",
+    maxHops: 3,
+    dailyTurnBudget: 8,
+    currentState: "",
+  });
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
@@ -360,11 +394,164 @@ export default function ChatGroupsView({
     }
   }, [messages, activeGroupId]);
 
+  const loadGoals = useCallback(async (groupId: string | null) => {
+    if (!groupId) {
+      setGoals([]);
+      return;
+    }
+    try {
+      const list = await api.listGoals(groupId);
+      setGoals(list);
+    } catch {
+      // 忽略静默加载异常
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGoals(activeGroupId);
+  }, [activeGroupId, loadGoals]);
+
+  const openCreateGoalModal = () => {
+    if (!activeGroup) return;
+    setEditingGoal(null);
+    setGoalForm({
+      title: "",
+      description: "",
+      successCriteria: "",
+      ownerEmployeeId: activeMembers[0]?.id ?? "",
+      status: "active",
+      scheduleKind: "daily",
+      scheduleValue: "09:30",
+      maxHops: 3,
+      dailyTurnBudget: 8,
+      currentState: "",
+    });
+    setGoalModalOpen(true);
+  };
+
+  const openEditGoalModal = (goal: Goal) => {
+    setEditingGoal(goal);
+    setGoalForm({
+      title: goal.title,
+      description: goal.description,
+      successCriteria: goal.successCriteria,
+      ownerEmployeeId: goal.ownerEmployeeId,
+      status: (goal.status as "active" | "paused" | "completed" | "archived") || "active",
+      scheduleKind: (goal.scheduleKind as "daily" | "weekly" | "interval") || "daily",
+      scheduleValue: goal.scheduleValue || "09:30",
+      maxHops: goal.maxHops || 3,
+      dailyTurnBudget: goal.dailyTurnBudget || 8,
+      currentState: goal.currentState || "",
+    });
+    setGoalModalOpen(true);
+  };
+
+  const handleSaveGoal = async () => {
+    if (!activeGroup) return;
+    const title = goalForm.title.trim();
+    if (!title) {
+      notify("请填写长期目标标题", "error");
+      return;
+    }
+    const ownerEmployeeId = goalForm.ownerEmployeeId || activeMembers[0]?.id || "";
+    if (!ownerEmployeeId) {
+      notify("请先为目标指定一位负责人（Owner）", "error");
+      return;
+    }
+    setSavingGoal(true);
+    try {
+      const payload: GoalInput = {
+        title,
+        description: goalForm.description.trim(),
+        successCriteria: goalForm.successCriteria.trim(),
+        status: goalForm.status,
+        groupId: activeGroup.id,
+        ownerEmployeeId,
+        workDir: activeGroup.defaultWorkDir ?? null,
+        scheduleKind: goalForm.scheduleKind,
+        scheduleValue: goalForm.scheduleValue.trim() || "09:30",
+        maxHops: Math.max(1, Math.min(8, Number(goalForm.maxHops) || 3)),
+        dailyTurnBudget: Math.max(1, Math.min(50, Number(goalForm.dailyTurnBudget) || 8)),
+        currentState: goalForm.currentState.trim(),
+      };
+      if (editingGoal) {
+        await api.updateGoal(editingGoal.id, payload);
+        notify("长期目标已更新", "success");
+      } else {
+        await api.createGoal(payload);
+        notify("长期目标已创建，调度器将按设定频率自动发起站会", "success");
+      }
+      setGoalModalOpen(false);
+      await loadGoals(activeGroup.id);
+    } catch (err) {
+      notify(`保存长期目标失败：${errText(err)}`, "error");
+    } finally {
+      setSavingGoal(false);
+    }
+  };
+
+  const handleToggleGoalStatus = async (goal: Goal) => {
+    const nextStatus = goal.status === "active" ? "paused" : "active";
+    try {
+      await api.updateGoal(goal.id, {
+        title: goal.title,
+        description: goal.description,
+        successCriteria: goal.successCriteria,
+        status: nextStatus,
+        groupId: goal.groupId,
+        ownerEmployeeId: goal.ownerEmployeeId,
+        workDir: goal.workDir ?? null,
+        scheduleKind: goal.scheduleKind,
+        scheduleValue: goal.scheduleValue,
+        maxHops: goal.maxHops,
+        dailyTurnBudget: goal.dailyTurnBudget,
+        currentState: goal.currentState,
+      });
+      notify(nextStatus === "active" ? "已恢复目标每日站会" : "已暂停目标自动巡检", "success");
+      await loadGoals(goal.groupId);
+    } catch (err) {
+      notify(`切换目标状态失败：${errText(err)}`, "error");
+    }
+  };
+
+  const handleDeleteGoal = async (goal: Goal) => {
+    const ok = await confirm({
+      title: "删除长期目标",
+      message: `确定要删除「${goal.title}」吗？历史群聊消息不会被删除。`,
+      confirmLabel: "删除",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.deleteGoal(goal.id);
+      notify("已删除长期目标", "success");
+      await loadGoals(goal.groupId);
+    } catch (err) {
+      notify(`删除长期目标失败：${errText(err)}`, "error");
+    }
+  };
+
+  const handleRunGoalNow = async (goal: Goal) => {
+    setRunningGoalId(goal.id);
+    try {
+      await api.runGoalHeartbeatNow(goal.id);
+      notify(`已发起「${goal.title}」站会，AI 团队正在自主协同处理`, "success");
+      await loadGoals(goal.groupId);
+    } catch (err) {
+      notify(`发起站会失败：${errText(err)}`, "error");
+    } finally {
+      setRunningGoalId(null);
+    }
+  };
+
   useTauriEvent("chat-groups-changed", () => {
     void loadBase();
   });
   useTauriEvent("employees-changed", () => {
     void loadBase();
+  });
+  useTauriEvent("goals-changed", () => {
+    if (activeGroupId) void loadGoals(activeGroupId);
   });
   useTauriEvent<ChatMessage>("chat-message-created", (msg) => {
     if (msg.groupId !== activeGroupId) return;
@@ -1699,6 +1886,123 @@ export default function ChatGroupsView({
             </div>
 
             <div>
+              <div className="mb-2 flex items-center justify-between">
+                <p className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                  <Target size={12} className="text-indigo-500" /> 长期目标（自主站会）
+                </p>
+                <button
+                  type="button"
+                  onClick={openCreateGoalModal}
+                  className="inline-flex items-center gap-0.5 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 transition hover:bg-indigo-100"
+                >
+                  <Plus size={10} /> 新建
+                </button>
+              </div>
+              {goals.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-3 text-center">
+                  <p className="text-[11px] text-slate-500">
+                    设定长期目标后，AI 团队将按日/定期巡检并自主 @ 同事协作推进。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openCreateGoalModal}
+                    className="mt-2 inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-600 shadow-xs ring-1 ring-slate-200 transition hover:bg-indigo-50"
+                  >
+                    <Plus size={11} /> 设定第一个长期目标
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {goals.map((goal) => {
+                    const owner = employeeMap.get(goal.ownerEmployeeId);
+                    const scheduleLabel =
+                      goal.scheduleKind === "daily"
+                        ? `每日 ${goal.scheduleValue}`
+                        : goal.scheduleKind === "weekly"
+                          ? `每周 ${goal.scheduleValue}`
+                          : `每 ${goal.scheduleValue} 分钟`;
+                    const statusMeta =
+                      goal.status === "active"
+                        ? { label: "进行中", cls: "bg-emerald-50 text-emerald-700" }
+                        : goal.status === "paused"
+                          ? { label: "已暂停", cls: "bg-amber-50 text-amber-700" }
+                          : { label: "已完成", cls: "bg-slate-100 text-slate-600" };
+                    return (
+                      <div
+                        key={goal.id}
+                        className="rounded-xl border border-slate-200/90 bg-slate-50/60 p-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-1.5">
+                          <p className="line-clamp-2 text-xs font-semibold text-slate-800">
+                            {goal.title}
+                          </p>
+                          <span
+                            className={cn(
+                              "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                              statusMeta.cls,
+                            )}
+                          >
+                            {statusMeta.label}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[10px] text-slate-500">
+                          牵头人：{owner ? `${owner.name} (@${owner.handle})` : "未指定"} · {scheduleLabel}
+                        </p>
+                        <p className="mt-0.5 text-[10px] text-slate-500">
+                          今日协作 <span className="font-semibold text-indigo-600">{goal.turnsUsedToday}/{goal.dailyTurnBudget}</span> 轮 · 单轮 ≤{goal.maxHops} 跳
+                        </p>
+                        {goal.currentState ? (
+                          <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap rounded-lg bg-white px-2 py-1.5 text-[10px] leading-4 text-slate-600 ring-1 ring-slate-100">
+                            {goal.currentState}
+                          </p>
+                        ) : null}
+                        <div className="mt-2 flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleRunGoalNow(goal)}
+                            disabled={runningGoalId === goal.id}
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
+                          >
+                            {runningGoalId === goal.id ? (
+                              <Loader2 size={10} className="animate-spin" />
+                            ) : (
+                              <Play size={10} />
+                            )}
+                            立即站会
+                          </button>
+                          <button
+                            type="button"
+                            title={goal.status === "active" ? "暂停自动巡检" : "恢复自动巡检"}
+                            onClick={() => void handleToggleGoalStatus(goal)}
+                            className="rounded-lg border border-slate-200 bg-white p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                          >
+                            {goal.status === "active" ? <Pause size={11} /> : <Play size={11} />}
+                          </button>
+                          <button
+                            type="button"
+                            title="编辑目标"
+                            onClick={() => openEditGoalModal(goal)}
+                            className="rounded-lg border border-slate-200 bg-white p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                          >
+                            <Pencil size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            title="删除目标"
+                            onClick={() => void handleDeleteGoal(goal)}
+                            className="rounded-lg border border-slate-200 bg-white p-1 text-slate-400 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div>
               <p className="mb-1.5 text-[11px] font-medium text-slate-500">默认项目目录</p>
               <p className="break-all rounded-lg bg-slate-50 p-2.5 font-mono text-[11px] text-slate-600">
                 {activeGroup.defaultWorkDir || "未绑定（可在「群设置」中指定）"}
@@ -1963,6 +2267,157 @@ export default function ChatGroupsView({
             {previewModal?.content}
           </pre>
         )}
+      </Modal>
+
+      {/* 新建 / 编辑长期目标弹窗 */}
+      <Modal
+        open={goalModalOpen}
+        onClose={() => setGoalModalOpen(false)}
+        title={editingGoal ? `编辑长期目标 · ${editingGoal.title}` : "新建长期目标（自主站会）"}
+        description="设定持续推进的团队目标与每日心跳频率，牵头数字员工将定期巡检并在群内主动 @ 同事协同"
+        width="max-w-xl"
+        footer={
+          <>
+            <SecondaryButton onClick={() => setGoalModalOpen(false)}>取消</SecondaryButton>
+            <PrimaryButton onClick={() => void handleSaveGoal()} disabled={savingGoal}>
+              {savingGoal ? "保存中…" : editingGoal ? "保存目标" : "创建目标"}
+            </PrimaryButton>
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <Field label="目标标题">
+            <input
+              value={goalForm.title}
+              onChange={(e) => setGoalForm((p) => ({ ...p, title: e.target.value }))}
+              placeholder="例如：持续推进 v0.4 发布与自动化回归测试"
+              className={inputClass}
+            />
+          </Field>
+          <Field label="目标说明与背景（可选）">
+            <textarea
+              rows={2}
+              value={goalForm.description}
+              onChange={(e) => setGoalForm((p) => ({ ...p, description: e.target.value }))}
+              placeholder="告诉团队这个目标要解决什么问题、重点关注哪些模块"
+              className={inputClass}
+            />
+          </Field>
+          <Field label="完成验收标准（可选）">
+            <input
+              value={goalForm.successCriteria}
+              onChange={(e) => setGoalForm((p) => ({ ...p, successCriteria: e.target.value }))}
+              placeholder="例如：核心接口单测覆盖率 ≥85%，无高优 Bug"
+              className={inputClass}
+            />
+          </Field>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="站会牵头负责人（Owner）">
+              <select
+                value={goalForm.ownerEmployeeId}
+                onChange={(e) => setGoalForm((p) => ({ ...p, ownerEmployeeId: e.target.value }))}
+                className={inputClass}
+              >
+                {activeMembers.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.name} (@{emp.handle})
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="目标状态">
+              <select
+                value={goalForm.status}
+                onChange={(e) =>
+                  setGoalForm((p) => ({
+                    ...p,
+                    status: e.target.value as "active" | "paused" | "completed" | "archived",
+                  }))
+                }
+                className={inputClass}
+              >
+                <option value="active">进行中（自动巡检）</option>
+                <option value="paused">已暂停</option>
+                <option value="completed">已完成</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="巡检周期类型">
+              <select
+                value={goalForm.scheduleKind}
+                onChange={(e) =>
+                  setGoalForm((p) => ({
+                    ...p,
+                    scheduleKind: e.target.value as "daily" | "weekly" | "interval",
+                    scheduleValue:
+                      e.target.value === "daily"
+                        ? "09:30"
+                        : e.target.value === "weekly"
+                          ? "MON 09:30"
+                          : "240",
+                  }))
+                }
+                className={inputClass}
+              >
+                <option value="daily">每日固定时间</option>
+                <option value="weekly">每周固定时间</option>
+                <option value="interval">固定间隔（分钟）</option>
+              </select>
+            </Field>
+            <Field
+              label="巡检时间 / 间隔"
+              hint={
+                goalForm.scheduleKind === "daily"
+                  ? "格式 HH:MM，如 09:30"
+                  : goalForm.scheduleKind === "weekly"
+                    ? "格式 MON 09:30"
+                    : "正整数分钟，如 240"
+              }
+            >
+              <input
+                value={goalForm.scheduleValue}
+                onChange={(e) => setGoalForm((p) => ({ ...p, scheduleValue: e.target.value }))}
+                className={inputClass}
+              />
+            </Field>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="单轮最大 @ 接力跳数" hint="防死循环护栏（建议 2~4）">
+              <input
+                type="number"
+                min={1}
+                max={8}
+                value={goalForm.maxHops}
+                onChange={(e) =>
+                  setGoalForm((p) => ({ ...p, maxHops: Number(e.target.value) || 3 }))
+                }
+                className={inputClass}
+              />
+            </Field>
+            <Field label="每日最大自主协作轮次" hint="防烧额度护栏（建议 6~15）">
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={goalForm.dailyTurnBudget}
+                onChange={(e) =>
+                  setGoalForm((p) => ({ ...p, dailyTurnBudget: Number(e.target.value) || 8 }))
+                }
+                className={inputClass}
+              />
+            </Field>
+          </div>
+          <Field label="当前进展与阻塞看板（AI 每次站会可自动更新）">
+            <textarea
+              rows={3}
+              value={goalForm.currentState}
+              onChange={(e) => setGoalForm((p) => ({ ...p, currentState: e.target.value }))}
+              placeholder="留空则由首次站会建立基线；也可手动填写当前阶段、阻塞点与下一步"
+              className={inputClass}
+            />
+          </Field>
+        </div>
       </Modal>
 
       {/* 用户消息右键菜单（Portal 到 document.body，避免受 .ws-main-stage 的 backdrop-filter 影响 fixed 定位基准） */}

@@ -155,15 +155,19 @@ jobs:
             fi
           fi
 
-      - name: Require updater signing key for formal release
+      - name: Require updater signing key when updater pubkey is configured
         shell: bash
         env:
           TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if [ -z "$TAURI_PRIVATE_KEY" ] || [ -z "$TAURI_PRIVATE_KEY_PASSWORD" ]; then
-            echo "正式发布必须配置 TAURI_SIGNING_PRIVATE_KEY 与 TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          UPDATER_PUBKEY="$(node -e "const c=require('./app/src-tauri/tauri.conf.json'); process.stdout.write((c.plugins?.updater?.pubkey || '').trim());")"
+          if [ -n "$UPDATER_PUBKEY" ] && { [ -z "$TAURI_PRIVATE_KEY" ] || [ -z "$TAURI_PRIVATE_KEY_PASSWORD" ]; }; then
+            echo "tauri.conf.json 已启用 updater pubkey，正式发布必须配置 TAURI_SIGNING_PRIVATE_KEY 与 TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
             exit 1
+          fi
+          if [ -z "$UPDATER_PUBKEY" ]; then
+            echo "tauri.conf.json 未配置 updater pubkey，跳过自动更新签名密钥强制校验"
           fi
 
       - name: Build and publish Tauri bundle & Release

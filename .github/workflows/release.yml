@@ -91,10 +91,10 @@ jobs:
         include:
           - platform: macos-latest
             args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
+            extra_args: "--target x86_64-apple-darwin"
           - platform: windows-latest
             args: ""
+            extra_args: ""
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -187,3 +187,22 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Build and publish Tauri bundle & Release (secondary arch)
+        if: matrix.extra_args != ''
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: "WorkSinan ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          releaseBody: |
+            ## WorkSinan 桌面端发布
+
+            - 提供 **macOS（Apple Silicon / Intel）** 与 **Windows（NSIS / MSI）** 安装包
+            - 同步发布 GitHub Package：`@jeas-code/worksinan-mcp`（MCP Stdio-to-HTTP 桥接与健康检查 CLI）
+            - 发布验收与回滚步骤见 `docs/RELEASE_CHECKLIST.md`
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.extra_args }}

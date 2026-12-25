@@ -18,7 +18,10 @@ permissions:
 jobs:
   verify:
     name: Pre-Release Quality Gate
-    runs-on: macos-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

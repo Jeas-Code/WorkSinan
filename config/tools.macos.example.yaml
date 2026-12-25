@@ -39,6 +39,19 @@ mcp_server:
   host: "127.0.0.1"
   port: 18765
 
+# 原生联网检索与网页抓取配置（供 web_search / fetch_webpage 工具使用）
+web_tools:
+  enabled: true
+  search_provider: "tavily"
+  search_api_key_env: "TAVILY_API_KEY"
+  search_endpoint: ""
+  searxng_base_url: ""
+  fetch_timeout_seconds: 15
+  allowed_domains: []
+
+# 外部 MCP Server 挂载配置（支持 http 与 stdio；连接后以 ext__<id>__<tool> 暴露）
+external_mcp_servers: {}
+
 tools:
   codex_cli:
     name: "Codex CLI"

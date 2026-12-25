@@ -369,7 +369,14 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                             sink.log(&task_id, msg);
                             break;
                         }
-                        res = mcp::execute_tool_in_process(&mcp_shared, &tc.name, &args) => res,
+                        res = mcp::execute_tool_in_process_scoped(
+                            &mcp_shared,
+                            &tc.name,
+                            &args,
+                            employee
+                                .as_ref()
+                                .is_some_and(|e| e.permission_level == "readonly"),
+                        ) => res,
                     };
                     if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
                         if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {

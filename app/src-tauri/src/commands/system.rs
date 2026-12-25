@@ -181,12 +181,21 @@ pub async fn save_tools_yaml_text(
     let bundle = config::save_tools_yaml(&root, &text)?;
     let new_host = config::sanitize_mcp_host(&bundle.tools.mcp_server.host);
     let new_port = bundle.tools.mcp_server.port;
+    let ext_servers = bundle.tools.external_mcp_servers.clone();
     {
         let mut guard = state.config.write().map_err(|_| "配置不可用".to_string())?;
         *guard = bundle;
     }
     if old_host != new_host || old_port != new_port {
         restart_mcp(&app, &state).await?;
+    } else {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let statuses = crate::mcp::global_external_registry()
+                .reload_from_config(&ext_servers)
+                .await;
+            let _ = app_handle.emit("external-mcp-status-changed", statuses);
+        });
     }
     build_bootstrap(&state)
 }
@@ -371,6 +380,30 @@ pub async fn restart_mcp_server(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn get_external_mcp_status() -> Result<Vec<crate::mcp::ExternalMcpServerStatus>, String> {
+    Ok(crate::mcp::global_external_registry().statuses())
+}
+
+#[tauri::command]
+pub async fn reload_external_mcp_servers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::mcp::ExternalMcpServerStatus>, String> {
+    let servers = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .tools
+        .external_mcp_servers
+        .clone();
+    let statuses = crate::mcp::global_external_registry()
+        .reload_from_config(&servers)
+        .await;
+    let _ = app.emit("external-mcp-status-changed", &statuses);
+    Ok(statuses)
 }
 
 /// 生成新的 Webhook Token（或清空以关闭 Webhook 入口）并持久化到 tools.yaml

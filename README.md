@@ -45,7 +45,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **云端大模型直跑与桌面应用自动化**：配置云端 OpenAI 兼容模型后，任务工作台与主动巡检可直接选择 `cloud_llm` 后台直跑模式（复用数字员工权限边界、进程内 MCP 工具调用与多模态图片附件，直接生成 `RESULT.md`）；在「系统设置」可为每个桌面 AI 应用独立配置唤起后自动粘贴（`auto_paste`，默认延迟 1800ms）、自动发送（`auto_submit`）与 MCP 精简领取口令（`mcp_short_prompt`）。
 - **图片与扫描件 OCR 识字**：导入图片/扫描件 PDF 时若本机已安装 `tesseract`（及可选 `pdftoppm`）会自动离线提取中英文文字进入 FTS5 索引；知识库与会议编辑器也支持一键「OCR 识字」（本地优先，云端视觉模型兜底）。
 - **外部 IM 双向触达、内网穿透与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知（飞书配置公网回调后自动升级为带审批按钮的交互卡片），并通过 `/webhook/im/feishu`、`/webhook/im/dingtalk`、`/webhook/im/wecom` 及 `POST /webhook/task/reply` 接收手机端远程审批、回复澄清与文本指令；内置本机 `cloudflared`（一键启停 Cloudflare Quick Tunnel）与 `tailscale` 探测辅助打通公网回调；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。开启公网回调后，同端口 MCP 请求必须携带 Webhook Token，避免临时公网地址成为未鉴权的任务执行入口。
-- **本地 MCP Server 与 Webhook 双向接口**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **20 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **本地 MCP Server、原生联网检索与外部 MCP Hub**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **22 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、原生联网检索与网页抓取（`web_search` / `fetch_webpage`，内置 SSRF 拦截）、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换，并支持挂载外部 `http` / `stdio` MCP Server（自动以 `ext__<server>__<tool>` 命名空间聚合）；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
 - **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换；也可让 AI 通过本机 MCP 的 `get_app_appearance` / `update_app_appearance` 直接查询与热切换皮肤、明暗模式、清除自定义背景图或调整毛玻璃参数，正在运行的界面即时生效无需重启。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（对话自动持久化至 SQLite，支持在悬浮窗历史抽屉或主窗口「聊天群组 → AI 私聊记录」按 AI 工具/数字员工、会话内容与创建日期检索并随时续聊；支持按需开启「知识库 & MCP」直连本地知识库、会议纪要与项目 MCP 工具（Claude Code CLI 会自动挂载本机 MCP 配置，无需手工改客户端配置文件；CLI 直跑默认 360 秒超时、上限 600 秒，空闲 120 秒无输出即中止，超时会保留已输出的部分内容与完整日志路径），也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
@@ -264,7 +264,7 @@ WorkSinan/
 - Webhook 远程澄清/审批：`POST /webhook/task/reply`
 - 健康检查：`http://127.0.0.1:18765/health`
 
-提供的工具（共 20 个）：
+提供的工具（共 22 个）：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -288,6 +288,10 @@ WorkSinan/
 | `post_task_review_note` | 由代码审查 / 测试数字员工向指定任务回写结构化审查与验证结论（同步写入 `outputs/<task_id>/REVIEW.md` 与任务审核备注）；默认 `comment_only`，任务处于 `waiting_review` 时也可指定 `approve` 或 `reject` |
 | `get_app_appearance` | 读取本机 WorkSinan 当前外观配置（主题皮肤、浅色/深色模式、壁纸与透明度参数）以及 11 套可用皮肤目录 |
 | `update_app_appearance` | 修改本机 WorkSinan 外观（切换主题皮肤、浅色/深色模式、一键清除自定义背景图片、调整毛玻璃/透明度）并实时热生效 |
+| `web_search` | 使用 `tools.yaml` 中 `web_tools` 配置的搜索引擎（Tavily / Brave / Serper / SearXNG）检索互联网实时信息，返回结构化标题、链接与摘要 |
+| `fetch_webpage` | 抓取指定公网 URL 正文并清洗 HTML 标签（内置回环/私网 IP 与 DNS 重绑定 SSRF 防护），可选自动沉淀到 `data/knowledge/web/` |
+
+此外，可在 `config/tools.yaml` 的 `external_mcp_servers` 中挂载外部 `http`（Streamable HTTP）或 `stdio`（本地子进程）MCP Server；连接后外部工具会自动以 `ext__<server_id>__<tool_name>` 命名空间聚合暴露给云端数字员工、悬浮助手与本地 `/mcp` 端点，并支持 `ext__<server_id>__*` 前缀通配授权。
 
 ### Webhook 自动建单
 
@@ -364,7 +368,7 @@ app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / goals / watch_folders
 ├── db/                            # SQLite 模块：migrations(v22) / tasks / documents(FTS5) / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
-├── mcp/                           # 本地 MCP Server（Axum）：protocol 协议握手、20 个 tools 与 Webhook 自动建单/IM 双向回调
+├── mcp/                           # 本地 MCP Server & Hub（Axum）：protocol 协议握手、22 个 tools（含原生 web_search/fetch_webpage）、client 外部 http/stdio MCP 挂载与 Webhook/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
 ├── appearance.rs                  # 应用外观配置：11 套主题皮肤目录、参数校验与 config/appearance.json 持久化

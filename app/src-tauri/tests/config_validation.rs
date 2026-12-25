@@ -37,6 +37,8 @@ fn base_config(tools: Vec<(&str, ToolDef)>) -> ToolsConfig {
         workspace_root: String::new(),
         scheduler: SchedulerConfig::default(),
         mcp_server: Default::default(),
+        web_tools: Default::default(),
+        external_mcp_servers: Default::default(),
         im_push: Default::default(),
         quick_capture: Default::default(),
         updater: Default::default(),

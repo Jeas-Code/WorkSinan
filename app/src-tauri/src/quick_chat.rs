@@ -817,7 +817,14 @@ async fn run_cloud_quick_chat(
                     cancelled = true;
                     break;
                 }
-                res = mcp::execute_tool_in_process(shared, &tc.name, &args) => res,
+                res = mcp::execute_tool_in_process_scoped(
+                    shared,
+                    &tc.name,
+                    &args,
+                    employee
+                        .as_ref()
+                        .is_some_and(|e| e.permission_level == "readonly"),
+                ) => res,
             };
 
             if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {

@@ -32,6 +32,7 @@ import type {
   EmbeddingIndexStatus,
   EmbeddingSyncResult,
   ExecuteInsightResult,
+  ExternalMcpServerStatus,
   GitSyncResult,
   GitSyncStatus,
   Goal,
@@ -335,6 +336,10 @@ export const api = {
 
   getMcpStatus: () => invoke<McpStatus>("get_mcp_status"),
   restartMcp: () => invoke<McpStatus>("restart_mcp_server"),
+  getExternalMcpStatus: () =>
+    invoke<ExternalMcpServerStatus[]>("get_external_mcp_status"),
+  reloadExternalMcpServers: () =>
+    invoke<ExternalMcpServerStatus[]>("reload_external_mcp_servers"),
   getMcpSnippet: () => invoke<McpSnippet>("mcp_config_snippet"),
   detectMcpClients: () => invoke<McpClient[]>("detect_mcp_clients"),
   writeMcpConfig: (path: string) =>

@@ -297,6 +297,19 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "web_search" => match super::web::web_search_impl(state, arguments).await {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "fetch_webpage" => match super::web::fetch_webpage_impl(state, arguments).await {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        other if super::client::parse_external_tool_name(other).is_some() => {
+            super::client::global_external_registry()
+                .call_qualified_tool(other, arguments)
+                .await
+        }
         _ => tool_error(format!("未知工具: {name}")),
     }
 }

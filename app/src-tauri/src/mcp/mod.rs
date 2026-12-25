@@ -1,5 +1,7 @@
+pub mod client;
 mod protocol;
 mod tools;
+mod web;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,7 +24,44 @@ use crate::runner::{EventSink, RunningProc};
 
 use self::protocol::{process_message, rpc_error};
 
+pub use self::client::{
+    global_external_registry, ExternalMcpRegistry, ExternalMcpServerStatus, ExternalToolRecord,
+};
 pub(crate) use self::protocol::openai_tool_definitions;
+
+/// 将 MCP `content` 数组完整聚合为纯文本（兼容多段 text、resource 文本以及非文本项兜底）
+pub(crate) fn extract_mcp_tool_text(res: &Value) -> String {
+    let Some(items) = res.get("content").and_then(Value::as_array) else {
+        return res
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+    };
+    let mut parts: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(t) = item.get("text").and_then(Value::as_str) {
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+            continue;
+        }
+        if item.get("type").and_then(Value::as_str) == Some("resource") {
+            if let Some(rt) = item.pointer("/resource/text").and_then(Value::as_str) {
+                if !rt.is_empty() {
+                    parts.push(rt.to_string());
+                    continue;
+                }
+            }
+        }
+        if let Ok(serialized) = serde_json::to_string(item) {
+            if !serialized.is_empty() {
+                parts.push(serialized);
+            }
+        }
+    }
+    parts.join("\n")
+}
 
 /// 进程内直接执行 MCP 工具并返回 `(文本结果, 是否错误)`，供云端模型 Function Calling 复用
 pub(crate) async fn execute_tool_in_process(
@@ -30,13 +69,29 @@ pub(crate) async fn execute_tool_in_process(
     name: &str,
     arguments: &Value,
 ) -> (String, bool) {
+    execute_tool_in_process_scoped(state, name, arguments, false).await
+}
+
+/// 带只读权限边界校验的进程内 MCP 工具执行入口
+pub(crate) async fn execute_tool_in_process_scoped(
+    state: &Arc<McpShared>,
+    name: &str,
+    arguments: &Value,
+    readonly: bool,
+) -> (String, bool) {
+    if readonly
+        && name == "fetch_webpage"
+        && arguments.get("save_to_knowledge").and_then(Value::as_bool) == Some(true)
+    {
+        return (
+            "当前数字员工为只读权限，禁止通过 fetch_webpage(save_to_knowledge=true) 写入知识库"
+                .to_string(),
+            true,
+        );
+    }
     let res = tools::call_tool(state, name, arguments).await;
     let is_error = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
-    let text = res
-        .pointer("/content/0/text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let text = extract_mcp_tool_text(&res);
     (text, is_error)
 }
 
@@ -1265,5 +1320,37 @@ mod tests {
         assert_eq!(tasks[0].priority, 2);
         assert_eq!(tasks[0].verify_cmd.as_deref(), Some("cargo test"));
         assert!(tasks[0].tags.contains(&"Webhook".to_string()));
+    }
+
+    #[test]
+    fn extract_mcp_tool_text_joins_multi_block_and_mixed_content() {
+        let payload = json!({
+            "content": [
+                { "type": "image", "mimeType": "image/png", "data": "AAA" },
+                { "type": "text", "text": "第一段结果" },
+                { "type": "resource", "resource": { "uri": "mem://doc", "text": "资源正文" } },
+                { "type": "text", "text": "第二段结果" }
+            ],
+            "isError": false
+        });
+        let text = extract_mcp_tool_text(&payload);
+        assert!(text.contains("image/png"));
+        assert!(text.contains("第一段结果"));
+        assert!(text.contains("资源正文"));
+        assert!(text.contains("第二段结果"));
+    }
+
+    #[tokio::test]
+    async fn readonly_scoped_execution_blocks_fetch_webpage_knowledge_write() {
+        let (_dir, state) = webhook_test_state(None);
+        let (msg, is_err) = execute_tool_in_process_scoped(
+            &state,
+            "fetch_webpage",
+            &json!({ "url": "http://127.0.0.1", "save_to_knowledge": true }),
+            true,
+        )
+        .await;
+        assert!(is_err);
+        assert!(msg.contains("只读权限"));
     }
 }

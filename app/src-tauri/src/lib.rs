@@ -292,6 +292,15 @@ pub(crate) async fn restart_mcp(app: &AppHandle, state: &AppState) -> Result<(),
     }
     let ready_rx = launch_mcp(app, state);
     let _ = tokio::time::timeout(Duration::from_secs(5), ready_rx).await;
+    let ext_servers = state
+        .config
+        .read()
+        .map(|b| b.tools.external_mcp_servers.clone())
+        .unwrap_or_default();
+    let ext_statuses = mcp::global_external_registry()
+        .reload_from_config(&ext_servers)
+        .await;
+    let _ = app.emit("external-mcp-status-changed", ext_statuses);
     Ok(())
 }
 
@@ -453,6 +462,22 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     }
     setup_tray(app)?;
     drop(launch_mcp(app, &state));
+    {
+        let ext_servers = state
+            .config
+            .read()
+            .map(|b| b.tools.external_mcp_servers.clone())
+            .unwrap_or_default();
+        if !ext_servers.is_empty() {
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let statuses = mcp::global_external_registry()
+                    .reload_from_config(&ext_servers)
+                    .await;
+                let _ = app_handle.emit("external-mcp-status-changed", statuses);
+            });
+        }
+    }
     let auto_start_gw = state
         .gateway_config
         .read()
@@ -654,6 +679,8 @@ pub fn run() {
             commands::system::set_autostart_enabled,
             commands::system::get_mcp_status,
             commands::system::restart_mcp_server,
+            commands::system::get_external_mcp_status,
+            commands::system::reload_external_mcp_servers,
             commands::system::mcp_config_snippet,
             commands::system::detect_mcp_clients,
             commands::system::write_mcp_config_file,
@@ -726,6 +753,11 @@ pub fn run() {
             commands::watch_folders::list_watch_folder_records,
             commands::watch_folders::detect_common_watch_dirs
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 WorkSinan 失败");
+        .build(tauri::generate_context!())
+        .expect("构建 WorkSinan 应用失败")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(mcp::global_external_registry().shutdown_all());
+            }
+        });
 }

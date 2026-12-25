@@ -3203,7 +3203,12 @@ async fn run_cloud_llm_reply(
                     cancelled = true;
                     break;
                 }
-                res = mcp::execute_tool_in_process(&mcp_shared, &tc.name, &args) => res,
+                res = mcp::execute_tool_in_process_scoped(
+                    &mcp_shared,
+                    &tc.name,
+                    &args,
+                    employee.permission_level == "readonly",
+                ) => res,
             };
 
             if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
@@ -4429,8 +4434,16 @@ mod tests {
             .collect();
         assert!(ro_names.contains(&"search_workspace_docs"));
         assert!(ro_names.contains(&"list_tasks"));
+        assert!(ro_names.contains(&"fetch_webpage"));
         assert!(!ro_names.contains(&"create_subtask"));
         assert!(!ro_names.contains(&"import_workspace_docs"));
+        let ro_fetch = readonly
+            .iter()
+            .find(|v| v.pointer("/function/name").and_then(Value::as_str) == Some("fetch_webpage"))
+            .unwrap();
+        assert!(ro_fetch
+            .pointer("/function/parameters/properties/save_to_knowledge")
+            .is_none());
 
         let full = mcp::openai_tool_definitions("full_local", &["*".to_string()]);
         let full_names: Vec<&str> = full
@@ -4441,6 +4454,13 @@ mod tests {
         assert!(full_names.contains(&"create_subtask"));
         assert!(full_names.contains(&"dispatch_task"));
         assert!(full_names.contains(&"post_task_review_note"));
+        let full_fetch = full
+            .iter()
+            .find(|v| v.pointer("/function/name").and_then(Value::as_str) == Some("fetch_webpage"))
+            .unwrap();
+        assert!(full_fetch
+            .pointer("/function/parameters/properties/save_to_knowledge")
+            .is_some());
 
         let custom = mcp::openai_tool_definitions(
             "full_local",

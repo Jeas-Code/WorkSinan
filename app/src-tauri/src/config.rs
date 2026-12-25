@@ -228,6 +228,115 @@ pub struct UpdaterConfig {
     pub auto_check: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebToolsConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// 搜索引擎提供方：tavily | brave | serper | searxng
+    #[serde(default = "default_search_provider")]
+    pub search_provider: String,
+    /// 读取搜索 API Key 的环境变量名（例如 TAVILY_API_KEY / BRAVE_API_KEY / SERPER_API_KEY）
+    #[serde(default = "default_search_api_key_env")]
+    pub search_api_key_env: String,
+    /// 可选：直接配置 API Key（建议优先使用 search_api_key_env 环境变量）
+    #[serde(default)]
+    pub search_api_key: Option<String>,
+    /// 搜索 API 端点地址（可在 tools.yaml 中配置对应搜索服务接口或代理地址）
+    #[serde(default)]
+    pub search_endpoint: Option<String>,
+    /// 可选：自建 SearXNG 实例地址
+    #[serde(default)]
+    pub searxng_base_url: Option<String>,
+    /// 网页抓取超时（秒，默认 15，范围 3~60）
+    #[serde(default = "default_fetch_timeout_seconds")]
+    pub fetch_timeout_seconds: u64,
+    /// 可选：域名白名单（留空不限公网域名，始终拦截私网与回环 IP）
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+fn default_search_provider() -> String {
+    "tavily".to_string()
+}
+fn default_search_api_key_env() -> String {
+    "TAVILY_API_KEY".to_string()
+}
+fn default_fetch_timeout_seconds() -> u64 {
+    15
+}
+
+impl Default for WebToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            search_provider: default_search_provider(),
+            search_api_key_env: default_search_api_key_env(),
+            search_api_key: None,
+            search_endpoint: None,
+            searxng_base_url: None,
+            fetch_timeout_seconds: default_fetch_timeout_seconds(),
+            allowed_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalMcpServerConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// 传输方式：http（Streamable HTTP）或 stdio（本地子进程）
+    #[serde(default = "default_external_mcp_transport")]
+    pub transport: String,
+    /// http 模式的远程 MCP 端点 URL
+    #[serde(default)]
+    pub url: Option<String>,
+    /// http 模式的附加请求头（支持 ${ENV_VAR} 环境变量替换）
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// stdio 模式的可执行命令（如 npx / uvx / python / node）
+    #[serde(default)]
+    pub command: Option<String>,
+    /// stdio 模式的命令行参数
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// stdio 模式的附加环境变量（支持 ${ENV_VAR} 环境变量替换）
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// 可选：stdio 模式工作目录
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// 单次调用超时（秒，默认 60，范围 5~600）
+    #[serde(default = "default_external_mcp_timeout")]
+    pub timeout_seconds: u64,
+    /// 是否允许 readonly 权限数字员工调用此 Server 的工具
+    #[serde(default)]
+    pub readonly_safe: bool,
+}
+
+fn default_external_mcp_transport() -> String {
+    "http".to_string()
+}
+fn default_external_mcp_timeout() -> u64 {
+    60
+}
+
+impl Default for ExternalMcpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            transport: default_external_mcp_transport(),
+            url: None,
+            headers: HashMap::new(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: None,
+            timeout_seconds: default_external_mcp_timeout(),
+            readonly_safe: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsConfig {
     #[serde(default)]
@@ -236,6 +345,10 @@ pub struct ToolsConfig {
     pub scheduler: SchedulerConfig,
     #[serde(default)]
     pub mcp_server: McpServerConfig,
+    #[serde(default)]
+    pub web_tools: WebToolsConfig,
+    #[serde(default)]
+    pub external_mcp_servers: HashMap<String, ExternalMcpServerConfig>,
     #[serde(default)]
     pub im_push: ImPushConfig,
     #[serde(default)]

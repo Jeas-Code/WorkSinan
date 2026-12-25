@@ -13,8 +13,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../../lib/api";
-import type { Bootstrap, McpClient, McpSnippet, ToastTone } from "../../lib/types";
+import type {
+  Bootstrap,
+  ExternalMcpServerStatus,
+  McpClient,
+  McpSnippet,
+  ToastTone,
+} from "../../lib/types";
 import { cn, errText } from "../../lib/utils";
+import { useTauriEvent } from "../../lib/useTauriEvent";
 import { SecondaryButton, SectionCard } from "../../components/ui";
 import { useConfirm } from "../../lib/confirm";
 
@@ -30,6 +37,8 @@ export function McpSection({
   const confirm = useConfirm();
   const [snippet, setSnippet] = useState<McpSnippet | null>(null);
   const [clients, setClients] = useState<McpClient[]>([]);
+  const [externalServers, setExternalServers] = useState<ExternalMcpServerStatus[]>([]);
+  const [reloadingExternal, setReloadingExternal] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [rotatingToken, setRotatingToken] = useState(false);
   const [writingClient, setWritingClient] = useState("");
@@ -43,13 +52,44 @@ export function McpSection({
       .detectMcpClients()
       .then(setClients)
       .catch(() => setClients([]));
+    api
+      .getExternalMcpStatus()
+      .then(setExternalServers)
+      .catch(() => setExternalServers([]));
   }, [bootstrap.mcp.port, notify]);
+
+  useTauriEvent<ExternalMcpServerStatus[]>(
+    "external-mcp-status-changed",
+    (statuses) => {
+      if (Array.isArray(statuses)) {
+        setExternalServers(statuses);
+      }
+    },
+  );
+
+  const reloadExternal = async () => {
+    setReloadingExternal(true);
+    try {
+      const next = await api.reloadExternalMcpServers();
+      setExternalServers(next);
+      const okCount = next.filter((s) => s.connected).length;
+      notify(`外部 MCP 已重载（已连接 ${okCount}/${next.length}）`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setReloadingExternal(false);
+    }
+  };
 
   const restartMcp = async () => {
     setRestarting(true);
     try {
       await api.restartMcp();
       await refreshBootstrap();
+      api
+        .getExternalMcpStatus()
+        .then(setExternalServers)
+        .catch(() => {});
       notify("MCP Server 已重启", "success");
     } catch (error) {
       notify(errText(error), "error");
@@ -297,6 +337,81 @@ export function McpSection({
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Plug size={15} className="text-indigo-500" />
+            <p className="text-xs font-medium text-slate-700">外部 MCP Server 挂载</p>
+            <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] text-slate-600">
+              {externalServers.filter((s) => s.connected).length}/{externalServers.length} 已连接
+            </span>
+          </div>
+          <SecondaryButton
+            onClick={() => void reloadExternal()}
+            disabled={reloadingExternal}
+          >
+            {reloadingExternal ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <RefreshCw size={12} />
+            )}
+            重载外部 MCP
+          </SecondaryButton>
+        </div>
+        {externalServers.length === 0 ? (
+          <p className="mt-2 text-[11px] text-slate-400">
+            尚未挂载外部 MCP Server。可在 config/tools.yaml 的 external_mcp_servers 中配置 http 或 stdio 服务，连接后工具将自动以 ext__&lt;id&gt;__&lt;tool&gt; 命名空间提供给数字员工与本地 CLI。
+          </p>
+        ) : (
+          <div className="mt-2.5 space-y-2">
+            {externalServers.map((srv) => (
+              <div
+                key={srv.id}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={cn(
+                        "h-2 w-2 rounded-full",
+                        srv.connected
+                          ? "bg-emerald-500"
+                          : srv.enabled
+                            ? "bg-rose-500"
+                            : "bg-slate-300",
+                      )}
+                    />
+                    <span className="font-mono text-xs font-medium text-slate-700">
+                      {srv.id}
+                    </span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                      {srv.transport}
+                    </span>
+                    {srv.readonlySafe ? (
+                      <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-700">
+                        只读可用
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="text-[10.5px] text-slate-500">
+                    {srv.connected ? `${srv.toolCount} 个工具` : srv.enabled ? "连接失败" : "已停用"}
+                  </span>
+                </div>
+                {srv.error ? (
+                  <p className="mt-1 text-[11px] text-rose-600">{srv.error}</p>
+                ) : null}
+                {srv.tools.length > 0 ? (
+                  <p className="mt-1 truncate font-mono text-[10px] text-slate-400" title={srv.tools.join(", ")}>
+                    {srv.tools.slice(0, 6).join(" · ")}
+                    {srv.tools.length > 6 ? ` 等共 ${srv.tools.length} 个` : ""}
+                  </p>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </SectionCard>
   );

@@ -46,6 +46,31 @@ mcp_server:
   host: "127.0.0.1"
   port: 18765
 
+# 原生联网检索与网页抓取配置（供 web_search / fetch_webpage 工具使用）
+web_tools:
+  enabled: true
+  # 支持：tavily | brave | serper | searxng
+  search_provider: "tavily"
+  # 优先从环境变量读取 API Key（也可用 search_api_key 直接填写）
+  search_api_key_env: "TAVILY_API_KEY"
+  # 搜索 API 端点地址（例如 Tavily / Brave / Serper 官方接口或自建代理地址）
+  search_endpoint: ""
+  # 使用 searxng 时填写自建实例根地址
+  searxng_base_url: ""
+  fetch_timeout_seconds: 15
+  # 可选域名白名单（留空不限公网域名，始终拦截回环与私网 IP）
+  allowed_domains: []
+
+# 外部 MCP Server 挂载配置（支持 http 与 stdio；连接后以 ext__<id>__<tool> 暴露）
+external_mcp_servers: {}
+  # playwright:
+  #   enabled: true
+  #   transport: "stdio"
+  #   command: "npx"
+  #   args: ["-y", "@playwright/mcp@latest"]
+  #   timeout_seconds: 60
+  #   readonly_safe: false
+
 tools:
   codex_cli:
     name: "Codex CLI"

@@ -63,12 +63,12 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                         "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkSinan 本地任务、知识库与应用外观控制服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task）、向任务回写结构化代码审查结论（post_task_review_note）；以及读取或实时修改 WorkSinan 主题皮肤与自定义背景壁纸（get_app_appearance、update_app_appearance）。"
+                    "instructions": "WorkSinan 本地任务、知识库、原生联网检索与外部 MCP 聚合服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；联网搜索与抓取公网网页（web_search、fetch_webpage）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task）、向任务回写结构化代码审查结论（post_task_review_note）；读取或实时修改外观（get_app_appearance、update_app_appearance）；以及透明调用已挂载的外部 MCP 工具（ext__<server>__<tool>）。"
                 }),
             ))
         }
         "ping" => Some(rpc_result(id, json!({}))),
-        "tools/list" => Some(rpc_result(id, tool_list())),
+        "tools/list" => Some(rpc_result(id, tool_list_with_external())),
         // 本服务不提供资源/提示词，但需按协议返回空列表而非 -32601，
         // 否则客户端（如 Codex）探测能力时会刷出 "未知方法" 错误。
         "resources/list" => Some(rpc_result(id, json!({ "resources": [] }))),
@@ -531,9 +531,71 @@ fn tool_list() -> Value {
                         }
                     }
                 }
+            },
+            {
+                "name": "web_search",
+                "description": "使用已配置的联网搜索引擎（Tavily / Brave / Serper / SearXNG）检索互联网实时信息，返回标题、链接与摘要列表",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "搜索关键词或问题"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "可选：返回结果数量（1-10，默认 5）"
+                        },
+                        "topic": {
+                            "type": "string",
+                            "enum": ["general", "news"],
+                            "description": "可选：检索主题（general 或 news，默认 general）"
+                        }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "fetch_webpage",
+                "description": "抓取指定公网 URL 的文本内容并自动清洗 HTML 标签（内置 SSRF 私网与回环地址拦截），可选将抓取结果保存至知识库 knowledge/web/",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "目标公网 http/https 网址"
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "可选：返回正文最大字符数（500-16000，默认 8000）"
+                        },
+                        "save_to_knowledge": {
+                            "type": "boolean",
+                            "description": "可选：是否自动沉淀到工作区知识库 knowledge/web/ 目录（默认 false）"
+                        }
+                    },
+                    "required": ["url"]
+                }
             }
         ]
     })
+}
+
+fn tool_list_with_external() -> Value {
+    let mut base = tool_list();
+    let ext_tools = super::client::global_external_registry().cached_tools();
+    if !ext_tools.is_empty() {
+        if let Some(arr) = base.get_mut("tools").and_then(Value::as_array_mut) {
+            for ext in ext_tools {
+                arr.push(json!({
+                    "name": ext.qualified_name,
+                    "description": ext.description,
+                    "inputSchema": ext.input_schema
+                }));
+            }
+        }
+    }
+    base
 }
 
 /// 适合云端大模型 Function Calling 的工作台工具集合（排除外部客户端专用的 claim/complete 底层协议）
@@ -553,6 +615,8 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "submit_advisor_insights",
     "get_app_appearance",
     "update_app_appearance",
+    "web_search",
+    "fetch_webpage",
 ];
 
 /// 只读权限级别允许的工具集合
@@ -564,15 +628,17 @@ const READONLY_ASSISTANT_TOOLS: &[&str] = &[
     "list_pending_tasks",
     "get_task_result",
     "get_app_appearance",
+    "web_search",
+    "fetch_webpage",
 ];
 
-/// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组
+/// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组（含已挂载外部 MCP 工具）
 pub(crate) fn openai_tool_definitions(
     permission_level: &str,
     allowed_mcp_tools: &[String],
 ) -> Vec<Value> {
-    let allow_all = allowed_mcp_tools.is_empty() || allowed_mcp_tools.iter().any(|t| t == "*");
-    let base_pool = if permission_level == "readonly" {
+    let is_readonly = permission_level == "readonly";
+    let base_pool = if is_readonly {
         READONLY_ASSISTANT_TOOLS
     } else {
         CLOUD_ASSISTANT_TOOLS
@@ -590,23 +656,48 @@ pub(crate) fn openai_tool_definitions(
         if !base_pool.contains(&name) {
             continue;
         }
-        if !allow_all && !allowed_mcp_tools.iter().any(|allowed| allowed == name) {
+        if !super::client::matches_tool_whitelist(name, allowed_mcp_tools) {
             continue;
         }
         let description = item
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let parameters = item
+        let mut parameters = item
             .get("inputSchema")
             .cloned()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        if is_readonly && name == "fetch_webpage" {
+            if let Some(props) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                props.remove("save_to_knowledge");
+            }
+        }
         out.push(json!({
             "type": "function",
             "function": {
                 "name": name,
                 "description": description,
                 "parameters": parameters
+            }
+        }));
+    }
+
+    for ext in super::client::global_external_registry().cached_tools() {
+        if is_readonly && !ext.readonly_safe {
+            continue;
+        }
+        if !super::client::matches_tool_whitelist(&ext.qualified_name, allowed_mcp_tools) {
+            continue;
+        }
+        out.push(json!({
+            "type": "function",
+            "function": {
+                "name": ext.qualified_name,
+                "description": ext.description,
+                "parameters": ext.input_schema
             }
         }));
     }

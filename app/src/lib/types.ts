@@ -33,6 +33,18 @@ export interface McpStatus {
   startedAt?: string | null;
 }
 
+export interface ExternalMcpServerStatus {
+  id: string;
+  transport: string;
+  enabled: boolean;
+  connected: boolean;
+  readonlySafe: boolean;
+  toolCount: number;
+  tools: string[];
+  error?: string | null;
+  lastSyncedAt?: string | null;
+}
+
 export interface SchedulerConfig {
   enabled: boolean;
   intervalSeconds: number;

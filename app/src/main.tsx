@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import QuickCaptureApp from "./views/QuickCaptureApp";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
 
 const params = new URLSearchParams(window.location.search);
@@ -15,6 +16,8 @@ if (isQuickCapture) {
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {isQuickCapture ? <QuickCaptureApp /> : <App />}
+    <ErrorBoundary scope={isQuickCapture ? "悬浮快记" : "WorkSinan"}>
+      {isQuickCapture ? <QuickCaptureApp /> : <App />}
+    </ErrorBoundary>
   </React.StrictMode>,
 );

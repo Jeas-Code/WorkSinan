@@ -31,7 +31,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::config::ConfigBundle;
 use crate::mcp::{McpShared, McpStatus};
@@ -128,10 +128,33 @@ pub struct AppState {
     pub(crate) gateway_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
 }
 
+fn ensure_quick_capture_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("quick-capture") {
+        return Ok(win);
+    }
+    // 延迟按需创建悬浮透明窗口，避免启动期在 Windows WebView2 同时初始化双控制器引发白屏卡死
+    WebviewWindowBuilder::new(
+        app,
+        "quick-capture",
+        WebviewUrl::App("index.html?window=quick-capture".into()),
+    )
+    .title("WorkSinan 快捷提问与待办")
+    .inner_size(720.0, 540.0)
+    .min_inner_size(520.0, 380.0)
+    .center()
+    .resizable(true)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .disable_drag_drop_handler()
+    .visible(false)
+    .build()
+    .map_err(|e| format!("创建悬浮快记窗口失败: {e}"))
+}
+
 pub(crate) fn toggle_quick_capture_window(app: &AppHandle) -> Result<bool, String> {
-    let Some(win) = app.get_webview_window("quick-capture") else {
-        return Err("未找到悬浮快记窗口".to_string());
-    };
+    let win = ensure_quick_capture_window(app)?;
     let visible = win.is_visible().unwrap_or(false);
     if visible {
         let _ = win.hide();
@@ -368,6 +391,7 @@ pub(crate) async fn restart_traffic_gateway(state: &AppState) -> traffic_gateway
 fn init_app(app: &AppHandle) -> Result<(), String> {
     let root = config::load_client_workspace();
     config::ensure_layout(&root)?;
+    logging::append_app_log(&root, "[startup] 开始初始化 WorkSinan");
     config::save_client_workspace(&root)?;
     let bundle = config::load_config(&root)?;
     let host = config::sanitize_mcp_host(&bundle.tools.mcp_server.host);
@@ -519,6 +543,10 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
     if let Err(e) = apply_quick_capture_shortcut(app, qc_cfg.enabled, &qc_cfg.shortcut) {
         logging::append_app_log(&root, &format!("[quick-capture] 注册全局快捷键失败: {e}"));
     }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
     logging::append_app_log(&root, "WorkSinan 启动完成");
     Ok(())
 }
@@ -539,7 +567,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // 忽略保存的 VISIBLE 标志，避免 window-state 在初始化完成前强制弹出空白窗口
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        & !tauri_plugin_window_state::StateFlags::VISIBLE,
+                )
+                .build(),
+        )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -547,7 +583,11 @@ pub fn run() {
             None,
         ))
         .setup(|app| {
-            init_app(app.handle())?;
+            if let Err(e) = init_app(app.handle()) {
+                let root = config::load_client_workspace();
+                logging::append_app_log(&root, &format!("[startup] 启动初始化失败: {e}"));
+                return Err(e.into());
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {

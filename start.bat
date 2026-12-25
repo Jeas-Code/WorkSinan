@@ -67,8 +67,9 @@ if not exist "%APP_DIR%\node_modules" (
 )
 
 echo [2/5] 结束运行中的旧实例...
-REM Windows 运行时会锁定 exe 文件，未结束旧进程会导致链接阶段报 os error 5 (access denied)
-powershell -NoProfile -Command "$p=Get-Process -Name worksinan -EA SilentlyContinue; if($p){ $p | Stop-Process -Force; Start-Sleep -Seconds 2; Write-Host ('    已结束旧进程: ' + ($p.Id -join ',')) } else { Write-Host '    无运行中的实例' }"
+REM Windows 运行时会锁定 exe 文件，未结束旧进程会导致链接阶段报 os error 5 (access denied)；
+REM 同时清理残留的 WorkSinan 专属 WebView2 子进程，避免重启时 EBWebView 目录被锁死导致启动白屏卡死
+powershell -NoProfile -Command "$p=Get-Process -Name worksinan -EA SilentlyContinue; if($p){ $p | Stop-Process -Force; Write-Host ('    已结束旧进程: ' + ($p.Id -join ',')) } else { Write-Host '    无运行中的实例' }; $wv=Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like '*com.worksinan.desktop*' }; if($wv){ $wv | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }; Write-Host ('    已清理残留 WebView2 进程: ' + ($wv.ProcessId -join ',')) }; if($p -or $wv){ Start-Sleep -Seconds 2 }"
 
 echo [3/5] 打包（前端 + Rust），首次编译较慢，请耐心等待...
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"

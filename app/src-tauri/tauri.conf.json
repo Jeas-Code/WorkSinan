@@ -21,22 +21,6 @@
         "minHeight": 720,
         "center": true,
         "resizable": true,
-        "dragDropEnabled": false
-      },
-      {
-        "label": "quick-capture",
-        "title": "WorkSinan 快捷提问与待办",
-        "url": "index.html?window=quick-capture",
-        "width": 720,
-        "height": 540,
-        "minWidth": 520,
-        "minHeight": 380,
-        "center": true,
-        "resizable": true,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
         "visible": false,
         "dragDropEnabled": false
       }

@@ -219,6 +219,40 @@ pub fn build_chat_context_md_with_embedding(
     auto_context_limit: usize,
     query_embedding: Option<(&str, &[f32])>,
 ) -> String {
+    build_chat_context_md_for_hop(
+        conn,
+        workspace_root,
+        mcp_endpoint,
+        group,
+        employee,
+        user_message,
+        history,
+        employees_by_id,
+        effective_work_dir,
+        auto_context_limit,
+        query_embedding,
+        0,
+    )
+}
+
+/// 构造群聊执行的 `CHAT_CONTEXT.md`；当 `a2a_hop >= 1`（A2A 跨员工接力）时自动切换为增量交接模式，
+/// 跳过重复的静态记忆/个人画像/自动召回长文并压缩历史窗口，大幅节省多跳协作 Token。
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_context_md_for_hop(
+    conn: &Connection,
+    workspace_root: &Path,
+    mcp_endpoint: &str,
+    group: &ChatGroup,
+    employee: &DigitalEmployee,
+    user_message: &ChatMessage,
+    history: &[ChatMessage],
+    employees_by_id: &HashMap<String, DigitalEmployee>,
+    effective_work_dir: Option<&str>,
+    auto_context_limit: usize,
+    query_embedding: Option<(&str, &[f32])>,
+    a2a_hop: usize,
+) -> String {
+    let is_handoff = a2a_hop > 0;
     let mut out = String::new();
     out.push_str("# WorkSinan 群聊任务上下文\n\n");
     out.push_str("## 群组信息\n\n");
@@ -230,35 +264,48 @@ pub fn build_chat_context_md_with_embedding(
         out.push_str(&format!("- 工作目录: {dir}\n"));
     }
     out.push_str(&format!("- MCP 端点: {mcp_endpoint}\n"));
+    if is_handoff {
+        out.push_str(&format!(
+            "- 协同接力模式: A2A 第 {a2a_hop} 跳增量交接（已精简历史与静态背景，如需查阅更多文档或历史记录请按需调用 MCP 工具）\n"
+        ));
+    }
 
     out.push_str(&runner::format_employee_context_section(employee));
 
-    if let Some(dir) = effective_work_dir {
-        let mem = crate::memory::read_project_memory(workspace_root, dir);
-        if !mem.is_empty() {
-            out.push_str("\n## 项目长期记忆（MEMORY.md）\n\n");
-            out.push_str(&mem);
+    if !is_handoff {
+        if let Some(dir) = effective_work_dir {
+            let mem = crate::memory::read_project_memory(workspace_root, dir);
+            if !mem.is_empty() {
+                out.push_str("\n## 项目长期记忆（MEMORY.md）\n\n");
+                out.push_str(&mem);
+                out.push('\n');
+            }
+        }
+
+        let profile = crate::memory::read_user_profile_for_context(workspace_root);
+        if !profile.is_empty() {
+            out.push_str("\n## 个人工作画像与偏好\n\n");
+            out.push_str(&profile);
             out.push('\n');
         }
     }
 
-    let profile = crate::memory::read_user_profile_for_context(workspace_root);
-    if !profile.is_empty() {
-        out.push_str("\n## 个人工作画像与偏好\n\n");
-        out.push_str(&profile);
-        out.push('\n');
-    }
-
+    let (history_slice, msg_char_cap): (&[ChatMessage], usize) = if is_handoff {
+        let start = history.len().saturating_sub(4);
+        (&history[start..], 800)
+    } else {
+        (history, 2000)
+    };
     out.push_str("\n## 最近群聊记录\n\n");
-    if history.is_empty() {
+    if history_slice.is_empty() {
         out.push_str("（暂无历史对话）\n");
     } else {
-        for item in history {
+        for item in history_slice {
             let speaker = sender_display_name(item, employees_by_id);
             out.push_str(&format!("### {} [{}]\n\n", speaker, item.created_at));
-            let clipped: String = item.content.chars().take(2000).collect();
+            let clipped: String = item.content.chars().take(msg_char_cap).collect();
             out.push_str(clipped.trim());
-            if item.content.chars().count() > 2000 {
+            if item.content.chars().count() > msg_char_cap {
                 out.push_str("\n…（历史消息已截断）");
             }
             if !item.attachments.is_empty() {
@@ -295,14 +342,15 @@ pub fn build_chat_context_md_with_embedding(
                 abs.display()
             ));
         }
+        let att_cap = if is_handoff { 4_000 } else { 12_000 };
         for att in &user_message.attachments {
             let abs = crate::attachments::absolute_path(workspace_root, att);
             if let Some(extracted) = crate::import::extract_attachment_text(&abs, &att.kind) {
                 let trimmed = extracted.trim();
                 if !trimmed.is_empty() {
-                    let clipped: String = trimmed.chars().take(12_000).collect();
+                    let clipped: String = trimmed.chars().take(att_cap).collect();
                     out.push_str(&format!("\n### 附件正文：{}\n\n{}", att.name, clipped));
-                    if trimmed.chars().count() > 12_000 {
+                    if trimmed.chars().count() > att_cap {
                         out.push_str("\n\n…（附件正文已截断，完整内容请直接读取本地路径）");
                     }
                     out.push('\n');
@@ -311,7 +359,11 @@ pub fn build_chat_context_md_with_embedding(
         }
     }
 
-    let limit = auto_context_limit.min(MAX_RECALLED_DOCS);
+    let limit = if is_handoff {
+        0
+    } else {
+        auto_context_limit.min(MAX_RECALLED_DOCS)
+    };
     if limit > 0 {
         let opts = db::DocumentSearchOptions {
             limit: Some(limit),
@@ -1303,11 +1355,25 @@ pub fn spawn_group_relay(ctx: RelayContext) {
             let _ = ctx.app.emit("chat-message-created", &placeholder);
 
             let outcome = if employee.runtime_mode == "cloud_llm" {
-                run_cloud_llm_reply(&ctx, employee, &turn.trigger_msg, &reply_id, &relay_cancel)
-                    .await
+                run_cloud_llm_reply(
+                    &ctx,
+                    employee,
+                    &turn.trigger_msg,
+                    &reply_id,
+                    turn.hop,
+                    &relay_cancel,
+                )
+                .await
             } else {
-                run_cli_agent_reply(&ctx, employee, &turn.trigger_msg, &reply_id, &relay_cancel)
-                    .await
+                run_cli_agent_reply(
+                    &ctx,
+                    employee,
+                    &turn.trigger_msg,
+                    &reply_id,
+                    turn.hop,
+                    &relay_cancel,
+                )
+                .await
             };
             drop(_dir_guard);
 
@@ -2948,6 +3014,7 @@ async fn run_cloud_llm_reply(
     employee: &DigitalEmployee,
     trigger_msg: &ChatMessage,
     reply_id: &str,
+    a2a_hop: usize,
     relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
     // 必须在任何异步调用前登记占位，防止在 try_embed_query 等窗口期点中止时查不到记录
@@ -2986,7 +3053,7 @@ async fn run_cloud_llm_reply(
         ));
     }
 
-    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
+    let query_embedding = if a2a_hop == 0 && bundle.tools.scheduler.auto_context_limit > 0 {
         tokio::select! {
             _ = runner::wait_cancel(&cancel) => None,
             _ = relay_cancel.wait() => None,
@@ -3018,7 +3085,7 @@ async fn run_cloud_llm_reply(
             .default_work_dir
             .as_deref()
             .or(employee.default_work_dir.as_deref());
-        let md = build_chat_context_md_with_embedding(
+        let md = build_chat_context_md_for_hop(
             &conn,
             &bundle.workspace_root,
             &mcp_url,
@@ -3032,6 +3099,7 @@ async fn run_cloud_llm_reply(
             query_embedding
                 .as_ref()
                 .map(|(m, v)| (m.as_str(), v.as_slice())),
+            a2a_hop,
         );
         let base_persona = if employee.persona_prompt.trim().is_empty() {
             format!("{} ({})", employee.name, employee.role)
@@ -3102,7 +3170,10 @@ async fn run_cloud_llm_reply(
         json!({ "role": "system", "content": system_prompt }),
         user_msg_json,
     ];
+    let mut total_input_tokens: i64 = 0;
+    let mut total_output_tokens: i64 = 0;
     let mut total_tokens: i64 = 0;
+    let mut llm_requests: i64 = 0;
     let mut tool_logs: Vec<ChatToolCallLog> = Vec::new();
     let mut discovered_task_ids: Vec<String> = Vec::new();
     let mut waited_task_ids: HashSet<String> = HashSet::new();
@@ -3196,7 +3267,10 @@ async fn run_cloud_llm_reply(
             }
             Err(err) => return Err(err),
         };
+        total_input_tokens += step.input_tokens;
+        total_output_tokens += step.output_tokens;
         total_tokens += step.total_tokens;
+        llm_requests += 1;
 
         if is_cancelled() {
             cancelled = true;
@@ -3591,10 +3665,33 @@ async fn run_cloud_llm_reply(
         if is_cancelled() {
             cancelled = true;
         } else if let Some(Ok(step)) = synth_res {
+            total_input_tokens += step.input_tokens;
+            total_output_tokens += step.output_tokens;
             total_tokens += step.total_tokens;
+            llm_requests += 1;
             if !step.content.trim().is_empty() {
                 final_reply = step.content;
             }
+        }
+    }
+
+    // 无论正常完成还是中途取消，只要产生过云端模型调用就写入额度流水，消除成本统计盲区
+    if llm_requests > 0 {
+        if let Ok(conn) = ctx.db.lock() {
+            let _ = db::add_quota_log(
+                &conn,
+                config::CLOUD_LLM_TOOL_KEY,
+                None,
+                total_input_tokens,
+                total_output_tokens,
+                0.0,
+                llm_requests,
+                if total_tokens > 0 {
+                    "json"
+                } else {
+                    "unavailable"
+                },
+            );
         }
     }
 
@@ -3637,7 +3734,9 @@ async fn run_cloud_llm_reply(
         0,
         ChatToolCallLog {
             tool: llm_cfg.model,
-            summary: format!("云端对话完成（约 {total_tokens} tokens）"),
+            summary: format!(
+                "云端对话完成（输入 {total_input_tokens} / 输出 {total_output_tokens} / 合计 {total_tokens} tokens）"
+            ),
             status: "ok".to_string(),
         },
     );
@@ -3908,6 +4007,7 @@ async fn run_cli_agent_reply(
     employee: &DigitalEmployee,
     trigger_msg: &ChatMessage,
     reply_id: &str,
+    a2a_hop: usize,
     relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
     // 提前占位，避免在 try_embed_query 等异步准备窗口内无法被 abort_chat_message 命中
@@ -3959,7 +4059,7 @@ async fn run_cli_agent_reply(
         ));
     }
 
-    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
+    let query_embedding = if a2a_hop == 0 && bundle.tools.scheduler.auto_context_limit > 0 {
         tokio::select! {
             _ = runner::wait_cancel(&cancel) => None,
             _ = relay_cancel.wait() => None,
@@ -3987,7 +4087,7 @@ async fn run_cli_agent_reply(
         let all_emps = db::list_employees(&conn, false)?;
         let map: HashMap<String, DigitalEmployee> =
             all_emps.into_iter().map(|e| (e.id.clone(), e)).collect();
-        let md = build_chat_context_md_with_embedding(
+        let md = build_chat_context_md_for_hop(
             &conn,
             &workspace_root,
             &mcp_url,
@@ -4001,6 +4101,7 @@ async fn run_cli_agent_reply(
             query_embedding
                 .as_ref()
                 .map(|(m, v)| (m.as_str(), v.as_slice())),
+            a2a_hop,
         );
         (tk, td, md)
     };
@@ -5135,5 +5236,92 @@ mod tests {
         let back = extract_a2a_handoff_targets(&mention_first, &second_emp.id, &emps, &visited);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].id, first_emp.id);
+    }
+
+    #[test]
+    fn a2a_handoff_context_is_compact_and_skips_redundant_background() {
+        let (dir, conn, emps) = seeded_employees();
+        let jase = emps.iter().find(|e| e.handle == "Jase").unwrap();
+        let xiaoshi = emps.iter().find(|e| e.handle == "晓诗").unwrap();
+        let group = db::seed_default_chat_group(&conn).unwrap().unwrap();
+        let now = db::now_string();
+
+        let history: Vec<ChatMessage> = (0..6)
+            .map(|i| ChatMessage {
+                id: format!("h-{i}"),
+                group_id: group.id.clone(),
+                sender_type: "employee".to_string(),
+                sender_id: jase.id.clone(),
+                content: format!("hist-marker-{i}: {}", "x".repeat(1200)),
+                mentions: vec![],
+                reply_to_id: None,
+                linked_task_ids: vec![],
+                tool_calls_log: vec![],
+                attachments: vec![],
+                status: "done".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .collect();
+
+        let trigger = ChatMessage {
+            id: "trigger-a2a".to_string(),
+            group_id: group.id.clone(),
+            sender_type: "employee".to_string(),
+            sender_id: jase.id.clone(),
+            content: "@晓诗 请验收本次改动".to_string(),
+            mentions: vec![xiaoshi.id.clone()],
+            reply_to_id: None,
+            linked_task_ids: vec![],
+            tool_calls_log: vec![],
+            attachments: vec![],
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let map: HashMap<String, DigitalEmployee> =
+            emps.iter().map(|e| (e.id.clone(), e.clone())).collect();
+        let endpoint = format!("http://{}:{}/mcp", "127.0.0.1", 18765);
+
+        let hop0 = build_chat_context_md_for_hop(
+            &conn,
+            dir.path(),
+            &endpoint,
+            &group,
+            xiaoshi,
+            &trigger,
+            &history,
+            &map,
+            None,
+            3,
+            None,
+            0,
+        );
+        assert!(hop0.contains("hist-marker-0:"));
+        assert!(!hop0.contains("A2A 第 1 跳增量交接"));
+
+        let hop1 = build_chat_context_md_for_hop(
+            &conn,
+            dir.path(),
+            &endpoint,
+            &group,
+            xiaoshi,
+            &trigger,
+            &history,
+            &map,
+            None,
+            3,
+            None,
+            1,
+        );
+        assert!(hop1.contains("A2A 第 1 跳增量交接"));
+        assert!(!hop1.contains("hist-marker-0:"));
+        assert!(!hop1.contains("hist-marker-1:"));
+        assert!(hop1.contains("hist-marker-2:"));
+        assert!(hop1.contains("hist-marker-5:"));
+        assert!(hop1.contains("…（历史消息已截断）"));
+        assert!(!hop1.contains("## 项目长期记忆（MEMORY.md）"));
+        assert!(!hop1.contains("## 个人工作画像与偏好"));
+        assert!(!hop1.contains("## 相关知识库 / 会议文档"));
     }
 }

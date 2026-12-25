@@ -70,6 +70,8 @@ pub struct ChatStepResult {
     pub content: String,
     pub tool_calls: Vec<OpenAiToolCall>,
     pub assistant_message: Value,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
     pub total_tokens: i64,
 }
 
@@ -391,14 +393,31 @@ pub(crate) fn parse_chat_step_response(parsed: &Value) -> Result<ChatStepResult,
             });
         }
     }
+    let raw_input = parsed
+        .pointer("/usage/prompt_tokens")
+        .or_else(|| parsed.pointer("/usage/input_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let raw_output = parsed
+        .pointer("/usage/completion_tokens")
+        .or_else(|| parsed.pointer("/usage/output_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let total_tokens = parsed
         .pointer("/usage/total_tokens")
         .and_then(Value::as_i64)
-        .unwrap_or(0);
+        .unwrap_or(raw_input + raw_output);
+    let (input_tokens, output_tokens) = if raw_input == 0 && raw_output == 0 && total_tokens > 0 {
+        (0, total_tokens)
+    } else {
+        (raw_input, raw_output)
+    };
     Ok(ChatStepResult {
         content,
         tool_calls,
         assistant_message: message,
+        input_tokens,
+        output_tokens,
         total_tokens,
     })
 }
@@ -582,9 +601,11 @@ mod tests {
                     }]
                 }
             }],
-            "usage": { "total_tokens": 128 }
+            "usage": { "prompt_tokens": 96, "completion_tokens": 32, "total_tokens": 128 }
         });
         let step = parse_chat_step_response(&tool_resp).unwrap();
+        assert_eq!(step.input_tokens, 96);
+        assert_eq!(step.output_tokens, 32);
         assert_eq!(step.total_tokens, 128);
         assert_eq!(step.tool_calls.len(), 1);
         assert_eq!(step.tool_calls[0].name, "create_subtask");

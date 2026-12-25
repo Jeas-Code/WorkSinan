@@ -615,6 +615,128 @@ fn tool_list() -> Value {
                     },
                     "required": ["url"]
                 }
+            },
+            {
+                "name": "submit_fact_candidate",
+                "description": "提交一条从知识库或会议纪要提取的 L2 候选业务事实。服务端会在 Rust 侧确定性核验 source_quote 是否原文命中 source_rel_path：未命中仅存为待核验 pending（严禁晋升或造工单）；命中且无冲突时可自动晋升为 L1 canonical_facts；命中但与现有 L1 冲突时自动生成待裁决冲突工单（conflict_tickets）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "subject_key": {
+                            "type": "string",
+                            "description": "规范化事实主题键，如 erp.settlement.tolerance"
+                        },
+                        "predicate": {
+                            "type": "string",
+                            "description": "可选：可读字段/规则名称，如 尾差容忍阈值"
+                        },
+                        "fact_value": {
+                            "type": "string",
+                            "description": "提取的业务事实取值，如 0.01 元"
+                        },
+                        "source_rel_path": {
+                            "type": "string",
+                            "description": "来源文档相对路径（knowledge/... 或 meetings/...）"
+                        },
+                        "source_quote": {
+                            "type": "string",
+                            "description": "源文档中的原文逐字引用（至少 4 个字符），用于服务端确定性防幻觉核验"
+                        },
+                        "confidence": {
+                            "type": "number",
+                            "description": "可选：提取置信度（0.0-1.0，默认 0.8）"
+                        },
+                        "severity": {
+                            "type": "string",
+                            "enum": ["info", "warn", "high"],
+                            "description": "可选：发生冲突时的工单严重度，默认 warn"
+                        },
+                        "work_dir": {
+                            "type": "string",
+                            "description": "可选：关联的本地项目工作目录"
+                        },
+                        "created_by": {
+                            "type": "string",
+                            "description": "可选：提交来源/数字员工名称，默认 agent"
+                        },
+                        "auto_promote_if_new": {
+                            "type": "boolean",
+                            "description": "可选：原文核验通过且无现有 L1 事实时是否自动晋升，默认 true"
+                        }
+                    },
+                    "required": ["subject_key", "fact_value", "source_rel_path", "source_quote"]
+                }
+            },
+            {
+                "name": "list_canonical_facts",
+                "description": "查询已核验晋升的 L1 规范业务事实列表（canonical_facts），支持按工作目录、关键词与状态过滤",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "work_dir": {
+                            "type": "string",
+                            "description": "可选：按关联项目工作目录过滤"
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "可选：按 subject_key / predicate / fact_value 模糊检索"
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["active", "all", "superseded"],
+                            "description": "可选：状态筛选，默认 active"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "可选：最多返回条数（1-200，默认 50）"
+                        }
+                    }
+                }
+            },
+            {
+                "name": "list_conflict_tickets",
+                "description": "查询 L1/L2 业务事实冲突工单列表（conflict_tickets），默认返回待裁决（open）工单并按严重度排序",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "status": {
+                            "type": "string",
+                            "enum": ["open", "accepted_new", "kept_old", "dismissed", "all"],
+                            "description": "可选：状态筛选，默认 open"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "可选：最多返回条数（1-200，默认 50）"
+                        }
+                    }
+                }
+            },
+            {
+                "name": "resolve_conflict_ticket",
+                "description": "裁决待处理的事实冲突工单：accept_new（采纳新值并递增 L1 canonical_facts 版本号）、keep_old（保留旧值）或 dismiss（忽略）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ticket_id": {
+                            "type": "string",
+                            "description": "冲突工单 ID"
+                        },
+                        "decision": {
+                            "type": "string",
+                            "enum": ["accept_new", "keep_old", "dismiss"],
+                            "description": "裁决结论"
+                        },
+                        "resolution_note": {
+                            "type": "string",
+                            "description": "可选：裁决依据或备注"
+                        },
+                        "resolved_by": {
+                            "type": "string",
+                            "description": "可选：裁决人，默认 human"
+                        }
+                    },
+                    "required": ["ticket_id", "decision"]
+                }
             }
         ]
     })
@@ -657,6 +779,10 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "update_app_appearance",
     "web_search",
     "fetch_webpage",
+    "submit_fact_candidate",
+    "list_canonical_facts",
+    "list_conflict_tickets",
+    "resolve_conflict_ticket",
 ];
 
 /// 只读权限级别允许的工具集合
@@ -670,6 +796,8 @@ const READONLY_ASSISTANT_TOOLS: &[&str] = &[
     "get_app_appearance",
     "web_search",
     "fetch_webpage",
+    "list_canonical_facts",
+    "list_conflict_tickets",
 ];
 
 /// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组（含已挂载外部 MCP 工具）

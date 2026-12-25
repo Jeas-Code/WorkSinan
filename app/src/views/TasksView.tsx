@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
+  ClipboardCheck,
   Download,
   FolderTree,
   GitBranch,
@@ -55,6 +56,7 @@ import {
   PlaybookModal,
 } from "./tasks/AutonomyModals";
 import { AdvisorModal } from "./tasks/AdvisorModal";
+import { ReviewInboxModal } from "./tasks/ReviewInboxModal";
 import { TaskExportModal, TaskImportModal } from "./tasks/TaskTransferModals";
 
 interface Props {
@@ -97,6 +99,8 @@ export default function TasksView({
   const [showCreate, setShowCreate] = useState(false);
   const [showPlaybook, setShowPlaybook] = useState(false);
   const [showAdvisor, setShowAdvisor] = useState(false);
+  const [showReviewInbox, setShowReviewInbox] = useState(false);
+  const [openConflictCount, setOpenConflictCount] = useState(0);
   const [showImport, setShowImport] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [editTask, setEditTask] = useState<TaskItem | null>(null);
@@ -230,8 +234,22 @@ export default function TasksView({
     void loadEmployees();
   }, [loadEmployees]);
 
+  const loadInboxSummary = useCallback(async () => {
+    try {
+      const summary = await api.getReviewInboxSummary();
+      setOpenConflictCount(summary.openConflictCount);
+    } catch {
+      // 摘要加载失败不阻断任务列表
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInboxSummary();
+  }, [loadInboxSummary]);
+
   useTauriEvent("tags-changed", () => void loadTags());
   useTauriEvent("employees-changed", () => void loadEmployees());
+  useTauriEvent("facts-changed", () => void loadInboxSummary());
   useTauriEvent("insights-changed", () => setDigestTick((n) => n + 1));
 
   const employeeMap = useMemo(() => {
@@ -493,6 +511,21 @@ export default function TasksView({
             <SecondaryButton onClick={() => setShowExport(true)}>
               <Download size={14} /> 导出
             </SecondaryButton>
+            <SecondaryButton onClick={() => setShowReviewInbox(true)}>
+              <ClipboardCheck size={14} /> 审核收件箱
+              {openConflictCount + counts.waiting_review > 0 ? (
+                <span
+                  className={cn(
+                    "ml-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold",
+                    openConflictCount > 0
+                      ? "bg-rose-100 text-rose-700"
+                      : "bg-amber-100 text-amber-800",
+                  )}
+                >
+                  {openConflictCount + counts.waiting_review}
+                </span>
+              ) : null}
+            </SecondaryButton>
             <SecondaryButton onClick={() => setShowPlaybook(true)}>
               <GitBranch size={14} /> 流水线
             </SecondaryButton>
@@ -753,6 +786,19 @@ export default function TasksView({
         notify={notify}
         onChanged={() => {
           void loadTasks();
+          setDigestTick((n) => n + 1);
+        }}
+      />
+
+      <ReviewInboxModal
+        open={showReviewInbox}
+        onClose={() => setShowReviewInbox(false)}
+        notify={notify}
+        onOpenTaskDetail={(task) => handleOpenDetail(task, "artifacts")}
+        onOpenTaskReview={(task) => setReviewTarget(task)}
+        onChanged={() => {
+          void loadTasks();
+          void loadInboxSummary();
           setDigestTick((n) => n + 1);
         }}
       />

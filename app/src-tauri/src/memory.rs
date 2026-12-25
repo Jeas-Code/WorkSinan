@@ -42,10 +42,14 @@ pub fn memory_file_path(workspace_root: &Path, work_dir: &str) -> PathBuf {
         .join(format!("{stem}-{hash:016x}.md"))
 }
 
-/// 读取项目记忆卡：优先读取 WorkSinan 托管记忆卡，若目标工作目录内也存在手写 MEMORY.md 则一并合并
-pub fn read_project_memory(workspace_root: &Path, work_dir: &str) -> String {
+/// 读取项目记忆卡（支持自定义字符预算；超长时采用「头部核心规则 + 尾部最新条目」双端保留策略，避免新规则被截断）
+pub fn read_project_memory_with_budget(
+    workspace_root: &Path,
+    work_dir: &str,
+    max_chars: usize,
+) -> String {
     let trimmed = work_dir.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || max_chars == 0 {
         return String::new();
     }
     let managed_path = memory_file_path(workspace_root, trimmed);
@@ -67,15 +71,27 @@ pub fn read_project_memory(workspace_root: &Path, work_dir: &str) -> String {
         (None, None) => return String::new(),
     };
 
-    if combined.chars().count() > MEMORY_MAX_CHARS {
-        let clipped: String = combined.chars().take(MEMORY_MAX_CHARS).collect();
+    let total_chars = combined.chars().count();
+    if total_chars > max_chars {
+        let head_budget = (max_chars / 4).min(2_000);
+        let tail_budget = max_chars.saturating_sub(head_budget);
+        let head: String = combined.chars().take(head_budget).collect();
+        let tail: String = combined
+            .chars()
+            .skip(total_chars.saturating_sub(tail_budget))
+            .collect();
         format!(
-            "{clipped}\n\n（……项目记忆已截断，完整内容见 {}）",
+            "{head}\n\n（……中间较早记忆已按预算 {max_chars} 字符省略，保留头部核心规则与尾部最新记录；完整内容见 {}）\n\n{tail}",
             managed_path.display()
         )
     } else {
         combined
     }
+}
+
+/// 读取项目记忆卡：优先读取 WorkSinan 托管记忆卡，若目标工作目录内也存在手写 MEMORY.md 则一并合并
+pub fn read_project_memory(workspace_root: &Path, work_dir: &str) -> String {
+    read_project_memory_with_budget(workspace_root, work_dir, MEMORY_MAX_CHARS)
 }
 
 /// 仅读取 WorkSinan 托管的该项目记忆卡原文（供前端编辑器加载）
@@ -247,5 +263,22 @@ mod tests {
             merged.contains("禁止提交 .env"),
             "存在仓库内置 MEMORY.md 时应合并读取"
         );
+    }
+
+    #[test]
+    fn memory_truncation_preserves_both_head_rules_and_latest_tail() {
+        let ws = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_dir = repo.path().to_string_lossy().to_string();
+        let filler = "历史中间记录".repeat(500);
+        let content = format!(
+            "# 核心规范\n头部核心约束：必须保留\n\n{filler}\n\n## 最新变更\n尾部最新规则：不能被截断"
+        );
+        save_project_memory(ws.path(), &repo_dir, &content).unwrap();
+
+        let clipped = read_project_memory_with_budget(ws.path(), &repo_dir, 400);
+        assert!(clipped.contains("头部核心约束：必须保留"));
+        assert!(clipped.contains("尾部最新规则：不能被截断"));
+        assert!(clipped.contains("保留头部核心规则与尾部最新记录"));
     }
 }

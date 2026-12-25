@@ -4,6 +4,7 @@ pub mod autonomy;
 pub mod chat;
 pub mod docs;
 pub mod employees;
+pub mod facts;
 pub mod goals;
 pub mod monitor;
 pub mod system;

@@ -751,7 +751,11 @@ pub fn run() {
             commands::watch_folders::delete_watch_folder,
             commands::watch_folders::scan_watch_folder_now,
             commands::watch_folders::list_watch_folder_records,
-            commands::watch_folders::detect_common_watch_dirs
+            commands::watch_folders::detect_common_watch_dirs,
+            commands::facts::list_canonical_facts,
+            commands::facts::list_conflict_tickets,
+            commands::facts::resolve_conflict_ticket,
+            commands::facts::get_review_inbox_summary
         ])
         .build(tauri::generate_context!())
         .expect("构建 WorkSinan 应用失败")

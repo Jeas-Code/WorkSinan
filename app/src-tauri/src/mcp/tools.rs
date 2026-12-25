@@ -315,6 +315,28 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
         },
+        "submit_fact_candidate" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match submit_fact_candidate_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "list_canonical_facts" => match list_canonical_facts_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "list_conflict_tickets" => match list_conflict_tickets_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "resolve_conflict_ticket" => match resolve_conflict_ticket_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
         other if super::client::parse_external_tool_name(other).is_some() => {
             super::client::global_external_registry()
                 .call_qualified_tool(other, arguments)
@@ -1943,6 +1965,204 @@ fn update_app_appearance_impl(
     }))
 }
 
+fn submit_fact_candidate_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let subject_key = arguments
+        .get("subject_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if subject_key.is_empty() {
+        return Err("缺少 subject_key 参数".to_string());
+    }
+    let predicate = arguments
+        .get("predicate")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    let fact_value = arguments
+        .get("fact_value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if fact_value.is_empty() {
+        return Err("缺少 fact_value 参数".to_string());
+    }
+    let source_rel_path = arguments
+        .get("source_rel_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if source_rel_path.is_empty() {
+        return Err("缺少 source_rel_path 参数".to_string());
+    }
+    let source_quote = arguments
+        .get("source_quote")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if source_quote.is_empty() {
+        return Err("缺少 source_quote 参数".to_string());
+    }
+    let confidence = arguments
+        .get("confidence")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.8);
+    let severity = arguments
+        .get("severity")
+        .and_then(|v| v.as_str())
+        .unwrap_or("warn");
+    let work_dir = arguments
+        .get("work_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let created_by = arguments
+        .get("created_by")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent");
+    let auto_promote_if_new = arguments
+        .get("auto_promote_if_new")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let doc_body = workspace::read_document(root, source_rel_path)?;
+    let quote_verified = db::verify_source_quote(&doc_body, source_quote);
+
+    let res = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let source_doc_id = db::get_document_by_rel(&conn, source_rel_path)?.map(|doc| doc.id);
+        db::submit_fact_candidate(
+            &conn,
+            subject_key,
+            predicate,
+            fact_value,
+            source_doc_id.as_deref(),
+            source_rel_path,
+            source_quote,
+            quote_verified,
+            confidence,
+            created_by,
+            work_dir,
+            severity,
+            auto_promote_if_new,
+        )?
+    };
+
+    if res.outcome == "conflict_created" {
+        state.sink.notify(
+            "发现业务事实冲突工单",
+            &format!(
+                "主题「{}」出现新候选值「{}」，请人工裁决",
+                res.candidate.subject_key, res.candidate.fact_value
+            ),
+        );
+    }
+    serde_json::to_value(res).map_err(|e| format!("序列化结果失败: {e}"))
+}
+
+fn list_canonical_facts_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let work_dir = arguments
+        .get("work_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query = arguments
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status = arguments
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = arguments
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let facts = db::list_canonical_facts(&conn, work_dir, query, status, limit)?;
+    let open_conflicts = db::count_open_conflict_tickets(&conn);
+    Ok(json!({
+        "total": facts.len(),
+        "openConflictTickets": open_conflicts,
+        "facts": facts
+    }))
+}
+
+fn list_conflict_tickets_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let status = arguments
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = arguments
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let tickets = db::list_conflict_tickets(&conn, status, limit)?;
+    let open_count = db::count_open_conflict_tickets(&conn);
+    Ok(json!({
+        "total": tickets.len(),
+        "openCount": open_count,
+        "tickets": tickets
+    }))
+}
+
+fn resolve_conflict_ticket_impl(
+    state: &Arc<McpShared>,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let ticket_id = arguments
+        .get("ticket_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if ticket_id.is_empty() {
+        return Err("缺少 ticket_id 参数".to_string());
+    }
+    let decision = arguments
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if decision.is_empty() {
+        return Err("缺少 decision 参数".to_string());
+    }
+    let resolution_note = arguments
+        .get("resolution_note")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_by = arguments
+        .get("resolved_by")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human");
+    let (ticket, canonical_fact) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::resolve_conflict_ticket(&conn, ticket_id, decision, resolution_note, resolved_by)?
+    };
+    state.sink.notify(
+        "事实冲突工单已裁决",
+        &format!("主题「{}」已处理（{}）", ticket.subject_key, ticket.status),
+    );
+    Ok(json!({
+        "ticket": ticket,
+        "canonicalFact": canonical_fact
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3142,5 +3362,97 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["clearWallpaper"], true);
         assert_eq!(events[0]["appearance"]["skin"], "sakura");
+    }
+
+    #[test]
+    fn fact_governance_mcp_tools_verify_quotes_open_tickets_and_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        std::fs::write(
+            root.join("data/meetings/2026-12-20.md"),
+            "---\ntitle: 结算口径会议\n---\n\n本次确认尾差容忍阈值为 0.01 元。",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/meetings/2026-12-25.md"),
+            "---\ntitle: 结算口径调整会议\n---\n\n拟将尾差容忍阈值放宽至 0.05 元。",
+        )
+        .unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            crate::workspace::sync_documents(&conn, root).unwrap();
+        }
+
+        // 1. 编造引用 -> unverified_pending，不晋升也不造工单
+        let unverified = submit_fact_candidate_impl(
+            &state,
+            root,
+            &json!({
+                "subject_key": "erp.settlement.tolerance",
+                "predicate": "尾差容忍阈值",
+                "fact_value": "1.00 元",
+                "source_rel_path": "meetings/2026-12-20.md",
+                "source_quote": "源文档中并不存在的引文"
+            }),
+        )
+        .expect("未核验引用应返回 pending 而非报错");
+        assert_eq!(unverified["outcome"], "unverified_pending");
+        assert_eq!(unverified["quoteVerified"], false);
+
+        // 2. 真实引用 -> 自动晋升 L1 v1
+        let promoted = submit_fact_candidate_impl(
+            &state,
+            root,
+            &json!({
+                "subject_key": "erp.settlement.tolerance",
+                "predicate": "尾差容忍阈值",
+                "fact_value": "0.01 元",
+                "source_rel_path": "meetings/2026-12-20.md",
+                "source_quote": "尾差容忍阈值为 0.01 元"
+            }),
+        )
+        .expect("核验通过的新事实应晋升");
+        assert_eq!(promoted["outcome"], "promoted_new");
+        assert_eq!(promoted["canonicalFact"]["version"], 1);
+
+        // 3. 新会议出现异值且引用命中 -> 创建冲突工单
+        let conflict = submit_fact_candidate_impl(
+            &state,
+            root,
+            &json!({
+                "subject_key": "erp.settlement.tolerance",
+                "predicate": "尾差容忍阈值",
+                "fact_value": "0.05 元",
+                "source_rel_path": "meetings/2026-12-25.md",
+                "source_quote": "尾差容忍阈值放宽至 0.05 元",
+                "severity": "high"
+            }),
+        )
+        .expect("冲突事实应生成工单");
+        assert_eq!(conflict["outcome"], "conflict_created");
+        let ticket_id = conflict["conflictTicket"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let listed = list_conflict_tickets_impl(&state, &json!({ "status": "open" })).unwrap();
+        assert_eq!(listed["openCount"], 1);
+
+        // 4. 人工裁决 accept_new -> L1 升至 v2
+        let resolved = resolve_conflict_ticket_impl(
+            &state,
+            &json!({ "ticket_id": ticket_id, "decision": "accept_new", "resolution_note": "财务确认" }),
+        )
+        .unwrap();
+        assert_eq!(resolved["ticket"]["status"], "accepted_new");
+        assert_eq!(resolved["canonicalFact"]["version"], 2);
+        assert_eq!(resolved["canonicalFact"]["factValue"], "0.05 元");
+
+        let facts = list_canonical_facts_impl(&state, &json!({ "query": "tolerance" })).unwrap();
+        assert_eq!(facts["total"], 1);
+        assert_eq!(facts["openConflictTickets"], 0);
     }
 }

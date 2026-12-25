@@ -45,6 +45,100 @@ pub(crate) const ATTACHMENTS_MAX_CHARS: usize = 24_000;
 pub(crate) const SINGLE_ATTACHMENT_MAX_CHARS: usize = 8_000;
 const MIN_INLINE_ATTACHMENT_CHARS: usize = 400;
 
+/// 任务上下文分级档位：按任务复杂度与是否为返工轮次动态控制 Token 预算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextProfile {
+    /// 轻量档：适用于打回返工、数据清洗、巡检、日报汇总等，只保留紧要摘要与大纲，按需走 MCP 读全文。
+    Light,
+    /// 标准档：常规开发与分析任务的默认均衡预算。
+    Standard,
+    /// 深度档：架构设计、深度业务规范、多文档验收与代码审计，启用完整预算。
+    Deep,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContextBudget {
+    work_dir_max_entries: usize,
+    memory_max_chars: usize,
+    docs_max_chars: usize,
+    single_doc_max_chars: usize,
+    attachments_max_chars: usize,
+    single_attachment_max_chars: usize,
+    auto_recall_cap: usize,
+    similar_cases_limit: usize,
+    include_user_profile: bool,
+}
+
+impl ContextProfile {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Light => "light（轻量省流）",
+            Self::Standard => "standard（标准均衡）",
+            Self::Deep => "deep（深度全量）",
+        }
+    }
+
+    pub(crate) fn infer(task: &Task) -> Self {
+        if task.rework_count > 0 {
+            return Self::Light;
+        }
+        let combined = format!("{} {}", task.title, task.tags.join(" ")).to_lowercase();
+        let deep_markers = [
+            "架构", "深度", "规范", "spec", "重构", "deep", "验收", "评审", "审计", "方案",
+        ];
+        if task.context_doc_ids.len() >= 3
+            || deep_markers.iter().any(|k| combined.contains(k))
+        {
+            return Self::Deep;
+        }
+        let light_markers = [
+            "清洗", "巡检", "日报", "摘要", "整理", "light", "triage", "简报", "核对",
+        ];
+        if light_markers.iter().any(|k| combined.contains(k)) {
+            return Self::Light;
+        }
+        Self::Standard
+    }
+
+    fn budget(self) -> ContextBudget {
+        match self {
+            Self::Light => ContextBudget {
+                work_dir_max_entries: 80,
+                memory_max_chars: 2_000,
+                docs_max_chars: 6_000,
+                single_doc_max_chars: 2_500,
+                attachments_max_chars: 6_000,
+                single_attachment_max_chars: 3_000,
+                auto_recall_cap: 1,
+                similar_cases_limit: 0,
+                include_user_profile: false,
+            },
+            Self::Standard => ContextBudget {
+                work_dir_max_entries: 200,
+                memory_max_chars: 5_000,
+                docs_max_chars: 24_000,
+                single_doc_max_chars: 8_000,
+                attachments_max_chars: 16_000,
+                single_attachment_max_chars: 6_000,
+                auto_recall_cap: 3,
+                similar_cases_limit: 1,
+                include_user_profile: true,
+            },
+            Self::Deep => ContextBudget {
+                work_dir_max_entries: WORK_DIR_MAX_ENTRIES,
+                memory_max_chars: 8_000,
+                docs_max_chars: CONTEXT_DOCS_MAX_CHARS,
+                single_doc_max_chars: SINGLE_DOC_MAX_CHARS,
+                attachments_max_chars: ATTACHMENTS_MAX_CHARS,
+                single_attachment_max_chars: SINGLE_ATTACHMENT_MAX_CHARS,
+                auto_recall_cap: 3,
+                similar_cases_limit: 2,
+                include_user_profile: true,
+            },
+        }
+    }
+}
+
 fn strip_frontmatter(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     if let Some(rest) = trimmed.strip_prefix("---\n") {
@@ -104,6 +198,7 @@ fn collect_work_dir_entries(
     dir: &Path,
     base: &Path,
     depth: usize,
+    max_entries: usize,
     entries: &mut Vec<String>,
     truncated: &mut bool,
 ) {
@@ -116,7 +211,7 @@ fn collect_work_dir_entries(
     let mut items: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
     items.sort();
     for path in items {
-        if entries.len() >= WORK_DIR_MAX_ENTRIES {
+        if entries.len() >= max_entries {
             *truncated = true;
             return;
         }
@@ -140,48 +235,67 @@ fn collect_work_dir_entries(
         }
         entries.push(text);
         if is_dir {
-            collect_work_dir_entries(&path, base, depth + 1, entries, truncated);
+            collect_work_dir_entries(&path, base, depth + 1, max_entries, entries, truncated);
         }
     }
 }
 
 /// 生成工作目录的文件清单，让 AI 无需先执行 ls 也能知道目录里有什么。
-fn work_dir_overview(work_dir: &Path) -> String {
+fn work_dir_overview(work_dir: &Path, max_entries: usize) -> String {
     if !work_dir.is_dir() {
         return "（目录不存在或不可访问）\n".to_string();
     }
     let mut entries = Vec::new();
     let mut truncated = false;
-    collect_work_dir_entries(work_dir, work_dir, 0, &mut entries, &mut truncated);
+    collect_work_dir_entries(
+        work_dir,
+        work_dir,
+        0,
+        max_entries,
+        &mut entries,
+        &mut truncated,
+    );
     let mut out = String::new();
     if entries.is_empty() {
         out.push_str("（目录为空）\n");
     } else {
         out.push_str(&format!(
-            "以下清单最多列出 {WORK_DIR_MAX_DEPTH} 层、{WORK_DIR_MAX_ENTRIES} 项，仅用于快速了解目录结构；需要正文或更深层文件时，请按路径直接读取。\n\n"
+            "以下清单最多列出 {WORK_DIR_MAX_DEPTH} 层、{max_entries} 项，仅用于快速了解目录结构；需要正文或更深层文件时，请按路径直接读取。\n\n"
         ));
         for entry in &entries {
             out.push_str(&format!("- {entry}\n"));
         }
         if truncated {
             out.push_str(&format!(
-                "\n（条目超过 {WORK_DIR_MAX_ENTRIES} 项，已截断；请直接在目录中检索剩余文件）\n"
+                "\n（条目超过 {max_entries} 项，已截断；请直接在目录中检索剩余文件）\n"
             ));
         }
     }
     out
 }
 
+#[cfg(test)]
 pub(crate) fn build_context_content(
     task: &Task,
     docs: &[(String, String, String)],
     workspace_root: Option<&Path>,
 ) -> String {
+    build_context_content_with_profile(task, docs, workspace_root, ContextProfile::Deep)
+}
+
+pub(crate) fn build_context_content_with_profile(
+    task: &Task,
+    docs: &[(String, String, String)],
+    workspace_root: Option<&Path>,
+    profile: ContextProfile,
+) -> String {
+    let budget = profile.budget();
     let mut out = String::new();
     out.push_str("# WorkSinan 任务上下文\n\n");
     out.push_str("## 任务信息\n\n");
     out.push_str(&format!("- 任务 ID: {}\n", task.id));
     out.push_str(&format!("- 任务标题: {}\n", task.title));
+    out.push_str(&format!("- 上下文档位: {}\n", profile.label()));
     out.push_str(&format!("- 创建时间: {}\n", task.created_at));
     out.push_str(&format!(
         "- 自动执行: {}\n",
@@ -192,7 +306,7 @@ pub(crate) fn build_context_content(
     }
     if task.rework_count > 0 {
         out.push_str(&format!(
-            "- 返工轮次: 第 {}/{} 次审查打回返工\n",
+            "- 返工轮次: 第 {}/{} 次审查打回返工（已自动启用增量精简上下文）\n",
             task.rework_count, task.max_reworks
         ));
     }
@@ -231,9 +345,13 @@ pub(crate) fn build_context_content(
             out.push_str("- 用途: 本次任务以该目录为 AI 工作目录，可检索资料并按任务要求修改其中的项目文件。\n");
             out.push_str("- 约束: 只改动与任务相关的内容，不要删除或重写无关文件。\n\n");
             out.push_str("### 目录内容概览\n\n");
-            out.push_str(&work_dir_overview(Path::new(dir)));
+            out.push_str(&work_dir_overview(Path::new(dir), budget.work_dir_max_entries));
             if let Some(root) = workspace_root {
-                let memory = crate::memory::read_project_memory(root, dir);
+                let memory = crate::memory::read_project_memory_with_budget(
+                    root,
+                    dir,
+                    budget.memory_max_chars,
+                );
                 if !memory.is_empty() {
                     out.push_str("\n## 项目长期记忆（MEMORY.md）\n\n");
                     out.push_str(&memory);
@@ -243,12 +361,14 @@ pub(crate) fn build_context_content(
         }
         None => out.push_str("（本次任务未指定本地工作目录）\n"),
     }
-    if let Some(root) = workspace_root {
-        let profile = crate::memory::read_user_profile_for_context(root);
-        if !profile.is_empty() {
-            out.push_str("\n## 个人工作画像与偏好（全局）\n\n");
-            out.push_str(&profile);
-            out.push('\n');
+    if budget.include_user_profile {
+        if let Some(root) = workspace_root {
+            let profile_text = crate::memory::read_user_profile_for_context(root);
+            if !profile_text.is_empty() {
+                out.push_str("\n## 个人工作画像与偏好（全局）\n\n");
+                out.push_str(&profile_text);
+                out.push('\n');
+            }
         }
     }
     out.push_str("\n## 关联知识库 / 会议文档\n\n");
@@ -257,7 +377,9 @@ pub(crate) fn build_context_content(
             "（本次任务未关联文档；如需查阅历史资料，可通过 MCP `search_workspace_docs` 检索并用 `read_workspace_doc` 读取原文。）\n",
         );
     } else {
-        let mut remaining_chars = CONTEXT_DOCS_MAX_CHARS;
+        let docs_max_chars = budget.docs_max_chars;
+        let single_doc_max_chars = budget.single_doc_max_chars;
+        let mut remaining_chars = docs_max_chars;
         for (rel_path, title, content) in docs {
             out.push_str(&format!("### {title}\n\n"));
             if !rel_path.is_empty() {
@@ -283,14 +405,14 @@ pub(crate) fn build_context_content(
                     }
                 }
                 out.push_str(&format!(
-                    "\n（受总上下文预算上限 {CONTEXT_DOCS_MAX_CHARS} 字符限制，该文档未内联正文，共 {total_chars} 字符；如需全文请调用 MCP `read_workspace_doc(\"{rel_path}\")` 或按上方路径直接读取。）\n\n---\n\n"
+                    "\n（受总上下文预算上限 {docs_max_chars} 字符限制，该文档未内联正文，共 {total_chars} 字符；如需全文请调用 MCP `read_workspace_doc(\"{rel_path}\")` 或按上方路径直接读取。）\n\n---\n\n"
                 ));
-            } else if total_chars <= SINGLE_DOC_MAX_CHARS && total_chars <= remaining_chars {
+            } else if total_chars <= single_doc_max_chars && total_chars <= remaining_chars {
                 out.push_str(trimmed);
                 out.push_str("\n\n---\n\n");
                 remaining_chars = remaining_chars.saturating_sub(total_chars);
             } else {
-                let allowed = remaining_chars.min(SINGLE_DOC_MAX_CHARS);
+                let allowed = remaining_chars.min(single_doc_max_chars);
                 let outline = extract_markdown_outline(trimmed, 10);
                 if !outline.is_empty() {
                     out.push_str("#### 文档大纲\n\n");
@@ -313,7 +435,9 @@ pub(crate) fn build_context_content(
         out.push_str("（本次任务没有附件）\n");
     } else {
         out.push_str("用户在任务描述里上传了以下图片 / 文件，可直接按路径读取（文本及 Word/Excel 附件已自动内联预览）：\n\n");
-        let mut remaining_att_chars = ATTACHMENTS_MAX_CHARS;
+        let attachments_max_chars = budget.attachments_max_chars;
+        let single_att_max_chars = budget.single_attachment_max_chars;
+        let mut remaining_att_chars = attachments_max_chars;
         for attachment in &task.attachments {
             let path = workspace_root
                 .map(|root| {
@@ -345,9 +469,9 @@ pub(crate) fn build_context_content(
                         let total_chars = trimmed.chars().count();
                         if remaining_att_chars < MIN_INLINE_ATTACHMENT_CHARS {
                             out.push_str(&format!(
-                                "  - 正文预览: （受附件内联总预算上限 {ATTACHMENTS_MAX_CHARS} 字符限制，共 {total_chars} 字符，请按上方路径直接读取。）\n"
+                                "  - 正文预览: （受附件内联总预算上限 {attachments_max_chars} 字符限制，共 {total_chars} 字符，请按上方路径直接读取。）\n"
                             ));
-                        } else if total_chars <= SINGLE_ATTACHMENT_MAX_CHARS
+                        } else if total_chars <= single_att_max_chars
                             && total_chars <= remaining_att_chars
                         {
                             out.push_str("\n~~~~\n");
@@ -355,7 +479,7 @@ pub(crate) fn build_context_content(
                             out.push_str("\n~~~~\n\n");
                             remaining_att_chars = remaining_att_chars.saturating_sub(total_chars);
                         } else {
-                            let allowed = remaining_att_chars.min(SINGLE_ATTACHMENT_MAX_CHARS);
+                            let allowed = remaining_att_chars.min(single_att_max_chars);
                             let excerpt: String = trimmed.chars().take(allowed).collect();
                             out.push_str("\n~~~~\n");
                             out.push_str(&excerpt);
@@ -863,6 +987,10 @@ pub fn prepare_context_with_options(
     auto_context_limit: usize,
     query_embedding: Option<(&str, &[f32])>,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let profile = ContextProfile::infer(task);
+    let budget = profile.budget();
+    let effective_auto_limit = auto_context_limit.min(budget.auto_recall_cap);
+
     let out_dir = output_dir_for(workspace_root, &task.id);
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
     let mut docs = load_dependency_summaries(conn, workspace_root, task);
@@ -871,10 +999,58 @@ pub fn prepare_context_with_options(
         conn,
         workspace_root,
         task,
-        auto_context_limit,
+        effective_auto_limit,
         query_embedding,
     ));
-    let mut context = build_context_content(task, &docs, Some(workspace_root));
+    let mut context = build_context_content_with_profile(task, &docs, Some(workspace_root), profile);
+    // L1 优先召回：将已核验的 canonical_facts 注入在原始知识库/会议文档之前，并提醒待裁决冲突工单数
+    let fact_limit = match profile {
+        ContextProfile::Light => 10,
+        ContextProfile::Standard | ContextProfile::Deep => 20,
+    };
+    let canonical_facts =
+        db::list_canonical_facts(conn, task.work_dir.as_deref(), None, Some("active"), fact_limit)
+            .unwrap_or_default();
+    let open_conflicts = db::count_open_conflict_tickets(conn);
+    if !canonical_facts.is_empty() || open_conflicts > 0 {
+        let mut l1_section = String::from("\n## L1 规范业务事实（已核验优先采信）\n\n");
+        if open_conflicts > 0 {
+            l1_section.push_str(&format!(
+                "> 注意：当前工作台有 {open_conflicts} 条待裁决的事实冲突工单；若任务涉及争议口径，请先通过 MCP `list_conflict_tickets` 核实后再做结论。\n\n"
+            ));
+        }
+        for fact in &canonical_facts {
+            let label = if fact.predicate.trim().is_empty() {
+                fact.subject_key.as_str()
+            } else {
+                fact.predicate.as_str()
+            };
+            l1_section.push_str(&format!(
+                "- `{}`（{}）：**{}**（v{}，来源：`{}`）\n",
+                fact.subject_key, label, fact.fact_value, fact.version, fact.source_rel_path
+            ));
+        }
+        if let Some(pos) = context.find("\n## 关联知识库 / 会议文档\n") {
+            context.insert_str(pos, &l1_section);
+        } else {
+            context.push_str(&l1_section);
+        }
+    }
+    // 返工轮次自动附带上一轮 RESULT.md 精简基线，帮助 AI 聚焦增量修复而不必重读全部历史
+    if task.rework_count > 0 {
+        if let Ok(prev_result) = fs::read_to_string(out_dir.join("RESULT.md")) {
+            let trimmed = prev_result.trim();
+            if !trimmed.is_empty() {
+                let excerpt: String = trimmed.chars().take(1_500).collect();
+                context.push_str("\n## 上轮交付摘要（返工基线）\n\n");
+                context.push_str(&excerpt);
+                if trimmed.chars().count() > 1_500 {
+                    context.push_str("\n\n（……上轮摘要已截断，完整内容见当前产物目录 RESULT.md）");
+                }
+                context.push('\n');
+            }
+        }
+    }
     // 若任务指派了数字员工，自动注入其人设、技能 SOP 与权限边界
     if let Some(emp_id) = task
         .employee_id
@@ -898,12 +1074,15 @@ pub fn prepare_context_with_options(
             context.push_str(&format!("- [{}] {}\n", mem.category, mem.content));
         }
     }
-    // 注入同目录 / 同标签 / 相似标题的历史已完成任务成功案例（最多 2 条）
-    let similar_cases = load_similar_completed_tasks(conn, workspace_root, task, 2);
-    if !similar_cases.is_empty() {
-        context.push_str("\n## 历史同类成功案例（司南自动召回）\n\n");
-        for (case_title, case_summary) in similar_cases {
-            context.push_str(&format!("### {case_title}\n\n{case_summary}\n\n"));
+    // 按档位控制历史同类成功案例注入条数，避免轻量/返工任务浪费输入 Token
+    if budget.similar_cases_limit > 0 {
+        let similar_cases =
+            load_similar_completed_tasks(conn, workspace_root, task, budget.similar_cases_limit);
+        if !similar_cases.is_empty() {
+            context.push_str("\n## 历史同类成功案例（司南自动召回）\n\n");
+            for (case_title, case_summary) in similar_cases {
+                context.push_str(&format!("### {case_title}\n\n{case_summary}\n\n"));
+            }
         }
     }
     let context_path = out_dir.join(context_file);
@@ -1497,5 +1676,120 @@ mod tests {
         assert!(content.contains("## 历史同类成功案例（司南自动召回）"));
         assert!(content.contains("修复 ERP 核销接口精度问题"));
         assert!(content.contains("Decimal"));
+    }
+
+    #[test]
+    fn context_profile_infers_light_standard_deep_and_rework_injects_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::init(&root.join("data/profiles.db")).unwrap();
+
+        let mut clean_task = sample_task(root.join("outputs/t-clean"));
+        clean_task.title = "每日会议纪要数据清洗与日报".to_string();
+        assert_eq!(
+            super::ContextProfile::infer(&clean_task),
+            super::ContextProfile::Light
+        );
+
+        let mut std_task = sample_task(root.join("outputs/t-std"));
+        std_task.title = "修复分页按钮样式".to_string();
+        assert_eq!(
+            super::ContextProfile::infer(&std_task),
+            super::ContextProfile::Standard
+        );
+
+        let mut deep_task = sample_task(root.join("outputs/t-deep"));
+        deep_task.title = "ERP 结算核心架构深度评审与验收".to_string();
+        assert_eq!(
+            super::ContextProfile::infer(&deep_task),
+            super::ContextProfile::Deep
+        );
+
+        // 返工轮次强制走 Light 档位，并自动注入上轮 RESULT.md 精简基线
+        let mut rework_task = sample_task(root.join("outputs/t-rework"));
+        rework_task.id = "t-rework".to_string();
+        rework_task.title = "核心架构重构方案".to_string();
+        rework_task.rework_count = 1;
+        rework_task.review_note = Some("请补齐边界异常测试用例".to_string());
+        let out_dir = root.join("outputs/t-rework");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            out_dir.join("RESULT.md"),
+            "# 上轮结论\n\n已完成主流程实现，待补边界用例。",
+        )
+        .unwrap();
+        assert_eq!(
+            super::ContextProfile::infer(&rework_task),
+            super::ContextProfile::Light
+        );
+
+        let (_out, ctx_path) =
+            super::prepare_context_with_limit(root, &conn, &rework_task, "AGENTS.md", 3).unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(content.contains("light（轻量省流）"));
+        assert!(content.contains("## 上轮交付摘要（返工基线）"));
+        assert!(content.contains("已完成主流程实现，待补边界用例"));
+    }
+
+    #[test]
+    fn prepare_context_injects_l1_canonical_facts_and_open_conflict_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::init(&root.join("data/l1.db")).unwrap();
+
+        let promoted = crate::db::submit_fact_candidate(
+            &conn,
+            "erp.settlement.tolerance",
+            "尾差容忍阈值",
+            "0.01 元",
+            None,
+            "meetings/2026-12-20.md",
+            "尾差容忍阈值为 0.01 元",
+            true,
+            0.95,
+            "资料官",
+            Some("/tmp/erp-l1"),
+            "warn",
+            true,
+        )
+        .unwrap();
+        assert_eq!(promoted.outcome, "promoted_new");
+
+        let conflict = crate::db::submit_fact_candidate(
+            &conn,
+            "erp.settlement.tolerance",
+            "尾差容忍阈值",
+            "0.05 元",
+            None,
+            "meetings/2026-12-25.md",
+            "尾差容忍阈值拟放宽至 0.05 元",
+            true,
+            0.9,
+            "资料官",
+            Some("/tmp/erp-l1"),
+            "high",
+            true,
+        )
+        .unwrap();
+        assert_eq!(conflict.outcome, "conflict_created");
+
+        let mut task = sample_task(root.join("outputs/l1-task"));
+        task.id = "l1-task".to_string();
+        task.title = "核对 ERP 结算金额".to_string();
+        task.work_dir = Some("/tmp/erp-l1".to_string());
+
+        let (_out, ctx_path) =
+            super::prepare_context_with_limit(root, &conn, &task, "AGENTS.md", 0).unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        let l1_pos = content
+            .find("## L1 规范业务事实（已核验优先采信）")
+            .expect("上下文应注入 L1 规范事实段落");
+        let docs_pos = content
+            .find("## 关联知识库 / 会议文档")
+            .expect("上下文应包含关联文档段落");
+        assert!(l1_pos < docs_pos, "L1 事实应位于原始文档段落之前");
+        assert!(content.contains("erp.settlement.tolerance"));
+        assert!(content.contains("0.01 元"));
+        assert!(content.contains("1 条待裁决的事实冲突工单"));
     }
 }

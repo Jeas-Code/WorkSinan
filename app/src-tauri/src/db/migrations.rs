@@ -32,10 +32,11 @@ const MIGRATIONS: &[Migration] = &[
     (21, migrate_employee_profile),
     (22, migrate_goals),
     (23, migrate_task_rework_guardrail),
+    (24, migrate_fact_governance),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 23;
+pub const LATEST_VERSION: i64 = 24;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -787,6 +788,80 @@ fn migrate_goals(conn: &Connection) -> Result<(), String> {
 fn migrate_task_rework_guardrail(conn: &Connection) -> Result<(), String> {
     add_column_if_missing(conn, "tasks", "rework_count", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "tasks", "max_reworks", "INTEGER NOT NULL DEFAULT 2")
+}
+
+/// v24：链路一（清洗 + 冲突工单 + 日报）L2 候选事实、L1 规范事实与冲突工单表
+fn migrate_fact_governance(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS fact_candidates (
+            id TEXT PRIMARY KEY,
+            subject_key TEXT NOT NULL,
+            predicate TEXT NOT NULL DEFAULT '',
+            fact_value TEXT NOT NULL,
+            source_doc_id TEXT,
+            source_rel_path TEXT NOT NULL DEFAULT '',
+            source_quote TEXT NOT NULL DEFAULT '',
+            quote_verified INTEGER NOT NULL DEFAULT 0,
+            confidence REAL NOT NULL DEFAULT 0.7,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','promoted','conflicted','rejected')),
+            created_by TEXT NOT NULL DEFAULT '',
+            work_dir TEXT,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_fact_candidates_subject
+            ON fact_candidates(subject_key, status);
+        CREATE INDEX IF NOT EXISTS idx_fact_candidates_status
+            ON fact_candidates(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS canonical_facts (
+            id TEXT PRIMARY KEY,
+            subject_key TEXT NOT NULL UNIQUE,
+            predicate TEXT NOT NULL DEFAULT '',
+            fact_value TEXT NOT NULL,
+            source_doc_id TEXT,
+            source_rel_path TEXT NOT NULL DEFAULT '',
+            source_quote TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active','superseded','archived')),
+            approved_by TEXT NOT NULL DEFAULT '',
+            work_dir TEXT,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_canonical_facts_status
+            ON canonical_facts(status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_canonical_facts_workdir
+            ON canonical_facts(work_dir, status);
+
+        CREATE TABLE IF NOT EXISTS conflict_tickets (
+            id TEXT PRIMARY KEY,
+            subject_key TEXT NOT NULL,
+            existing_fact_id TEXT,
+            existing_value TEXT NOT NULL DEFAULT '',
+            candidate_id TEXT NOT NULL,
+            candidate_value TEXT NOT NULL,
+            source_rel_path TEXT NOT NULL DEFAULT '',
+            source_quote TEXT NOT NULL DEFAULT '',
+            severity TEXT NOT NULL DEFAULT 'warn'
+                CHECK(severity IN ('info','warn','high')),
+            status TEXT NOT NULL DEFAULT 'open'
+                CHECK(status IN ('open','accepted_new','kept_old','dismissed')),
+            resolution_note TEXT,
+            resolved_by TEXT,
+            created_at DATETIME NOT NULL,
+            resolved_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_conflict_tickets_status
+            ON conflict_tickets(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_conflict_tickets_subject
+            ON conflict_tickets(subject_key, status);
+        "#,
+    )
+    .map_err(|e| format!("创建事实治理与冲突工单表失败: {e}"))
 }
 
 #[cfg(test)]

@@ -6,6 +6,8 @@ import type {
   ArtifactListing,
   AttachmentInput,
   Bootstrap,
+  CanonicalFact,
+  ConflictTicket,
   KnowledgeQaResult,
   QuickCaptureConfig,
   QuickChatLaunchResult,
@@ -617,4 +619,34 @@ export const api = {
   deleteGoal: (id: string) => invoke<boolean>("delete_goal", { id }),
   runGoalHeartbeatNow: (id: string) =>
     invoke<ChatMessage>("run_goal_heartbeat_now", { id }),
+
+  listCanonicalFacts: (params?: {
+    workDir?: string | null;
+    query?: string | null;
+    status?: string | null;
+    limit?: number | null;
+  }) =>
+    invoke<CanonicalFact[]>("list_canonical_facts", {
+      workDir: params?.workDir ?? null,
+      query: params?.query ?? null,
+      status: params?.status ?? null,
+      limit: params?.limit ?? null,
+    }),
+  listConflictTickets: (status?: string | null, limit?: number | null) =>
+    invoke<ConflictTicket[]>("list_conflict_tickets", {
+      status: status ?? null,
+      limit: limit ?? null,
+    }),
+  resolveConflictTicket: (
+    ticketId: string,
+    decision: "accept_new" | "keep_old" | "dismiss",
+    resolutionNote?: string | null,
+  ) =>
+    invoke<import("./types").ResolveConflictResult>("resolve_conflict_ticket", {
+      ticketId,
+      decision,
+      resolutionNote: resolutionNote ?? null,
+    }),
+  getReviewInboxSummary: () =>
+    invoke<import("./types").ReviewInboxSummary>("get_review_inbox_summary"),
 };

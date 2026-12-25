@@ -3,6 +3,7 @@ mod chat;
 mod documents;
 mod employees;
 mod evolution;
+mod facts;
 mod goals;
 mod migrations;
 mod quick_chat;
@@ -52,6 +53,12 @@ pub use evolution::{
     update_memory_item, upsert_doc_embedding, upsert_insight_with_cooldown, upsert_memory_item,
     CustomPlaybook, CustomPlaybookStep, DocChunkRecord, EmbeddingIndexStatus, InsightEvidence,
     MemoryConsolidateResult, MemoryItem, ProactiveInsight, ReflectionRun,
+};
+pub use facts::{
+    count_open_conflict_tickets, get_active_canonical_fact, list_canonical_facts,
+    list_conflict_tickets, normalize_for_quote_match, normalize_subject_key,
+    resolve_conflict_ticket, submit_fact_candidate, verify_source_quote, CandidateSubmissionResult,
+    CanonicalFact, ConflictTicket, FactCandidate,
 };
 pub use goals::{
     consume_goal_turn_budget, delete_goal, get_goal, insert_goal, list_due_goals, list_goals,

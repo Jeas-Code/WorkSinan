@@ -232,6 +232,8 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             sink: sink.clone(),
         });
 
+        let mut total_input_tokens: i64 = 0;
+        let mut total_output_tokens: i64 = 0;
         let mut total_tokens: i64 = 0;
         let mut final_reply = String::new();
         let mut failure_reason: Option<String> = None;
@@ -298,6 +300,8 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                     break;
                 }
             };
+            total_input_tokens += step.input_tokens;
+            total_output_tokens += step.output_tokens;
             total_tokens += step.total_tokens;
 
             let next_prog = (15 + round as i64 * 9).min(88);
@@ -439,11 +443,11 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                         &conn,
                         CLOUD_LLM_TOOL_KEY,
                         Some(&task_id),
-                        0,
-                        total_tokens,
+                        total_input_tokens,
+                        total_output_tokens,
                         0.0,
                         1,
-                        "json",
+                        if total_tokens > 0 { "json" } else { "unavailable" },
                     );
                 }
                 sink.status(&task_id, "waiting_review", last_progress);
@@ -473,6 +477,8 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &[]) => Some(res),
             };
             if let Some(Ok(step)) = synth_res {
+                total_input_tokens += step.input_tokens;
+                total_output_tokens += step.output_tokens;
                 total_tokens += step.total_tokens;
                 if !step.content.trim().is_empty() {
                     final_reply = step.content;
@@ -562,8 +568,8 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 &conn,
                 CLOUD_LLM_TOOL_KEY,
                 Some(&task_id),
-                0,
-                total_tokens,
+                total_input_tokens,
+                total_output_tokens,
                 0.0,
                 1,
                 if total_tokens > 0 {

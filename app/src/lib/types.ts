@@ -1413,3 +1413,47 @@ export interface GoalInput {
   dailyTurnBudget?: number;
   currentState?: string;
 }
+
+export interface CanonicalFact {
+  id: string;
+  subjectKey: string;
+  predicate: string;
+  factValue: string;
+  sourceDocId?: string | null;
+  sourceRelPath: string;
+  sourceQuote: string;
+  version: number;
+  status: "active" | "superseded" | string;
+  approvedBy: string;
+  workDir?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConflictTicket {
+  id: string;
+  subjectKey: string;
+  existingFactId?: string | null;
+  existingValue: string;
+  candidateId: string;
+  candidateValue: string;
+  sourceRelPath: string;
+  sourceQuote: string;
+  severity: "info" | "warn" | "high" | string;
+  status: "open" | "accepted_new" | "kept_old" | "dismissed" | string;
+  resolutionNote?: string | null;
+  resolvedBy?: string | null;
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface ResolveConflictResult {
+  ticket: ConflictTicket;
+  canonicalFact?: CanonicalFact | null;
+}
+
+export interface ReviewInboxSummary {
+  openConflictCount: number;
+  waitingReviewCount: number;
+  activeFactCount: number;
+}

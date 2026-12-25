@@ -267,7 +267,8 @@ fn load_all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                     COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'),
                     verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0),
                     COALESCE(retry_count,0), clarification_question, clarification_answer,
-                    employee_id, source_group_id, source_message_id
+                    employee_id, source_group_id, source_message_id,
+                    COALESCE(rework_count,0), COALESCE(max_reworks,2)
              FROM tasks
              ORDER BY created_at DESC, rowid DESC",
         )
@@ -301,6 +302,8 @@ fn load_all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                 auto_approve: row.get::<_, i64>(19)? != 0,
                 max_retries: row.get(20)?,
                 retry_count: row.get(21)?,
+                rework_count: row.get(27)?,
+                max_reworks: row.get(28)?,
                 clarification_question: row.get(22)?,
                 clarification_answer: row.get(23)?,
                 employee_id: row.get(24)?,

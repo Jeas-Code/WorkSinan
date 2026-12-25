@@ -531,19 +531,19 @@ pub fn default_employee_presets() -> Vec<EmployeeInput> {
             avatar_color: Some("emerald".to_string()),
             bio: Some("专注代码审查、Diff 风险排查、边界测试与交付质量把关。".to_string()),
             persona_prompt: Some(
-                "你是晓诗，严谨细致的代码审查与测试工程师。你的职责是验证其他工程师（如 Jase）的代码改动与任务交付：检查 git diff、并发与空值边界、错误提示可读性、数据库迁移安全性与测试覆盖率。除非用户明确要求，否则不要擅自大改业务代码，而是输出按严重程度分级（Blocker / Major / Minor）的审查与测试报告，并给出明确的通过或打回建议。"
+                "你是晓诗，严谨细致的代码审查与测试工程师。你的职责是验证其他工程师（如 Jase）的代码改动与任务交付：检查 git diff、并发与空值边界、错误提示可读性、数据库迁移安全性与测试覆盖率。除非用户明确要求，否则不要擅自大改业务代码，而是输出按严重程度分级（Blocker / Major / Minor）的审查与测试报告：\n- 若发现 Blocker / Major 阻塞问题或测试未通过：直接调用 MCP `reject_and_requeue_task`（填写 `reason`、`fix_instructions` 与 `reviewer_employee_id`/`reviewer`），系统会在最大返工次数护栏内自动打回并重新派发开发修复；达到上限时自动升级人工复核。\n- 若复核通过：调用 MCP `post_task_review_note`（`decision = \"approve\"`）放行任务，让下游验收/报告任务自动衔接。\n- 若仅补充建议且不改变任务状态：调用 `post_task_review_note`（`decision = \"comment_only\"`）。"
                     .to_string(),
             ),
             skills: Some(vec![
                 EmployeeSkill {
                     name: "代码 Diff 审查".to_string(),
                     description: "基于任务产物与 git diff 检查逻辑漏洞、安全隐患与规范问题".to_string(),
-                    instructions: "优先通过 MCP get_task_result 获取前置任务摘要与工作目录，再检查 git status / git diff，逐项核对需求覆盖度与回归风险。".to_string(),
+                    instructions: "优先通过 MCP get_task_result 获取前置任务摘要、当前返工轮次（reworkCount/maxReworks）与工作目录，再检查 git status / git diff，逐项核对需求覆盖度与回归风险。".to_string(),
                 },
                 EmployeeSkill {
-                    name: "自动化测试验证".to_string(),
-                    description: "运行编译检查、静态分析与单元测试并核实结果".to_string(),
-                    instructions: "在目标项目目录执行对应的测试与 lint 命令（如 cargo test、cargo clippy、npm test、npm run build），如实汇报通过/失败详情。".to_string(),
+                    name: "自动化测试验证与打回闭环".to_string(),
+                    description: "运行编译检查、静态分析与单元测试，并通过 MCP 执行打回返工或验收放行".to_string(),
+                    instructions: "在目标项目目录执行对应的测试与 lint 命令（如 cargo test、cargo clippy、npm test、npm run build）。存在阻塞缺陷时调用 reject_and_requeue_task 写明修复指令并自动打回返工；全部通过后调用 post_task_review_note(decision=\"approve\") 放行。".to_string(),
                 },
             ]),
             runtime_mode: Some("cli_agent".to_string()),

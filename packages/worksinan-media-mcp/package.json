@@ -1,0 +1,28 @@
+{
+  "name": "@jeas-code/worksinan-media-mcp",
+  "version": "0.3.4",
+  "description": "On-demand multimodal media toolchain MCP Server and video QA gate for WorkSinan (TTS, image/video API adapters, ffmpeg composition, and VLM keyframe inspection)",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "worksinan-media-mcp": "./server.js",
+    "worksinan-video-qa": "./verify-video.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "files": [
+    "server.js",
+    "verify-video.js",
+    "lib/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jeas-Code/WorkSinan.git",
+    "directory": "packages/worksinan-media-mcp"
+  }
+}

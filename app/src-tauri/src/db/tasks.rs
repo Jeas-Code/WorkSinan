@@ -5,7 +5,12 @@ use super::{now_string, Attachment, Task};
 
 // -------------------------------------------------------------------- tasks
 
-const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id";
+/// 审查员自动打回返工的默认最大次数
+pub const DEFAULT_MAX_REWORKS: i64 = 2;
+/// 审查员自动打回返工的硬上限，避免无限循环
+pub const MAX_REWORKS_CAP: i64 = 5;
+
+const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id, COALESCE(rework_count,0), COALESCE(max_reworks,2)";
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let ctx: String = row.get(6)?;
@@ -35,6 +40,8 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         auto_approve: row.get::<_, i64>(19)? != 0,
         max_retries: row.get(20)?,
         retry_count: row.get(21)?,
+        rework_count: row.get(27)?,
+        max_reworks: row.get(28)?,
         clarification_question: row.get(22)?,
         clarification_answer: row.get(23)?,
         employee_id: row.get(24)?,
@@ -107,8 +114,8 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id, rework_count, max_reworks)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             task.id,
             task.title,
@@ -134,7 +141,9 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.retry_count.max(0),
             task.employee_id,
             task.source_group_id,
-            task.source_message_id
+            task.source_message_id,
+            task.rework_count.max(0),
+            task.max_reworks.clamp(0, MAX_REWORKS_CAP)
         ],
     )
     .map_err(|e| format!("创建任务失败: {e}"))?;
@@ -142,12 +151,12 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
 }
 
 pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
-    // 编辑任务等于换了一版需求，上一轮的审核结论（通过/驳回）与重试计数不再成立，一并重置。
+    // 编辑任务等于换了一版需求，上一轮的审核结论（通过/驳回）、重试与返工计数不再成立，一并重置。
     let depends_json =
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16 WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17 WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -164,7 +173,8 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             if task.auto_approve { 1 } else { 0 },
             task.max_retries.clamp(0, 5),
-            task.employee_id
+            task.employee_id,
+            task.max_reworks.clamp(0, MAX_REWORKS_CAP)
         ],
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
@@ -260,6 +270,47 @@ pub fn set_task_review_note(conn: &Connection, id: &str, note: &str) -> Result<(
         params![note, now, id],
     )
     .map_err(|e| format!("写入审查备注失败: {e}"))?;
+    Ok(())
+}
+
+/// 审查员打回任务并重新入队：递增 rework_count、重置状态为 todo（可选开启 auto_run 供自动重跑）、写入打回原因
+pub fn requeue_task_for_rework(
+    conn: &Connection,
+    id: &str,
+    note: &str,
+    enable_auto_run: bool,
+) -> Result<i64, String> {
+    let now = now_string();
+    if enable_auto_run {
+        conn.execute(
+            "UPDATE tasks SET status='todo', progress=0, auto_run=1, rework_count=COALESCE(rework_count,0)+1, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
+            params![note, now, id],
+        )
+    } else {
+        conn.execute(
+            "UPDATE tasks SET status='todo', progress=0, rework_count=COALESCE(rework_count,0)+1, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
+            params![note, now, id],
+        )
+    }
+    .map_err(|e| format!("打回返工入队失败: {e}"))?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COALESCE(rework_count,0) FROM tasks WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// 审查返工次数达到上限时升级为人工介入：保持 waiting_review、关闭 auto_run 避免死循环并写入升级说明
+pub fn escalate_task_rework_limit(conn: &Connection, id: &str, note: &str) -> Result<(), String> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE tasks SET status='waiting_review', auto_run=0, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
+        params![note, now, id],
+    )
+    .map_err(|e| format!("写入返工上限升级说明失败: {e}"))?;
     Ok(())
 }
 

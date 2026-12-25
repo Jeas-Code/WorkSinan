@@ -20,6 +20,8 @@ fn sample_task() -> Task {
         auto_approve: false,
         max_retries: 0,
         retry_count: 0,
+        rework_count: 0,
+        max_reworks: db::DEFAULT_MAX_REWORKS,
         clarification_question: None,
         clarification_answer: None,
         employee_id: None,

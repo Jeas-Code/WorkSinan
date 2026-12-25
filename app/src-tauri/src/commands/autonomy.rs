@@ -392,7 +392,7 @@ pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
                 PlaybookStepDto {
                     title: "步骤 3：变更审查与总结说明".to_string(),
                     role: "Diff Review + 交付摘要".to_string(),
-                    prompt_template: "检查前置任务针对「{topic}」的全部代码变更与测试结果，输出审查结论、潜在风险与变更摘要到 RESULT.md。".to_string(),
+                    prompt_template: "检查前置任务针对「{topic}」的全部代码变更与测试结果：若发现 Blocker/Major 缺陷或测试未通过，调用 MCP reject_and_requeue_task 自动打回前置实现任务返工；全部通过后调用 post_task_review_note(decision=\"approve\") 放行，并输出审查结论、潜在风险与变更摘要到 RESULT.md。".to_string(),
                     auto_approve: false,
                     verify_cmd: None,
                     assigned_tool: None,
@@ -446,6 +446,44 @@ pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
                 employee_id: None,
             }],
             tags: vec!["日报".to_string()],
+            custom: false,
+        },
+        PlaybookDto {
+            id: "video_production_pipeline".to_string(),
+            name: "视频生产与多模态抽帧质检流水线".to_string(),
+            description:
+                "三步自动接力：分镜脚本与素材规划 → 调用媒体 MCP 生成配音/画面并 ffmpeg 合成 → 多模态模型抽帧质检与验收交付"
+                    .to_string(),
+            steps: vec![
+                PlaybookStepDto {
+                    title: "步骤 1：撰写分镜脚本与口播文案".to_string(),
+                    role: "编剧与分镜规划".to_string(),
+                    prompt_template: "围绕主题「{topic}」设计完整视频分镜脚本，包含口播文案、镜头画面提示词、单镜时长、字幕清单与预期验收标准，输出结构化脚本到 RESULT.md。".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
+                },
+                PlaybookStepDto {
+                    title: "步骤 2：生成配音/画面并 ffmpeg 合成成片".to_string(),
+                    role: "媒体生成 + 合成 + 门禁".to_string(),
+                    prompt_template: "严格按前置分镜脚本，调用外部媒体 MCP 工具（ext__media__synthesize_speech、ext__media__generate_image / ext__media__generate_video_clip、ext__media__compose_video）生成音频与视觉素材并合成为标准 MP4 成片，确保通过验收门禁，并将成片路径与参数摘要写入 RESULT.md。".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
+                },
+                PlaybookStepDto {
+                    title: "步骤 3：多模态模型抽帧质检与交付验收".to_string(),
+                    role: "抽帧质检 + 自动打回/放行".to_string(),
+                    prompt_template: "调用 ext__media__inspect_video_frames 对前置生成的「{topic}」成片视频执行技术参数校验、均匀抽帧与多模态模型视觉打分，生成 video-qa-report.md：若发现黑帧、花屏、字幕乱码或内容偏离脚本等未达标问题，调用 MCP reject_and_requeue_task 自动打回前置合成任务返工；全部达标后调用 post_task_review_note(decision=\"approve\") 放行并输出验收结论到 RESULT.md。".to_string(),
+                    auto_approve: false,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
+                },
+            ],
+            tags: vec!["视频生产".to_string(), "多模态".to_string()],
             custom: false,
         },
     ];
@@ -645,7 +683,7 @@ pub(crate) fn build_playbook_tasks(
 
             let mut t3 = Task::new(
                 format!("[3/3 审查] {topic}"),
-                format!("检查前置任务针对「{topic}」的全部代码变更与测试结果，输出审查结论、潜在风险与变更摘要到 RESULT.md。"),
+                format!("检查前置任务针对「{topic}」的全部代码变更与测试结果：若发现 Blocker/Major 缺陷或测试未通过，调用 MCP reject_and_requeue_task 自动打回前置实现任务返工；全部通过后调用 post_task_review_note(decision=\"approve\") 放行，并输出审查结论、潜在风险与变更摘要到 RESULT.md。"),
                 assigned_tool,
                 auto_run,
                 Vec::new(),
@@ -699,6 +737,50 @@ pub(crate) fn build_playbook_tasks(
             t1.auto_approve = true;
             t1.tags = vec!["日报".to_string()];
             created.push(t1);
+        }
+        "video_production_pipeline" => {
+            let mut t1 = Task::new(
+                format!("[1/3 分镜脚本] {topic}"),
+                format!("围绕主题「{topic}」设计完整视频分镜脚本，包含口播文案、镜头画面提示词、单镜时长、字幕清单与预期验收标准，输出结构化脚本到 RESULT.md。"),
+                assigned_tool.clone(),
+                auto_run,
+                Vec::new(),
+            );
+            t1.work_dir = work_dir.clone();
+            t1.priority = 1;
+            t1.auto_approve = true;
+            t1.max_retries = 1;
+            t1.tags = vec!["流水线".to_string(), "视频生产".to_string()];
+
+            let mut t2 = Task::new(
+                format!("[2/3 媒体合成] {topic}"),
+                "严格按前置分镜脚本，调用外部媒体 MCP 工具（ext__media__synthesize_speech、ext__media__generate_image / ext__media__generate_video_clip、ext__media__compose_video）生成音频与视觉素材并合成为标准 MP4 成片，确保通过验收门禁，并将成片路径与参数摘要写入 RESULT.md。".to_string(),
+                assigned_tool.clone(),
+                auto_run,
+                Vec::new(),
+            );
+            t2.work_dir = work_dir.clone();
+            t2.depends_on = vec![t1.id.clone()];
+            t2.verify_cmd = verify_cmd;
+            t2.priority = 1;
+            t2.auto_approve = true;
+            t2.max_retries = 2;
+            t2.tags = vec!["流水线".to_string(), "视频生产".to_string()];
+
+            let mut t3 = Task::new(
+                format!("[3/3 抽帧质检] {topic}"),
+                format!("调用 ext__media__inspect_video_frames 对前置生成的「{topic}」成片视频执行技术参数校验、均匀抽帧与多模态模型视觉打分，生成 video-qa-report.md：若发现黑帧、花屏、字幕乱码或内容偏离脚本等未达标问题，调用 MCP reject_and_requeue_task 自动打回前置合成任务返工；全部达标后调用 post_task_review_note(decision=\"approve\") 放行并输出验收结论到 RESULT.md。"),
+                assigned_tool,
+                auto_run,
+                Vec::new(),
+            );
+            t3.work_dir = work_dir;
+            t3.depends_on = vec![t2.id.clone()];
+            t3.priority = 1;
+            t3.auto_approve = false;
+            t3.tags = vec!["流水线".to_string(), "抽帧质检".to_string()];
+
+            created.extend([t1, t2, t3]);
         }
         other => {
             let custom_pb = db::get_custom_playbook(conn, other)?
@@ -1220,5 +1302,32 @@ mod tests {
         assert!(highlights[0].needs_human);
         assert_eq!(highlights[0].group_name, "核心研发群");
         assert_eq!(highlights[1].id, g2.id);
+    }
+
+    #[test]
+    fn build_playbook_tasks_creates_chained_video_production_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("video_playbook.db")).unwrap();
+        let tasks = super::build_playbook_tasks(
+            &conn,
+            "video_production_pipeline",
+            "司南 v0.4 产品宣传片",
+            Some("/tmp/video-work".to_string()),
+            Some("codex_cli".to_string()),
+            Some("node verify-video.js --dir . --min-score 75".to_string()),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks[0].depends_on.is_empty());
+        assert_eq!(tasks[1].depends_on, vec![tasks[0].id.clone()]);
+        assert_eq!(
+            tasks[1].verify_cmd.as_deref(),
+            Some("node verify-video.js --dir . --min-score 75")
+        );
+        assert_eq!(tasks[1].max_retries, 2);
+        assert_eq!(tasks[2].depends_on, vec![tasks[1].id.clone()]);
+        assert!(!tasks[2].auto_approve);
     }
 }

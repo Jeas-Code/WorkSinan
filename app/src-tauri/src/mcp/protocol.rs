@@ -63,7 +63,7 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                         "title": "WorkSinan 本地工作台",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "WorkSinan 本地任务、知识库、原生联网检索与外部 MCP 聚合服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；联网搜索与抓取公网网页（web_search、fetch_webpage）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task）、向任务回写结构化代码审查结论（post_task_review_note）；读取或实时修改外观（get_app_appearance、update_app_appearance）；以及透明调用已挂载的外部 MCP 工具（ext__<server>__<tool>）。"
+                    "instructions": "WorkSinan 本地任务、知识库、原生联网检索与外部 MCP 聚合服务。可浏览/检索/精读/批量导入知识库与会议纪要（list_workspace_docs、search_workspace_docs、read_workspace_doc、write_workspace_doc、import_workspace_docs）；联网搜索与抓取公网网页（web_search、fetch_webpage）；查询任意状态任务（list_tasks、list_pending_tasks、get_task_result）、拆解建单并立即派发给本地 CLI（create_subtask、dispatch_task）、向任务回写结构化代码审查结论与带权限/返工护栏的打回返工（post_task_review_note、reject_and_requeue_task）；读取或实时修改外观（get_app_appearance、update_app_appearance）；以及透明调用已挂载的外部 MCP 工具（ext__<server>__<tool>）。"
                 }),
             ))
         }
@@ -224,6 +224,7 @@ fn tool_list() -> Value {
                         "verify_cmd": { "type": "string", "description": "可选：自动验收命令，如 cargo test" },
                         "auto_approve": { "type": "boolean", "description": "验收通过后是否自动完成，默认 false" },
                         "max_retries": { "type": "integer", "description": "最大自动重试次数（0-5）" },
+                        "max_reworks": { "type": "integer", "description": "审查打回最大自动返工次数（0-5，默认 2；达到上限后升级人工处理）" },
                         "tags": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -452,7 +453,7 @@ fn tool_list() -> Value {
             },
             {
                 "name": "post_task_review_note",
-                "description": "由代码审查/测试数字员工向指定任务回写结构化审查与验证结论（同步写入 outputs/<task_id>/REVIEW.md 与任务审核备注）。默认仅写入备注（comment_only）供用户确认；当任务处于 waiting_review 时也可显式指定 approve 或 reject",
+                "description": "向指定任务回写结构化审查与验证结论（同步追加写入 outputs/<task_id>/REVIEW.md 与任务审核备注）。默认仅写入备注（comment_only）；当任务处于 waiting_review 且调用方为具备审查权限的数字员工时，可执行 approve（通过并流转 done）或 reject（走最大返工次数护栏打回返工，达上限则升级人工）",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -467,14 +468,52 @@ fn tool_list() -> Value {
                         "decision": {
                             "type": "string",
                             "enum": ["comment_only", "approve", "reject"],
-                            "description": "审查动作：comment_only（默认，仅写入备注不改状态）/ approve（通过并流转 done）/ reject（打回 todo）"
+                            "description": "审查动作：comment_only（默认，仅写入备注不改状态）/ approve（需审查员权限，通过并流转 done）/ reject（需审查员权限，带最大返工护栏打回 todo）"
                         },
                         "reviewer": {
                             "type": "string",
-                            "description": "可选：审查人标识（例如 晓诗）"
+                            "description": "可选：审查数字员工名称或 @handle（例如 晓诗；approve/reject 需具备审查员权限）"
+                        },
+                        "reviewer_employee_id": {
+                            "type": "string",
+                            "description": "可选：审查数字员工 ID（云端数字员工调用时自动注入）"
                         }
                     },
                     "required": ["task_id", "note"]
+                }
+            },
+            {
+                "name": "reject_and_requeue_task",
+                "description": "【审查员专用】对处于 waiting_review 的任务执行带权限校验与最大返工次数护栏（max_reworks）的打回返工。仅允许已启用且非只读的审查/测试类数字员工（或白名单显式授予本工具的员工）调用。未达上限时递增 rework_count、写入 REVIEW.md 与修改指引、重置为 todo 并开启 auto_run（可选 auto_dispatch 立即派发）；达到上限后自动升级人工处理并保持 waiting_review，防止无限循环",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "处于 waiting_review 状态的目标任务 ID"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "审查打回的具体原因与问题清单（建议标注 Blocker / Major）"
+                        },
+                        "fix_instructions": {
+                            "type": "string",
+                            "description": "可选：给开发者的具体修复与复测指引（同步写入 REVIEW.md 与打回备注）"
+                        },
+                        "reviewer": {
+                            "type": "string",
+                            "description": "可选：审查数字员工名称或 @handle（例如 晓诗）"
+                        },
+                        "reviewer_employee_id": {
+                            "type": "string",
+                            "description": "可选：审查数字员工 ID（云端数字员工调用时自动注入）"
+                        },
+                        "auto_dispatch": {
+                            "type": "boolean",
+                            "description": "可选：打回入队后是否立即尝试通过本地 CLI 派发返工（默认 false；即使当前繁忙也会保留在 todo 队列由调度器自动接管）"
+                        }
+                    },
+                    "required": ["task_id", "reason"]
                 }
             },
             {
@@ -611,6 +650,7 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "dispatch_task",
     "get_task_result",
     "post_task_review_note",
+    "reject_and_requeue_task",
     "update_project_memory",
     "submit_advisor_insights",
     "get_app_appearance",

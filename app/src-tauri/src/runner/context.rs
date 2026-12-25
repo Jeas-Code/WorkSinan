@@ -190,6 +190,12 @@ pub(crate) fn build_context_content(
     if !task.tags.is_empty() {
         out.push_str(&format!("- 标签: {}\n", task.tags.join(" / ")));
     }
+    if task.rework_count > 0 {
+        out.push_str(&format!(
+            "- 返工轮次: 第 {}/{} 次审查打回返工\n",
+            task.rework_count, task.max_reworks
+        ));
+    }
     out.push_str("\n## 任务描述\n\n");
     if task.description.trim().is_empty() {
         out.push_str("（未填写详细描述）\n");
@@ -700,6 +706,14 @@ pub(crate) fn build_prompt(
     } else {
         prompt_hint("任务标签", &task.tags.join(" / "))
     };
+    let rework_hint = if task.rework_count > 0 {
+        format!(
+            "当前为第 {}/{} 次审查打回返工，请严格针对上次审核意见逐项修复。",
+            task.rework_count, task.max_reworks
+        )
+    } else {
+        String::new()
+    };
     let review_hint = task
         .review_note
         .as_deref()
@@ -736,7 +750,7 @@ pub(crate) fn build_prompt(
         )
     };
     format!(
-        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{review_hint}{work_dir_hint}{attachments_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单与内联预览）已写入 {}，请先阅读该文件并按其要求执行。如需查阅更多历史知识库或会议纪要，可先通过 MCP search_workspace_docs 检索，再用 read_workspace_doc 读取原文。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
+        "你是 WorkSinan 派发的执行代理。本次任务：{title}。{description_hint}{tags_hint}{rework_hint}{review_hint}{work_dir_hint}{attachments_hint}完整上下文（本地工作目录文件清单、关联知识库 / 会议文档正文、任务附件清单与内联预览）已写入 {}，请先阅读该文件并按其要求执行。如需查阅更多历史知识库或会议纪要，可先通过 MCP search_workspace_docs 检索，再用 read_workspace_doc 读取原文。交付产物请写入 {}（绝对路径），完成后在产物目录的 RESULT.md 中写入 200 字以内的完成摘要。",
         context_path.display(),
         output_dir.display()
     )
@@ -922,6 +936,8 @@ mod tests {
             auto_approve: false,
             max_retries: 0,
             retry_count: 0,
+            rework_count: 0,
+            max_reworks: crate::db::DEFAULT_MAX_REWORKS,
             clarification_question: None,
             clarification_answer: None,
             employee_id: None,

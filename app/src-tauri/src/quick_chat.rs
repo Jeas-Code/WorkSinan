@@ -796,6 +796,18 @@ async fn run_cloud_quick_chat(
                             .or_insert_with(|| json!(wd));
                     }
                 }
+            } else if matches!(
+                tc.name.as_str(),
+                "post_task_review_note" | "reject_and_requeue_task"
+            ) {
+                if let Some(obj) = args.as_object_mut() {
+                    if let Some(ref emp) = employee {
+                        obj.entry("reviewer_employee_id".to_string())
+                            .or_insert_with(|| json!(emp.id));
+                        obj.entry("reviewer".to_string())
+                            .or_insert_with(|| json!(emp.name));
+                    }
+                }
             }
 
             let (friendly_title, _) =

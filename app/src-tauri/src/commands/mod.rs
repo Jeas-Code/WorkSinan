@@ -140,6 +140,7 @@ pub struct NewTaskDto {
     pub verify_cmd: Option<String>,
     pub auto_approve: Option<bool>,
     pub max_retries: Option<i64>,
+    pub max_reworks: Option<i64>,
     pub employee_id: Option<String>,
 }
 

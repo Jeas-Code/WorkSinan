@@ -272,7 +272,17 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Ok(root) => root,
                 Err(e) => return tool_error(e),
             };
-            match post_task_review_note_impl(state, &root, arguments) {
+            match post_task_review_note_impl(state, &root, arguments).await {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "reject_and_requeue_task" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match reject_and_requeue_task_impl(state, &root, arguments).await {
                 Ok(value) => tool_text(value.to_string()),
                 Err(e) => tool_error(e),
             }
@@ -703,6 +713,11 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
         .and_then(|v| v.as_i64())
         .unwrap_or(0)
         .clamp(0, 5);
+    let max_reworks = arguments
+        .get("max_reworks")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(db::DEFAULT_MAX_REWORKS)
+        .clamp(0, db::MAX_REWORKS_CAP);
     let raw_tags: Vec<String> = arguments
         .get("tags")
         .and_then(|v| v.as_array())
@@ -745,6 +760,7 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
     task.verify_cmd = verify_cmd;
     task.auto_approve = auto_approve;
     task.max_retries = max_retries;
+    task.max_reworks = max_reworks;
     task.tags = tags;
     task.employee_id = employee_id;
     task.source_group_id = source_group_id;
@@ -763,7 +779,8 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
         "status": task.status,
         "priority": task.priority,
         "dependsOn": task.depends_on,
-        "autoRun": task.auto_run
+        "autoRun": task.auto_run,
+        "maxReworks": task.max_reworks
     }))
 }
 
@@ -1152,6 +1169,9 @@ fn get_task_result_impl(
         "autoApprove": task.auto_approve,
         "retryCount": task.retry_count,
         "maxRetries": task.max_retries,
+        "reworkCount": task.rework_count,
+        "maxReworks": task.max_reworks,
+        "remainingReworks": (task.max_reworks - task.rework_count).max(0),
         "reviewNote": task.review_note,
         "clarificationQuestion": task.clarification_question,
         "clarificationAnswer": task.clarification_answer,
@@ -1441,7 +1461,351 @@ fn list_tasks_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, S
     }))
 }
 
-fn post_task_review_note_impl(
+const REVIEWER_ROLE_KEYWORDS: &[&str] = &[
+    "审查", "测试", "验收", "质检", "质量", "复核", "qa", "review", "audit", "tester",
+];
+
+/// 判断数字员工是否具备审查/验收资格：
+/// 1) 在 allowed_mcp_tools 白名单中显式授予 `reject_and_requeue_task`（不能仅靠通配符 `*` 绕过角色隔离）；
+/// 2) 或其岗位角色/名称明确属于审查、测试、验收、质检类岗位（不扫描技能正文，避免开发技能中的“编写单元测试/验收命令”误授权）。
+fn is_reviewer_employee(emp: &db::DigitalEmployee) -> bool {
+    let explicitly_granted = emp
+        .allowed_mcp_tools
+        .iter()
+        .any(|rule| rule.trim().eq_ignore_ascii_case("reject_and_requeue_task"));
+    if explicitly_granted {
+        return true;
+    }
+    let hay = format!("{} {}", emp.role, emp.name).to_lowercase();
+    REVIEWER_ROLE_KEYWORDS.iter().any(|kw| hay.contains(kw))
+}
+
+fn resolve_reviewer_employee(
+    conn: &Connection,
+    arguments: &Value,
+) -> Result<db::DigitalEmployee, String> {
+    if let Some(emp_id) = arguments
+        .get("reviewer_employee_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return db::get_employee(conn, emp_id)?
+            .ok_or_else(|| format!("未找到指定的审查数字员工 ID: {emp_id}"));
+    }
+    if let Some(raw_reviewer) = arguments
+        .get("reviewer")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cleaned = raw_reviewer.trim_start_matches('@').trim();
+        if let Some(emp) = db::get_employee_by_handle(conn, cleaned)? {
+            return Ok(emp);
+        }
+        let lower = cleaned.to_lowercase();
+        let all = db::list_employees(conn, false)?;
+        if let Some(emp) = all
+            .into_iter()
+            .find(|e| e.name.to_lowercase() == lower || e.id == cleaned)
+        {
+            return Ok(emp);
+        }
+        return Err(format!(
+            "未找到名为「{raw_reviewer}」的数字员工，无法校验审查权限"
+        ));
+    }
+    Err(
+        "缺少审查员身份信息：执行打回或验收通过必须提供 reviewer_employee_id 或已注册的审查员 reviewer（如 晓诗）"
+            .to_string(),
+    )
+}
+
+/// 校验调用方是否具备执行审查状态变更（打回返工 / 验收通过）的权限
+fn authorize_reviewer_action(
+    conn: &Connection,
+    arguments: &Value,
+    tool_name: &str,
+) -> Result<db::DigitalEmployee, String> {
+    let emp = resolve_reviewer_employee(conn, arguments)?;
+    if !emp.enabled {
+        return Err(format!(
+            "权限拒绝：数字员工「{}」已停用，无权执行 {tool_name}",
+            emp.name
+        ));
+    }
+    if emp.permission_level == "readonly" {
+        return Err(format!(
+            "权限拒绝：数字员工「{}」为只读权限（readonly），禁止执行状态变更工具 {tool_name}",
+            emp.name
+        ));
+    }
+    if !super::client::matches_tool_whitelist(tool_name, &emp.allowed_mcp_tools) {
+        return Err(format!(
+            "权限拒绝：数字员工「{}」的 MCP 白名单未授权工具 {tool_name}",
+            emp.name
+        ));
+    }
+    if !is_reviewer_employee(&emp) {
+        return Err(format!(
+            "权限拒绝：数字员工「{}」（角色：{}）不属于审查/测试类数字员工，也未被显式授予 reject_and_requeue_task 权限，无权执行打回或验收通过",
+            emp.name, emp.role
+        ));
+    }
+    Ok(emp)
+}
+
+/// 向产物目录的 REVIEW.md 追加一轮审查记录，保留多轮审查与返工历史
+fn append_review_md(out_dir: &Path, entry: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
+    let review_path = out_dir.join("REVIEW.md");
+    let existing = std::fs::read_to_string(&review_path).unwrap_or_default();
+    let content = if existing.trim().is_empty() {
+        format!("# 任务审查报告\n\n{}\n", entry.trim())
+    } else {
+        format!("{}\n\n---\n\n{}\n", existing.trim_end(), entry.trim())
+    };
+    std::fs::write(&review_path, content).map_err(|e| format!("写入 REVIEW.md 失败: {e}"))?;
+    Ok(review_path)
+}
+
+/// 审查员专用打回返工接口：执行身份权限校验 + 最大返工次数护栏（rework_count / max_reworks）
+async fn reject_and_requeue_task_impl(
+    state: &Arc<McpShared>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let task_id = require_task_id(arguments)?;
+    let reason = arguments
+        .get("reason")
+        .or_else(|| arguments.get("note"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if reason.is_empty() {
+        return Err("缺少 reason 参数（请填写具体的审查打回原因与发现的问题）".to_string());
+    }
+    let fix_instructions = arguments
+        .get("fix_instructions")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let auto_dispatch = arguments
+        .get("auto_dispatch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    enum ReworkOutcome {
+        Escalated {
+            task: db::Task,
+            reviewer: db::DigitalEmployee,
+            max_reworks: i64,
+            note: String,
+        },
+        Requeued {
+            task: db::Task,
+            reviewer: db::DigitalEmployee,
+            new_rework_count: i64,
+            max_reworks: i64,
+            note: String,
+        },
+    }
+
+    let outcome = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let reviewer = authorize_reviewer_action(&conn, arguments, "reject_and_requeue_task")?;
+        let task =
+            db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        if task.status != "waiting_review" {
+            return Err(format!(
+                "任务状态为 {}，仅 waiting_review 状态可执行打回返工",
+                task.status
+            ));
+        }
+        let max_reworks = task.max_reworks.clamp(0, db::MAX_REWORKS_CAP);
+        if task.rework_count >= max_reworks {
+            let escalation_note = format!(
+                "[{}][已达最大返工上限 {}/{}，升级人工介入] {}{}",
+                reviewer.name,
+                task.rework_count,
+                max_reworks,
+                reason,
+                fix_instructions
+                    .map(|f| format!("\n修复建议：{f}"))
+                    .unwrap_or_default()
+            );
+            db::escalate_task_rework_limit(&conn, &task_id, &escalation_note)?;
+            ReworkOutcome::Escalated {
+                task,
+                reviewer,
+                max_reworks,
+                note: escalation_note,
+            }
+        } else {
+            let next_round = task.rework_count + 1;
+            let formatted_note = format!(
+                "[{}][第 {}/{} 次审查打回] {}{}",
+                reviewer.name,
+                next_round,
+                max_reworks,
+                reason,
+                fix_instructions
+                    .map(|f| format!("\n修复指引：{f}"))
+                    .unwrap_or_default()
+            );
+            let new_rework_count =
+                db::requeue_task_for_rework(&conn, &task_id, &formatted_note, true)?;
+            // 微反思沉淀：将审查打回教训记为待确认工作流经验
+            let scope_key = task
+                .work_dir
+                .clone()
+                .or_else(|| task.tags.first().cloned())
+                .unwrap_or_default();
+            let lesson = format!("任务「{}」审查打回教训：{}", task.title, reason);
+            let _ = db::upsert_memory_item(
+                &conn,
+                "workflow",
+                &scope_key,
+                "审查打回教训",
+                &lesson,
+                vec![task.id.clone()],
+                0.75,
+                "pending_confirm",
+            );
+            ReworkOutcome::Requeued {
+                task,
+                reviewer,
+                new_rework_count,
+                max_reworks,
+                note: formatted_note,
+            }
+        }
+    };
+
+    match outcome {
+        ReworkOutcome::Escalated {
+            task,
+            reviewer,
+            max_reworks,
+            note,
+        } => {
+            let out_dir = runner::artifact_dir(root, &task);
+            let mut entry = format!(
+                "## 审查升级人工介入（已达返工上限 {}/{}）\n\n- 结论：升级人工处理（保持 waiting_review）\n- 审查人：{}（@{}）\n- 审查时间：{}\n\n### 打回原因\n\n{}",
+                task.rework_count,
+                max_reworks,
+                reviewer.name,
+                reviewer.handle,
+                db::now_string(),
+                reason
+            );
+            if let Some(fix) = fix_instructions {
+                entry.push_str(&format!("\n\n### 修复建议\n\n{fix}"));
+            }
+            let review_path = append_review_md(&out_dir, &entry)?;
+            let log_line = format!("[MCP 审查/升级人工] {note}");
+            append_task_run_log(&task, &log_line);
+            state.sink.log(&task_id, &log_line);
+            state.sink.status(&task_id, "waiting_review", task.progress);
+            state.sink.notify(
+                "任务达返工上限，已升级人工处理",
+                &format!(
+                    "「{}」已返工 {}/{} 次，等待人工决策",
+                    task.title, task.rework_count, max_reworks
+                ),
+            );
+            Ok(json!({
+                "taskId": task_id,
+                "title": task.title,
+                "status": "waiting_review",
+                "decision": "escalated_to_human",
+                "requeued": false,
+                "dispatched": false,
+                "escalatedToHuman": true,
+                "reworkCount": task.rework_count,
+                "maxReworks": max_reworks,
+                "remainingReworks": 0,
+                "reviewer": reviewer.name,
+                "reviewerEmployeeId": reviewer.id,
+                "reviewNote": note,
+                "reviewPath": review_path.to_string_lossy(),
+                "message": format!(
+                    "任务已达到最大自动返工次数上限（{}/{}），已停止自动打回并升级等待人工决策",
+                    task.rework_count, max_reworks
+                )
+            }))
+        }
+        ReworkOutcome::Requeued {
+            task,
+            reviewer,
+            new_rework_count,
+            max_reworks,
+            note,
+        } => {
+            let out_dir = runner::artifact_dir(root, &task);
+            let mut entry = format!(
+                "## 第 {}/{} 次审查打回返工\n\n- 结论：打回并重新入队（todo，已开启 auto_run）\n- 审查人：{}（@{}）\n- 审查时间：{}\n\n### 打回原因\n\n{}",
+                new_rework_count,
+                max_reworks,
+                reviewer.name,
+                reviewer.handle,
+                db::now_string(),
+                reason
+            );
+            if let Some(fix) = fix_instructions {
+                entry.push_str(&format!("\n\n### 修复与复测指引\n\n{fix}"));
+            }
+            let review_path = append_review_md(&out_dir, &entry)?;
+            let log_line = format!("[MCP 审查/打回返工] {note}");
+            append_task_run_log(&task, &log_line);
+            state.sink.log(&task_id, &log_line);
+            state.sink.status(&task_id, "todo", 0);
+            state.sink.notify(
+                "审查员已打回返工",
+                &format!(
+                    "「{}」第 {}/{} 次打回，已重新入队等待修复",
+                    task.title, new_rework_count, max_reworks
+                ),
+            );
+
+            let mut dispatched = false;
+            let mut final_status = "todo";
+            let mut dispatch_note: Option<String> = None;
+            if auto_dispatch {
+                match dispatch_task_impl(state, &json!({ "task_id": task_id })).await {
+                    Ok(_) => {
+                        dispatched = true;
+                        final_status = "running";
+                    }
+                    Err(err) => {
+                        dispatch_note = Some(err);
+                    }
+                }
+            }
+
+            let remaining = (max_reworks - new_rework_count).max(0);
+            Ok(json!({
+                "taskId": task_id,
+                "title": task.title,
+                "status": final_status,
+                "decision": "reject_and_requeue",
+                "requeued": true,
+                "dispatched": dispatched,
+                "dispatchNote": dispatch_note,
+                "escalatedToHuman": false,
+                "reworkCount": new_rework_count,
+                "maxReworks": max_reworks,
+                "remainingReworks": remaining,
+                "reviewer": reviewer.name,
+                "reviewerEmployeeId": reviewer.id,
+                "reviewNote": note,
+                "reviewPath": review_path.to_string_lossy()
+            }))
+        }
+    }
+}
+
+async fn post_task_review_note_impl(
     state: &Arc<McpShared>,
     root: &Path,
     arguments: &Value,
@@ -1464,67 +1828,63 @@ fn post_task_review_note_impl(
     if !matches!(decision, "comment_only" | "approve" | "reject") {
         return Err("decision 仅支持 comment_only / approve / reject".to_string());
     }
-    let reviewer = arguments
+
+    // reject 统一走带权限控制与最大返工护栏的 reject_and_requeue_task_impl，杜绝绕过护栏
+    if decision == "reject" {
+        return reject_and_requeue_task_impl(state, root, arguments).await;
+    }
+
+    let reviewer_arg = arguments
         .get("reviewer")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let formatted_note = match reviewer {
-        Some(name) => format!("[{name}] {raw_note}"),
-        None => raw_note.to_string(),
-    };
-
-    let (task, new_status, new_progress) = {
+    let (task, new_status, new_progress, reviewer_label, formatted_note) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let task =
             db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
         match decision {
             "approve" => {
+                let emp = authorize_reviewer_action(&conn, arguments, "post_task_review_note")?;
                 if task.status != "waiting_review" {
                     return Err(format!(
                         "任务状态为 {}，仅 waiting_review 状态可执行 approve",
                         task.status
                     ));
                 }
-                db::apply_review(&conn, &task_id, true, &formatted_note)?;
-                (task, "done".to_string(), 100i64)
-            }
-            "reject" => {
-                if task.status != "waiting_review" {
-                    return Err(format!(
-                        "任务状态为 {}，仅 waiting_review 状态可执行 reject",
-                        task.status
-                    ));
-                }
-                db::apply_review(&conn, &task_id, false, &formatted_note)?;
-                (task, "todo".to_string(), 0i64)
+                let note = format!("[{}] {raw_note}", emp.name);
+                db::apply_review(&conn, &task_id, true, &note)?;
+                (task, "done".to_string(), 100i64, emp.name, note)
             }
             _ => {
-                db::set_task_review_note(&conn, &task_id, &formatted_note)?;
+                let label = reviewer_arg.unwrap_or("数字员工").to_string();
+                let note = match reviewer_arg {
+                    Some(name) => format!("[{name}] {raw_note}"),
+                    None => raw_note.to_string(),
+                };
+                db::set_task_review_note(&conn, &task_id, &note)?;
                 let st = task.status.clone();
                 let prog = task.progress;
-                (task, st, prog)
+                (task, st, prog, label, note)
             }
         }
     };
 
     let out_dir = runner::artifact_dir(root, &task);
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
-    let review_path = out_dir.join("REVIEW.md");
     let decision_label = match decision {
-        "approve" => "通过",
-        "reject" => "打回",
+        "approve" => "验收通过",
         _ => "审查备注（待人工确认）",
     };
-    let review_md = format!(
-        "# 任务审查报告\n\n- 结论：{}\n- 审查人：{}\n- 审查时间：{}\n\n## 审查意见\n\n{}\n",
+    let entry = format!(
+        "## {}\n\n- 结论：{}\n- 审查人：{}\n- 审查时间：{}\n\n### 审查意见\n\n{}",
         decision_label,
-        reviewer.unwrap_or("数字员工"),
+        decision_label,
+        reviewer_label,
         db::now_string(),
         raw_note
     );
-    std::fs::write(&review_path, review_md).map_err(|e| format!("写入 REVIEW.md 失败: {e}"))?;
+    let review_path = append_review_md(&out_dir, &entry)?;
 
     let log_line = format!("[MCP 审查/{decision_label}] {formatted_note}");
     append_task_run_log(&task, &log_line);
@@ -1541,6 +1901,8 @@ fn post_task_review_note_impl(
         "taskId": task_id,
         "status": new_status,
         "decision": decision,
+        "reworkCount": task.rework_count,
+        "maxReworks": task.max_reworks,
         "reviewNote": formatted_note,
         "reviewPath": review_path.to_string_lossy()
     }))
@@ -2238,12 +2600,16 @@ mod tests {
         assert_eq!(all["total"], 2);
     }
 
-    #[test]
-    fn post_task_review_note_supports_comment_approve_and_reject() {
+    #[tokio::test]
+    async fn post_task_review_note_supports_comment_approve_and_reject() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         config::ensure_layout(root).expect("创建工作区");
         let state = test_state(root);
+        {
+            let conn = state.db.lock().unwrap();
+            db::seed_default_employees(&conn, true).unwrap();
+        }
         let task_id = seed_task(&state, "验证 Jase 的修改");
 
         let commented = post_task_review_note_impl(
@@ -2255,6 +2621,7 @@ mod tests {
                 "reviewer": "晓诗"
             }),
         )
+        .await
         .expect("comment_only 应成功");
         assert_eq!(commented["status"], "todo");
         assert!(std::path::Path::new(commented["reviewPath"].as_str().unwrap()).exists());
@@ -2262,8 +2629,9 @@ mod tests {
         assert!(post_task_review_note_impl(
             &state,
             root,
-            &json!({ "task_id": task_id, "note": "通过", "decision": "approve" })
+            &json!({ "task_id": task_id, "note": "通过", "decision": "approve", "reviewer": "晓诗" })
         )
+        .await
         .is_err());
 
         {
@@ -2280,12 +2648,446 @@ mod tests {
                 "reviewer": "晓诗"
             }),
         )
+        .await
         .expect("approve 应成功");
         assert_eq!(approved["status"], "done");
         let conn = state.db.lock().unwrap();
         let saved = db::get_task(&conn, &task_id).unwrap().unwrap();
         assert_eq!(saved.status, "done");
         assert!(saved.review_note.unwrap_or_default().contains("[晓诗]"));
+    }
+
+    #[tokio::test]
+    async fn reject_and_requeue_task_enforces_reviewer_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        let (jase_id, xiaoshi_id) = {
+            let conn = state.db.lock().unwrap();
+            let seeded = db::seed_default_employees(&conn, true).unwrap();
+            let jase = seeded
+                .iter()
+                .find(|e| e.handle == "Jase")
+                .unwrap()
+                .id
+                .clone();
+            let xiaoshi = seeded
+                .iter()
+                .find(|e| e.handle == "晓诗")
+                .unwrap()
+                .id
+                .clone();
+            (jase, xiaoshi)
+        };
+        let task_id = seed_task(&state, "权限校验测试任务");
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &task_id, "waiting_review", Some(100)).unwrap();
+        }
+
+        // 1. 缺少审查员身份应拒绝
+        let err_missing = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({ "task_id": task_id, "reason": "缺少单测" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_missing.contains("缺少审查员身份"));
+
+        // 2. 非审查类开发员工（即便白名单为 "*"）应拒绝
+        let err_dev = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "开发越权打回",
+                "reviewer_employee_id": jase_id
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_dev.contains("权限拒绝"));
+
+        // 3. 只读权限的审查员应拒绝
+        let ro_id = {
+            let conn = state.db.lock().unwrap();
+            db::insert_employee(
+                &conn,
+                &db::EmployeeInput {
+                    name: "只读质检".to_string(),
+                    handle: "只读质检".to_string(),
+                    role: Some("代码审查与测试工程师".to_string()),
+                    profile: None,
+                    avatar_color: None,
+                    bio: None,
+                    persona_prompt: None,
+                    skills: None,
+                    runtime_mode: Some("cli_agent".to_string()),
+                    tool_key: None,
+                    default_work_dir: None,
+                    default_verify_cmd: None,
+                    permission_level: Some("readonly".to_string()),
+                    allowed_mcp_tools: Some(vec!["*".to_string()]),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let err_ro = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "只读尝试打回",
+                "reviewer_employee_id": ro_id
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_ro.contains("readonly"));
+
+        // 4. 停用审查员应拒绝
+        let disabled_id = {
+            let conn = state.db.lock().unwrap();
+            db::insert_employee(
+                &conn,
+                &db::EmployeeInput {
+                    name: "停用质检".to_string(),
+                    handle: "停用质检".to_string(),
+                    role: Some("代码审查与测试工程师".to_string()),
+                    profile: None,
+                    avatar_color: None,
+                    bio: None,
+                    persona_prompt: None,
+                    skills: None,
+                    runtime_mode: Some("cli_agent".to_string()),
+                    tool_key: None,
+                    default_work_dir: None,
+                    default_verify_cmd: None,
+                    permission_level: Some("workspace".to_string()),
+                    allowed_mcp_tools: Some(vec!["*".to_string()]),
+                    enabled: Some(false),
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let err_disabled = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "停用尝试打回",
+                "reviewer_employee_id": disabled_id
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_disabled.contains("已停用"));
+
+        // 5. 白名单未授权该工具的审查员应拒绝
+        let narrow_id = {
+            let conn = state.db.lock().unwrap();
+            db::insert_employee(
+                &conn,
+                &db::EmployeeInput {
+                    name: "受限质检".to_string(),
+                    handle: "受限质检".to_string(),
+                    role: Some("代码审查与测试工程师".to_string()),
+                    profile: None,
+                    avatar_color: None,
+                    bio: None,
+                    persona_prompt: None,
+                    skills: None,
+                    runtime_mode: Some("cli_agent".to_string()),
+                    tool_key: None,
+                    default_work_dir: None,
+                    default_verify_cmd: None,
+                    permission_level: Some("workspace".to_string()),
+                    allowed_mcp_tools: Some(vec!["get_task_result".to_string()]),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let err_wl = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "未授权白名单打回",
+                "reviewer_employee_id": narrow_id
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_wl.contains("白名单未授权"));
+
+        // 6. 非审查角色但显式授予 reject_and_requeue_task 的员工允许执行
+        let granted_id = {
+            let conn = state.db.lock().unwrap();
+            db::insert_employee(
+                &conn,
+                &db::EmployeeInput {
+                    name: "技术负责人".to_string(),
+                    handle: "techlead".to_string(),
+                    role: Some("技术负责人".to_string()),
+                    profile: None,
+                    avatar_color: None,
+                    bio: Some("负责架构拍板".to_string()),
+                    persona_prompt: None,
+                    skills: Some(Vec::new()),
+                    runtime_mode: Some("cli_agent".to_string()),
+                    tool_key: None,
+                    default_work_dir: None,
+                    default_verify_cmd: None,
+                    permission_level: Some("workspace".to_string()),
+                    allowed_mcp_tools: Some(vec!["reject_and_requeue_task".to_string()]),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let ok = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "接口契约不完整，需补充错误码",
+                "reviewer_employee_id": granted_id
+            }),
+        )
+        .await
+        .expect("显式授权 reject_and_requeue_task 应允许打回");
+        assert_eq!(ok["requeued"], true);
+        assert_eq!(ok["status"], "todo");
+        assert_eq!(ok["reworkCount"], 1);
+        let _ = xiaoshi_id;
+    }
+
+    #[tokio::test]
+    async fn reject_and_requeue_task_requeues_within_guardrail_and_escalates_at_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        let xiaoshi_id = {
+            let conn = state.db.lock().unwrap();
+            let seeded = db::seed_default_employees(&conn, true).unwrap();
+            seeded.into_iter().find(|e| e.handle == "晓诗").unwrap().id
+        };
+
+        let created = create_subtask_impl(
+            &state,
+            &json!({
+                "title": "返工护栏压测任务",
+                "description": "验证最大返工次数上限",
+                "max_reworks": 2
+            }),
+        )
+        .expect("创建任务");
+        let task_id = created["taskId"].as_str().unwrap().to_string();
+        assert_eq!(created["maxReworks"], 2);
+
+        // 第 1 轮待审 -> 审查打回（1/2）
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &task_id, "waiting_review", Some(100)).unwrap();
+        }
+        let r1 = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "缺少空值保护",
+                "fix_instructions": "在 parser.rs 增加 None 分支单测",
+                "reviewer_employee_id": xiaoshi_id
+            }),
+        )
+        .await
+        .expect("第 1 次打回应成功入队");
+        assert_eq!(r1["requeued"], true);
+        assert_eq!(r1["escalatedToHuman"], false);
+        assert_eq!(r1["status"], "todo");
+        assert_eq!(r1["reworkCount"], 1);
+        assert_eq!(r1["maxReworks"], 2);
+        assert_eq!(r1["remainingReworks"], 1);
+        {
+            let conn = state.db.lock().unwrap();
+            let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+            assert_eq!(task.status, "todo");
+            assert!(task.auto_run, "打回返工后应开启 auto_run 供巡检接力");
+            assert_eq!(task.rework_count, 1);
+            assert!(task
+                .review_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("第 1/2 次审查打回"));
+        }
+
+        // 第 2 轮待审 -> 通过 post_task_review_note(decision="reject") 打回（2/2），验证共用护栏
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &task_id, "waiting_review", Some(100)).unwrap();
+        }
+        let r2 = post_task_review_note_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "note": "边界单测仍漏掉 UTF-8 多字节字符",
+                "decision": "reject",
+                "reviewer": "晓诗"
+            }),
+        )
+        .await
+        .expect("第 2 次打回应成功入队");
+        assert_eq!(r2["requeued"], true);
+        assert_eq!(r2["reworkCount"], 2);
+        assert_eq!(r2["remainingReworks"], 0);
+
+        // 第 3 轮待审 -> 已达上限 2/2，必须停止自动打回并升级人工处理
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &task_id, "waiting_review", Some(100)).unwrap();
+        }
+        let r3 = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "第三次仍未通过性能基准",
+                "reviewer_employee_id": xiaoshi_id
+            }),
+        )
+        .await
+        .expect("达到上限应优雅升级人工");
+        assert_eq!(r3["decision"], "escalated_to_human");
+        assert_eq!(r3["requeued"], false);
+        assert_eq!(r3["escalatedToHuman"], true);
+        assert_eq!(r3["status"], "waiting_review");
+        assert_eq!(r3["reworkCount"], 2);
+        assert_eq!(r3["remainingReworks"], 0);
+
+        let conn = state.db.lock().unwrap();
+        let escalated = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(escalated.status, "waiting_review");
+        assert!(
+            !escalated.auto_run,
+            "升级人工后必须关闭 auto_run 避免死循环"
+        );
+        assert_eq!(escalated.rework_count, 2);
+        assert!(escalated
+            .review_note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("升级人工介入"));
+        let review_md =
+            std::fs::read_to_string(r3["reviewPath"].as_str().unwrap()).expect("读取 REVIEW.md");
+        assert!(review_md.contains("第 1/2 次审查打回返工"));
+        assert!(review_md.contains("第 2/2 次审查打回返工"));
+        assert!(review_md.contains("审查升级人工介入"));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_dev_review_rework_reverify_and_final_report_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        let xiaoshi_id = {
+            let conn = state.db.lock().unwrap();
+            let seeded = db::seed_default_employees(&conn, true).unwrap();
+            seeded.into_iter().find(|e| e.handle == "晓诗").unwrap().id
+        };
+
+        let task_id = seed_task(&state, "全自动开发-审查-返工-再验收闭环");
+
+        // 1. 开发首次领取并提交 v1 交付
+        let claim1 = claim_task_impl(&state, root, &task_id).expect("开发首次领取");
+        let token1 = claim1["claimToken"].as_str().unwrap().to_string();
+        let done1 = complete_task_impl(&state, root, &task_id, &token1, "v1 实现完成，待审查")
+            .expect("提交 v1");
+        assert_eq!(done1["status"], "waiting_review");
+
+        // 2. 审查员（晓诗）审查发现缺陷并自动打回返工
+        let rejected = reject_and_requeue_task_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "reason": "未处理空数组输入导致 panic",
+                "fix_instructions": "补充空数组保护分支与对应单元测试",
+                "reviewer_employee_id": xiaoshi_id
+            }),
+        )
+        .await
+        .expect("审查打回返工");
+        assert_eq!(rejected["status"], "todo");
+        assert_eq!(rejected["reworkCount"], 1);
+
+        // 3. 开发再次领取，上下文中必须包含返工轮次与打回修复指引
+        let claim2 = claim_task_impl(&state, root, &task_id).expect("开发返工领取");
+        let token2 = claim2["claimToken"].as_str().unwrap().to_string();
+        let context_text =
+            std::fs::read_to_string(claim2["contextFile"].as_str().unwrap()).expect("读取上下文");
+        assert!(
+            context_text.contains("第 1/2 次审查打回返工"),
+            "返工上下文应明确标注返工轮次，实际内容:\n{context_text}"
+        );
+        assert!(
+            context_text.contains("补充空数组保护分支与对应单元测试"),
+            "返工上下文应包含审查员的修复指引"
+        );
+
+        let done2 = complete_task_impl(
+            &state,
+            root,
+            &task_id,
+            &token2,
+            "v2 已补齐空数组保护与全部单元测试，验证通过",
+        )
+        .expect("提交 v2 修复");
+        assert_eq!(done2["status"], "waiting_review");
+
+        // 4. 审查员再验收通过
+        let approved = post_task_review_note_impl(
+            &state,
+            root,
+            &json!({
+                "task_id": task_id,
+                "note": "复测确认空数组边界已修复，所有检查通过，准予交付。",
+                "decision": "approve",
+                "reviewer_employee_id": xiaoshi_id
+            }),
+        )
+        .await
+        .expect("再验收通过");
+        assert_eq!(approved["status"], "done");
+
+        // 5. 产出最终报告：get_task_result 汇总状态、返工计数、RESULT.md 与 REVIEW.md
+        let report = get_task_result_impl(
+            &state,
+            root,
+            &json!({ "task_id": task_id, "artifact_path": "REVIEW.md" }),
+        )
+        .expect("获取最终报告");
+        assert_eq!(report["status"], "done");
+        assert_eq!(report["reworkCount"], 1);
+        assert_eq!(report["maxReworks"], 2);
+        assert_eq!(report["remainingReworks"], 1);
+        assert!(report["resultMarkdown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("v2 已补齐空数组保护"));
+        let review_artifact = report["artifactContent"].as_str().unwrap_or_default();
+        assert!(review_artifact.contains("第 1/2 次审查打回返工"));
+        assert!(review_artifact.contains("验收通过"));
     }
 
     #[test]

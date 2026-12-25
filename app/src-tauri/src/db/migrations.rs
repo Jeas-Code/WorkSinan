@@ -31,10 +31,11 @@ const MIGRATIONS: &[Migration] = &[
     (20, migrate_quick_chat_sessions),
     (21, migrate_employee_profile),
     (22, migrate_goals),
+    (23, migrate_task_rework_guardrail),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 22;
+pub const LATEST_VERSION: i64 = 23;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -782,6 +783,12 @@ fn migrate_goals(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建长期目标表失败: {e}"))
 }
 
+/// v23：任务审查打回返工计数器与最大返工次数护栏（rework_count / max_reworks）
+fn migrate_task_rework_guardrail(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "tasks", "rework_count", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "tasks", "max_reworks", "INTEGER NOT NULL DEFAULT 2")
+}
+
 #[cfg(test)]
 mod fts_migration_tests {
     use super::*;
@@ -979,5 +986,34 @@ mod fts_migration_tests {
                 .unwrap();
             assert_eq!(exists, 1, "表 {table} 应已创建");
         }
+    }
+
+    #[test]
+    fn migrates_v22_to_v23_rework_guardrail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v22.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..22] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO tasks (id, title, description, status, auto_run, context_doc_ids, progress, created_at, updated_at)
+                 VALUES ('t-v22', 'v22 历史任务', '', 'waiting_review', 0, '[]', 100, '2026-12-20 10:00:00', '2026-12-20 10:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v22 升级到 v23 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+
+        let task = db::get_task(&conn, "t-v22")
+            .unwrap()
+            .expect("历史任务应保留");
+        assert_eq!(task.rework_count, 0);
+        assert_eq!(task.max_reworks, db::DEFAULT_MAX_REWORKS);
     }
 }

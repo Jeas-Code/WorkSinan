@@ -516,6 +516,8 @@ struct WebhookTaskPayload {
     auto_approve: bool,
     #[serde(default, alias = "max_retries")]
     max_retries: i64,
+    #[serde(default, alias = "max_reworks")]
+    max_reworks: Option<i64>,
     #[serde(default)]
     tags: Vec<String>,
 }
@@ -604,6 +606,10 @@ async fn handle_webhook_task(
     task.verify_cmd = payload.verify_cmd.filter(|s| !s.trim().is_empty());
     task.auto_approve = payload.auto_approve;
     task.max_retries = payload.max_retries.clamp(0, 5);
+    task.max_reworks = payload
+        .max_reworks
+        .unwrap_or(db::DEFAULT_MAX_REWORKS)
+        .clamp(0, db::MAX_REWORKS_CAP);
     task.tags = tags;
 
     let insert_res = match state.db.lock() {

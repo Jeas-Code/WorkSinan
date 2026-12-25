@@ -70,6 +70,19 @@ external_mcp_servers: {}
   #   args: ["-y", "@playwright/mcp@latest"]
   #   timeout_seconds: 60
   #   readonly_safe: false
+  # media:
+  #   enabled: true
+  #   transport: "stdio"
+  #   command: "node"
+  #   args: ["packages/worksinan-media-mcp/server.js"]
+  #   env:
+  #     MEDIA_API_BASE_URL: "${MEDIA_API_BASE_URL}"
+  #     MEDIA_API_KEY: "${MEDIA_API_KEY}"
+  #     MEDIA_TTS_MODEL: "tts-1"
+  #     MEDIA_IMAGE_MODEL: "gpt-image-1"
+  #     MEDIA_VLM_MODEL: "gpt-4o-mini"
+  #   timeout_seconds: 180
+  #   readonly_safe: false
 
 tools:
   codex_cli:

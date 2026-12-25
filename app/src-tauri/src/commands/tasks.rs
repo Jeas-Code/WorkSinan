@@ -117,6 +117,10 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
         });
     task.auto_approve = input.auto_approve.unwrap_or(false);
     task.max_retries = input.max_retries.unwrap_or(0).clamp(0, 5);
+    task.max_reworks = input
+        .max_reworks
+        .unwrap_or(db::DEFAULT_MAX_REWORKS)
+        .clamp(0, db::MAX_REWORKS_CAP);
     task.employee_id = employee_id;
     Ok(task)
 }

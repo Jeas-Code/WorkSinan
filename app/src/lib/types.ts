@@ -313,6 +313,10 @@ export interface TaskItem {
   maxRetries?: number;
   /** 已自动重试次数 */
   retryCount?: number;
+  /** 审查打回已返工次数 */
+  reworkCount?: number;
+  /** 审查打回最大返工次数护栏 */
+  maxReworks?: number;
   /** AI 通过 MCP 发起的人工澄清问题 */
   clarificationQuestion?: string | null;
   /** 用户对澄清问题的最新回复 */
@@ -440,6 +444,7 @@ export interface NewTaskInput {
   verifyCmd?: string | null;
   autoApprove?: boolean;
   maxRetries?: number;
+  maxReworks?: number;
   employeeId?: string | null;
 }
 

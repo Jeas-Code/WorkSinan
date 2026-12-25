@@ -75,12 +75,14 @@ pub use runs::{
 };
 pub use tasks::{
     answer_task_clarification, apply_review, claim_task_for_mcp, create_tag, delete_tag,
-    delete_task, detect_dependency_cycle, get_task, increment_task_retry, insert_task, list_tags,
-    list_tasks_for_export, normalize_depends_on, normalize_tag, normalize_tags, pending_tasks,
-    search_tasks, set_task_attachments, set_task_clarification_question, set_task_dispatch,
-    set_task_output_dir, set_task_progress, set_task_review_note, set_task_status,
-    task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage,
-    WorkDirCount, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
+    delete_task, detect_dependency_cycle, escalate_task_rework_limit, get_task,
+    increment_task_retry, insert_task, list_tags, list_tasks_for_export, normalize_depends_on,
+    normalize_tag, normalize_tags, pending_tasks, requeue_task_for_rework, search_tasks,
+    set_task_attachments, set_task_clarification_question, set_task_dispatch, set_task_output_dir,
+    set_task_progress, set_task_review_note, set_task_status, task_status_counts,
+    task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage, WorkDirCount,
+    DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX,
+    WORK_DIR_UNASSIGNED,
 };
 pub use triggers::{
     compute_next_run, delete_trigger, get_trigger, insert_trigger, list_due_triggers,
@@ -96,6 +98,10 @@ pub use watch_folders::{
 
 pub fn now_string() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn default_max_reworks() -> i64 {
+    DEFAULT_MAX_REWORKS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +167,12 @@ pub struct Task {
     /// 已自动重试的次数
     #[serde(default)]
     pub retry_count: i64,
+    /// 审查员打回自动返工的累计次数
+    #[serde(default)]
+    pub rework_count: i64,
+    /// 审查员允许自动打回返工的最大次数（默认 2，上限 5；达上限后升级人工处理）
+    #[serde(default = "default_max_reworks")]
+    pub max_reworks: i64,
     /// AI 通过 MCP 发起的人工澄清问题（非空表示等待用户回复）
     #[serde(default)]
     pub clarification_question: Option<String>,
@@ -237,6 +249,8 @@ impl Task {
             auto_approve: false,
             max_retries: 0,
             retry_count: 0,
+            rework_count: 0,
+            max_reworks: DEFAULT_MAX_REWORKS,
             clarification_question: None,
             clarification_answer: None,
             employee_id: None,

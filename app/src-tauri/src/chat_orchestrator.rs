@@ -1857,6 +1857,30 @@ pub(crate) fn friendly_mcp_tool_call(tool_name: &str, args: &Value) -> (String, 
         "list_tasks" | "list_pending_tasks" => ("查询任务列表".to_string(), None),
         "import_workspace_docs" => ("批量导入文档至知识库".to_string(), None),
         "post_task_review_note" => ("提交任务代码审查意见".to_string(), None),
+        "reject_and_requeue_task" => {
+            let tid = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(short_id)
+                .unwrap_or_default();
+            let auto = args
+                .get("auto_dispatch")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let title = if tid.is_empty() {
+                "打回任务并安排返工".to_string()
+            } else {
+                format!("打回任务 ({tid}) 并安排返工")
+            };
+            (
+                title,
+                Some(if auto {
+                    "自动派发修复".to_string()
+                } else {
+                    "入队等待调度".to_string()
+                }),
+            )
+        }
         "update_project_memory" => ("更新项目长期记忆（MEMORY.md）".to_string(), None),
         "get_app_appearance" => ("读取当前应用外观主题设置".to_string(), None),
         "update_app_appearance" => {
@@ -2463,13 +2487,50 @@ pub(crate) fn summarize_tool_call_output(
                 return format!("导入 {imported} 篇，跳过 {skipped} 项");
             }
             "post_task_review_note" => {
+                let escalated = v
+                    .get("escalatedToHuman")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if escalated {
+                    let count = v.get("reworkCount").and_then(Value::as_i64).unwrap_or(0);
+                    let max = v.get("maxReworks").and_then(Value::as_i64).unwrap_or(0);
+                    return format!("已达返工上限 ({count}/{max})，升级人工复核");
+                }
                 let decision = v.get("decision").and_then(Value::as_str).unwrap_or("");
                 let desc = match decision {
                     "approve" => "审查通过",
-                    "reject" => "审查打回",
+                    "reject" => {
+                        let count = v.get("reworkCount").and_then(Value::as_i64).unwrap_or(0);
+                        let max = v.get("maxReworks").and_then(Value::as_i64).unwrap_or(0);
+                        if max > 0 {
+                            return format!("第 {count}/{max} 次打回返工");
+                        }
+                        "审查打回"
+                    }
                     _ => "已写审查备注",
                 };
                 return desc.to_string();
+            }
+            "reject_and_requeue_task" => {
+                let escalated = v
+                    .get("escalatedToHuman")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let count = v.get("reworkCount").and_then(Value::as_i64).unwrap_or(0);
+                let max = v.get("maxReworks").and_then(Value::as_i64).unwrap_or(0);
+                if escalated {
+                    return format!("已达返工上限 ({count}/{max})，升级人工复核");
+                }
+                let dispatched = v
+                    .get("dispatched")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let suffix = if dispatched {
+                    "已立即派发修复"
+                } else {
+                    "已入队等待返工"
+                };
+                return format!("第 {count}/{max} 次打回返工（{suffix}）");
             }
             "update_project_memory" => {
                 return "已更新项目长期记忆".to_string();
@@ -3174,6 +3235,16 @@ async fn run_cloud_llm_reply(
                         .or_insert_with(|| json!(ctx.group.id));
                     obj.entry("source_message_id".to_string())
                         .or_insert_with(|| json!(reply_id));
+                }
+            } else if matches!(
+                tc.name.as_str(),
+                "post_task_review_note" | "reject_and_requeue_task"
+            ) {
+                if let Some(obj) = args.as_object_mut() {
+                    obj.entry("reviewer_employee_id".to_string())
+                        .or_insert_with(|| json!(employee.id));
+                    obj.entry("reviewer".to_string())
+                        .or_insert_with(|| json!(employee.name));
                 }
             }
             let call_line = format!("[工具调用] {}({})", tc.name, tc.arguments);
@@ -4437,6 +4508,7 @@ mod tests {
         assert!(ro_names.contains(&"fetch_webpage"));
         assert!(!ro_names.contains(&"create_subtask"));
         assert!(!ro_names.contains(&"import_workspace_docs"));
+        assert!(!ro_names.contains(&"reject_and_requeue_task"));
         let ro_fetch = readonly
             .iter()
             .find(|v| v.pointer("/function/name").and_then(Value::as_str) == Some("fetch_webpage"))
@@ -4454,6 +4526,7 @@ mod tests {
         assert!(full_names.contains(&"create_subtask"));
         assert!(full_names.contains(&"dispatch_task"));
         assert!(full_names.contains(&"post_task_review_note"));
+        assert!(full_names.contains(&"reject_and_requeue_task"));
         let full_fetch = full
             .iter()
             .find(|v| v.pointer("/function/name").and_then(Value::as_str) == Some("fetch_webpage"))
@@ -4507,6 +4580,21 @@ mod tests {
 
         let failed = summarize_tool_call_output("dispatch_task", "该任务正在执行中", true);
         assert!(failed.starts_with("失败："));
+
+        let requeued = summarize_tool_call_output(
+            "reject_and_requeue_task",
+            r#"{"requeued":true,"dispatched":true,"reworkCount":1,"maxReworks":2,"escalatedToHuman":false}"#,
+            false,
+        );
+        assert!(requeued.contains("第 1/2 次打回返工"));
+        assert!(requeued.contains("已立即派发修复"));
+
+        let escalated = summarize_tool_call_output(
+            "reject_and_requeue_task",
+            r#"{"requeued":false,"reworkCount":2,"maxReworks":2,"escalatedToHuman":true}"#,
+            false,
+        );
+        assert!(escalated.contains("升级人工复核"));
     }
 
     #[test]

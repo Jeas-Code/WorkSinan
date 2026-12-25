@@ -86,9 +86,7 @@ impl ContextProfile {
         let deep_markers = [
             "架构", "深度", "规范", "spec", "重构", "deep", "验收", "评审", "审计", "方案",
         ];
-        if task.context_doc_ids.len() >= 3
-            || deep_markers.iter().any(|k| combined.contains(k))
-        {
+        if task.context_doc_ids.len() >= 3 || deep_markers.iter().any(|k| combined.contains(k)) {
             return Self::Deep;
         }
         let light_markers = [
@@ -345,7 +343,10 @@ pub(crate) fn build_context_content_with_profile(
             out.push_str("- 用途: 本次任务以该目录为 AI 工作目录，可检索资料并按任务要求修改其中的项目文件。\n");
             out.push_str("- 约束: 只改动与任务相关的内容，不要删除或重写无关文件。\n\n");
             out.push_str("### 目录内容概览\n\n");
-            out.push_str(&work_dir_overview(Path::new(dir), budget.work_dir_max_entries));
+            out.push_str(&work_dir_overview(
+                Path::new(dir),
+                budget.work_dir_max_entries,
+            ));
             if let Some(root) = workspace_root {
                 let memory = crate::memory::read_project_memory_with_budget(
                     root,
@@ -1002,15 +1003,21 @@ pub fn prepare_context_with_options(
         effective_auto_limit,
         query_embedding,
     ));
-    let mut context = build_context_content_with_profile(task, &docs, Some(workspace_root), profile);
+    let mut context =
+        build_context_content_with_profile(task, &docs, Some(workspace_root), profile);
     // L1 优先召回：将已核验的 canonical_facts 注入在原始知识库/会议文档之前，并提醒待裁决冲突工单数
     let fact_limit = match profile {
         ContextProfile::Light => 10,
         ContextProfile::Standard | ContextProfile::Deep => 20,
     };
-    let canonical_facts =
-        db::list_canonical_facts(conn, task.work_dir.as_deref(), None, Some("active"), fact_limit)
-            .unwrap_or_default();
+    let canonical_facts = db::list_canonical_facts(
+        conn,
+        task.work_dir.as_deref(),
+        None,
+        Some("active"),
+        fact_limit,
+    )
+    .unwrap_or_default();
     let open_conflicts = db::count_open_conflict_tickets(conn);
     if !canonical_facts.is_empty() || open_conflicts > 0 {
         let mut l1_section = String::from("\n## L1 规范业务事实（已核验优先采信）\n\n");

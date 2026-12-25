@@ -447,7 +447,11 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                         total_output_tokens,
                         0.0,
                         1,
-                        if total_tokens > 0 { "json" } else { "unavailable" },
+                        if total_tokens > 0 {
+                            "json"
+                        } else {
+                            "unavailable"
+                        },
                     );
                 }
                 sink.status(&task_id, "waiting_review", last_progress);

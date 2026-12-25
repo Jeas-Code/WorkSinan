@@ -585,7 +585,11 @@ pub fn resolve_conflict_ticket(
 
         let existing = get_active_canonical_fact(conn, &ticket.subject_key)?;
         let (doc_id, pred, wd) = match cand.as_ref() {
-            Some(c) => (c.source_doc_id.clone(), c.predicate.clone(), c.work_dir.clone()),
+            Some(c) => (
+                c.source_doc_id.clone(),
+                c.predicate.clone(),
+                c.work_dir.clone(),
+            ),
             None => (None, String::new(), None),
         };
         let fact = if let Some(mut cur) = existing {
@@ -699,10 +703,7 @@ mod tests {
     #[test]
     fn verify_source_quote_normalizes_whitespace_and_rejects_fabricated_quotes() {
         let doc = "# 会议纪要\n\n本次确认：应收应付差额容忍阈值为\n  0.01 元，超额必须人工复核。";
-        assert!(verify_source_quote(
-            doc,
-            "应收应付差额容忍阈值为 0.01 元"
-        ));
+        assert!(verify_source_quote(doc, "应收应付差额容忍阈值为 0.01 元"));
         assert!(!verify_source_quote(doc, "差额容忍阈值为 0.50 元"));
         assert!(!verify_source_quote(doc, "短"));
         assert!(!verify_source_quote("", "任意原文引用"));

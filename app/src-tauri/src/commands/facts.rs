@@ -81,7 +81,9 @@ pub fn resolve_conflict_ticket(
 }
 
 #[tauri::command]
-pub fn get_review_inbox_summary(state: State<'_, AppState>) -> Result<ReviewInboxSummaryDto, String> {
+pub fn get_review_inbox_summary(
+    state: State<'_, AppState>,
+) -> Result<ReviewInboxSummaryDto, String> {
     let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
     let open_conflict_count = db::count_open_conflict_tickets(&conn);
     let waiting_review_count: i64 = conn

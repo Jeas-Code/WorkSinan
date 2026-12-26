@@ -7,9 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.4.2)"
         required: true
         type: string
+      macos_runner:
+        description: "macOS runner pool (switch if a pool is congested)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26-intel
+          - macos-latest
 
 permissions:
   contents: write
@@ -89,14 +99,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos
             args: "--target aarch64-apple-darwin"
             extra_args: "--target x86_64-apple-darwin"
           - platform: windows-latest
             args: ""
             extra_args: ""
 
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'macos' && (inputs.macos_runner || 'macos-15-intel') || matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,7 +118,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@v2
         with:

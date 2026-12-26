@@ -20,7 +20,7 @@ import { inspectVideo } from "./lib/qa.js";
 
 const SERVER_INFO = {
   name: "worksinan-media-mcp",
-  version: "0.4.0",
+  version: "0.4.1",
 };
 
 const PROTOCOL_VERSION = "2025-03-26";

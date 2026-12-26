@@ -46,21 +46,33 @@ fn append_patrol_log(cfg: &Arc<RwLock<ConfigBundle>>, message: &str) {
 /// 1) 若配置了 `verify_cmd` 先执行脚本门禁；失败则标记 `blocked` 并写 `milestone_verify_failed` 事件；
 /// 2) 若启用语义审核（`require_review` 或指定了 `reviewer_employee_id`）且存在可用审核岗位员工，
 ///    自动派发审查任务并置里程碑为 `verifying`，由审查员调用 `resolve_milestone_review` 终审；
-/// 3) 否则直接标记 `completed`、自动归档默认基线产物、推进下一里程碑；全部完成时切至 `verifying` 并自动汇编最终报告。
+/// 3) 缺少必需的审核员时阻塞。无需审核时归档默认基线并推进阶段。
 pub(crate) async fn advance_goal_milestones_for_goal(
     db: &Arc<Mutex<Connection>>,
     cfg: &Arc<RwLock<ConfigBundle>>,
     goal: &db::Goal,
 ) -> usize {
-    let (milestones, tasks, run_dir, workspace_root) = {
+    if goal.status != "active" || goal.planning_phase != "executing" {
+        return 0;
+    }
+    let (goal, milestones, tasks, run_dir, workspace_root) = {
         let Ok(conn) = db.lock() else {
             return 0;
         };
+        // 事件列表可能早于本次计划编辑。授权状态与待执行的命令必须来自同一次读取。
+        let Ok(goal) = crate::goal_engine::policy::active(&conn, &goal.id) else {
+            return 0;
+        };
+        if goal.planning_phase != "executing" {
+            return 0;
+        }
         let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
         if milestones.is_empty() {
             return 0;
         }
-        let tasks = db::list_tasks_by_goal(&conn, &goal.id, 200).unwrap_or_default();
+        let Ok(tasks) = db::all_goal_tasks(&conn, &goal.id) else {
+            return 0;
+        };
         let group_wd = db::get_chat_group(&conn, &goal.group_id)
             .ok()
             .flatten()
@@ -76,25 +88,45 @@ pub(crate) async fn advance_goal_milestones_for_goal(
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| fallback_root.clone());
-        (milestones, tasks, resolved_dir, fallback_root)
+        (goal, milestones, tasks, resolved_dir, fallback_root)
     };
+    let goal = &goal;
 
     let mut changed = 0usize;
     for m in &milestones {
-        if !matches!(m.status.as_str(), "in_progress" | "pending") {
+        if m.status != "in_progress" {
             continue;
         }
         let bound: Vec<&db::Task> = tasks
             .iter()
             .filter(|t| {
                 t.milestone_id.as_deref() == Some(m.id.as_str())
-                    && m.review_task_id.as_deref() != Some(t.id.as_str())
+                    && !t.tags.iter().any(|tag| tag == "milestone-review")
             })
             .collect();
         if bound.is_empty() || !bound.iter().all(|t| t.status == "done") {
             continue;
         }
 
+        let ready = db
+            .lock()
+            .ok()
+            .and_then(|c| {
+                crate::goal_engine::evidence::assessments(
+                    &c,
+                    &goal.id,
+                    chrono::Local::now().date_naive(),
+                )
+                .ok()
+            })
+            .is_some_and(|rows| {
+                rows.iter()
+                    .filter(|r| r["rule"]["milestoneId"] == m.id)
+                    .all(|r| r["status"] == "met")
+            });
+        if !ready {
+            continue;
+        }
         // 阶段一：脚本门禁 verify_cmd
         let verify_cmd = m
             .verify_cmd
@@ -140,7 +172,7 @@ pub(crate) async fn advance_goal_milestones_for_goal(
         let needs_semantic_review = m.require_review || m.reviewer_employee_id.is_some();
         if needs_semantic_review {
             if let Ok(conn) = db.lock() {
-                let reviewer = resolve_milestone_reviewer(&conn, goal, m);
+                let reviewer = resolve_milestone_reviewer(&conn, goal, m, &bound);
                 if let Some(reviewer_emp) = reviewer {
                     let task_lines = bound
                         .iter()
@@ -148,7 +180,7 @@ pub(crate) async fn advance_goal_milestones_for_goal(
                         .collect::<Vec<_>>()
                         .join("\n");
                     let review_desc = format!(
-                        "你作为独立验收审核员，请核验长期目标「{goal_title}」的里程碑 M{seq}「{ms_title}」交付质量。\n\n## 验收标准\n{criteria}\n\n## 本里程碑已完成的交付任务\n{task_lines}\n\n## 审核要求\n1. 逐项核对产出物是否满足上述验收标准、事实数据是否自洽、是否存在遗漏或质量隐患；\n2. 核验完成后，**必须**调用 MCP 工具 `resolve_milestone_review`，传入 `milestone_id: \"{ms_id}\"`、`approved: true/false`、`comment`（给出具体结论或驳回返工清单）；\n3. 若通过，可在 `baseline_artifacts` 中显式指定需向下游阶段冻结的权威基线文件路径（留空则自动归档本里程碑产物）。",
+                        "你作为独立验收审核员，请核验长期目标「{goal_title}」的里程碑 M{seq}「{ms_title}」交付质量。\n\n## 验收标准\n{criteria}\n\n## 本里程碑已完成的交付任务\n{task_lines}\n\n## 审核要求\n1. 逐项核对产出物是否满足上述验收标准、事实数据是否自洽、是否存在遗漏或质量隐患；\n2. 核验完成后，**必须**调用 MCP 工具 `resolve_milestone_review`，传入 `milestone_id: \"{ms_id}\"`、`decision`（approve / reject）、`review_task_id`（当前审查任务 ID）、`reviewer_employee_id` 和 `summary`（给出具体结论或驳回返工清单）；\n3. 若通过，可在 `baseline_paths` 中显式指定需向下游阶段冻结的权威基线文件路径（留空则自动归档本里程碑产物）。",
                         goal_title = goal.title,
                         seq = m.seq,
                         ms_title = m.title,
@@ -162,56 +194,78 @@ pub(crate) async fn advance_goal_milestones_for_goal(
                     let mut review_task = db::Task::new(
                         format!("里程碑验收审查：M{} {}", m.seq, m.title),
                         review_desc,
-                        Some(run_dir.to_string_lossy().to_string()),
+                        if reviewer_emp.runtime_mode == "cloud_llm" {
+                            Some(crate::config::CLOUD_LLM_TOOL_KEY.into())
+                        } else {
+                            reviewer_emp.tool_key.clone()
+                        },
                         true,
-                        vec!["milestone-review".to_string()],
+                        vec![],
                     );
+                    review_task.auto_approve = true;
+                    review_task.work_dir = Some(run_dir.to_string_lossy().into_owned());
+                    review_task.tags = vec!["milestone-review".into()];
+                    review_task.description.push_str(&format!(
+                        "\nreview_task_id={} reviewer_employee_id={}",
+                        review_task.id, reviewer_emp.id
+                    ));
                     review_task.goal_id = Some(goal.id.clone());
                     review_task.milestone_id = Some(m.id.clone());
                     review_task.employee_id = Some(reviewer_emp.id.clone());
                     review_task.source_group_id = Some(goal.group_id.clone());
-                    if db::insert_task(&conn, &review_task).is_ok() {
-                        let _ =
-                            db::set_goal_milestone_review_task(&conn, &m.id, Some(&review_task.id));
-                        let _ = db::update_goal_milestone_status(&conn, &m.id, "verifying", None);
-                        let payload = json!({
-                            "milestoneId": m.id,
-                            "seq": m.seq,
-                            "title": m.title,
-                            "reviewTaskId": review_task.id,
-                            "reviewerEmployeeId": reviewer_emp.id,
-                            "reviewerName": reviewer_emp.name,
-                        })
-                        .to_string();
-                        let _ = db::record_goal_event(
-                            &conn,
-                            &goal.id,
-                            "milestone_review_requested",
-                            Some(&review_task.id),
-                            &payload,
-                        );
-                        changed += 1;
-                        continue;
+                    if let Err(reason) =
+                        crate::goal_engine::queue_review(&conn, goal, m, &review_task)
+                    {
+                        crate::goal_engine::block_review(&conn, m, &reason);
                     }
+                } else {
+                    crate::goal_engine::block_review(
+                        &conn,
+                        m,
+                        "无可用的独立审核员，请配置不同于执行人的启用审核岗位。",
+                    );
                 }
+                changed += 1;
             }
+            // 要求复核时，任何异常均不得退回自动放行。
+            continue;
         }
 
         // 阶段三：直接完成并自动冻结基线产物
         if let Ok(conn) = db.lock() {
-            if db::update_goal_milestone_status(&conn, &m.id, "completed", None).is_ok() {
-                if m.baseline_artifacts.is_empty() {
-                    let defaults = crate::commands::goals::collect_default_milestone_baselines(
-                        &conn,
-                        &workspace_root,
-                        &goal.id,
-                        &m.id,
-                        m.review_task_id.as_deref(),
-                    );
-                    if !defaults.is_empty() {
-                        let _ = db::set_goal_milestone_baselines(&conn, &m.id, &defaults);
-                    }
+            let Ok(tx) = conn.unchecked_transaction() else {
+                continue;
+            };
+            if !db::get_goal(&tx, &goal.id)
+                .ok()
+                .flatten()
+                .is_some_and(|g| g.status == "active" && g.planning_phase == "executing")
+                || !db::get_goal_milestone(&tx, &m.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.status == "in_progress" && v.updated_at == m.updated_at)
+            {
+                continue;
+            }
+            let defaults = crate::commands::goals::collect_default_milestone_baselines(
+                &tx,
+                &workspace_root,
+                &goal.id,
+                &m.id,
+                m.review_task_id.as_deref(),
+            );
+            if !defaults.is_empty() {
+                if crate::goal_engine::evidence::seal(&tx, &m.id, &defaults).is_err()
+                    || db::set_goal_milestone_baselines(&tx, &m.id, &defaults).is_err()
+                {
+                    continue;
                 }
+            } else if crate::goal_engine::policy::revision(&tx, &goal.id).unwrap_or(1) > 0 {
+                drop(tx);
+                crate::goal_engine::block_review(&conn, m, "没有可核验的 RESULT.md 交付文件");
+                continue;
+            }
+            if db::update_goal_milestone_status(&tx, &m.id, "completed", None).is_ok() {
                 let payload = json!({
                     "milestoneId": m.id,
                     "seq": m.seq,
@@ -220,8 +274,12 @@ pub(crate) async fn advance_goal_milestones_for_goal(
                     "detail": verify_detail.unwrap_or_else(|| "该里程碑下全部绑定任务已完成".to_string()),
                 })
                 .to_string();
-                let _ =
-                    db::record_goal_event(&conn, &goal.id, "milestone_verified", None, &payload);
+                if db::record_goal_event(&tx, &goal.id, "milestone_verified", None, &payload)
+                    .is_err()
+                    || tx.commit().is_err()
+                {
+                    continue;
+                }
                 changed += 1;
             }
         }
@@ -233,7 +291,7 @@ pub(crate) async fn advance_goal_milestones_for_goal(
                 let has_active = updated
                     .iter()
                     .any(|m| matches!(m.status.as_str(), "in_progress" | "verifying"));
-                if !has_active {
+                if !has_active && !updated.iter().any(|m| m.status == "blocked") {
                     if let Some(next_pending) = updated.iter().find(|m| m.status == "pending") {
                         let _ = db::update_goal_milestone_status(
                             &conn,
@@ -266,28 +324,36 @@ fn resolve_milestone_reviewer(
     conn: &Connection,
     goal: &db::Goal,
     milestone: &db::GoalMilestone,
+    bound: &[&db::Task],
 ) -> Option<db::DigitalEmployee> {
     let all = db::list_employees(conn, true).unwrap_or_default();
+    let valid = |e: &db::DigitalEmployee| {
+        e.enabled
+            && e.permission_level != "readonly"
+            && crate::mcp::client::matches_tool_whitelist(
+                "resolve_milestone_review",
+                &e.allowed_mcp_tools,
+            )
+            && crate::mcp::tools::is_reviewer_employee(e)
+            && !bound
+                .iter()
+                .any(|t| t.employee_id.as_deref() == Some(&e.id))
+    };
     if let Some(rid) = milestone
         .reviewer_employee_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(emp) = all.iter().find(|e| e.enabled && e.id == rid) {
-            return Some(emp.clone());
-        }
+        return all.into_iter().find(|e| e.id == rid && valid(e));
     }
     let group_members: HashSet<String> = db::get_chat_group(conn, &goal.group_id)
         .ok()
         .flatten()
         .map(|g| g.member_ids.into_iter().collect())
         .unwrap_or_default();
-    all.into_iter().find(|e| {
-        e.enabled
-            && (group_members.is_empty() || group_members.contains(&e.id))
-            && crate::mcp::tools::is_reviewer_employee(e)
-    })
+    all.into_iter()
+        .find(|e| valid(e) && (group_members.is_empty() || group_members.contains(&e.id)))
 }
 
 /// 解析数据库中常见时间戳（兼容 RFC3339 与 `db::now_string()` 的本地 `%Y-%m-%d %H:%M:%S` 格式）。
@@ -310,7 +376,7 @@ fn parse_db_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// 长期目标执行态停滞看门狗：
-/// 对处于 `active` + `executing` 且当前无 `running`/`todo` 任务的长期目标，检查距离最近活跃时间是否超过 `stall_timeout_minutes`（默认 120 分钟）。
+/// 按工作线检查最早一项未推进的任务，预算或观察期等待单独处理。
 /// 首次超时写入 `goal_stalled` 事件触发阶段负责人自救；若连续停滞（已有 `last_stall_alert_at`），标记 `escalateHuman: true` 升级人工介入。
 pub(crate) fn detect_stalled_executing_goals(
     conn: &Connection,
@@ -323,40 +389,30 @@ pub(crate) fn detect_stalled_executing_goals(
         .to_string();
     let mut stalled = Vec::new();
     for goal in goals {
-        let timeout_mins = goal.stall_timeout_minutes.max(5);
-        let tasks = db::list_tasks_by_goal(conn, &goal.id, 100).unwrap_or_default();
-        if tasks
-            .iter()
-            .any(|t| matches!(t.status.as_str(), "running" | "todo"))
-        {
+        if goal.stall_timeout_minutes <= 0 {
             continue;
         }
-        let milestones = db::list_goal_milestones(conn, &goal.id).unwrap_or_default();
-        let mut candidates: Vec<&str> = vec![goal.updated_at.as_str()];
-        if let Some(ts) = goal.last_event_wakeup_at.as_deref() {
-            candidates.push(ts);
-        }
-        if let Some(ts) = goal.last_heartbeat_at.as_deref() {
-            candidates.push(ts);
-        }
-        if let Some(ts) = goal.last_stall_alert_at.as_deref() {
-            candidates.push(ts);
-        }
-        for t in &tasks {
-            candidates.push(t.updated_at.as_str());
-        }
-        for m in &milestones {
-            candidates.push(m.updated_at.as_str());
-        }
-        let latest_ts = candidates.into_iter().filter_map(parse_db_timestamp).max();
+        let timeout_mins = goal.stall_timeout_minutes.max(5);
+        let candidates = crate::goal_engine::progress_times(conn, &goal);
+        let latest_ts = candidates
+            .iter()
+            .filter_map(|s| parse_db_timestamp(s))
+            .min();
         let Some(last_active) = latest_ts else {
             continue;
         };
-        let elapsed_mins = now.signed_duration_since(last_active).num_minutes();
+        let prior = goal
+            .last_stall_alert_at
+            .as_deref()
+            .and_then(parse_db_timestamp)
+            .filter(|at| *at >= last_active);
+        let elapsed_mins = now
+            .signed_duration_since(prior.unwrap_or(last_active))
+            .num_minutes();
         if elapsed_mins < timeout_mins {
             continue;
         }
-        let escalate_human = goal.last_stall_alert_at.is_some();
+        let escalate_human = prior.is_some();
         let payload = json!({
             "title": format!("目标已停滞 {} 分钟（阈值 {} 分钟）", elapsed_mins, timeout_mins),
             "stalledMinutes": elapsed_mins,
@@ -382,7 +438,9 @@ pub fn start_scheduler(
     sink: Arc<dyn EventSink>,
 ) {
     tauri::async_runtime::spawn(async move {
+        let mut full_patrol = Instant::now();
         loop {
+            let goals_only = Instant::now() < full_patrol;
             let (enabled, interval_seconds, max_concurrency, cli_tools, ordered_cli_tools) = {
                 match cfg.read() {
                     Ok(bundle) => {
@@ -415,7 +473,7 @@ pub fn start_scheduler(
                     Ok(conn) => db::list_due_triggers(&conn, &now_str).unwrap_or_default(),
                     Err(_) => Vec::new(),
                 };
-                if !due_triggers.is_empty() {
+                if !goals_only && !due_triggers.is_empty() {
                     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                     let mut fired = 0usize;
                     if let Ok(conn) = db.lock() {
@@ -547,7 +605,36 @@ pub fn start_scheduler(
                     }
                 }
 
-                // 1.55 长期目标停滞看门狗：检测 active + executing 且无运行中/排队任务超时的目标，写入 goal_stalled 事件
+                let targets = db
+                    .lock()
+                    .ok()
+                    .and_then(|c| db::list_active_executing_goals(&c).ok())
+                    .unwrap_or_default();
+                for goal in targets {
+                    let changes = db
+                        .lock()
+                        .map_err(|_| "数据库不可用".to_string())
+                        .and_then(|c| {
+                            let n = crate::goal_engine::evidence::due(
+                                &c,
+                                &goal,
+                                chrono::Local::now().date_naive(),
+                            )?;
+                            crate::goal_engine::planner::reconcile(&c, &goal).map(|more| n + more)
+                        });
+                    match changes {
+                        Ok(n) if n > 0 => {
+                            let _ = app
+                                .emit("tasks-changed", json!({"reason":"goal-planned","count":n}));
+                        }
+                        Err(e) => append_patrol_log(
+                            &cfg,
+                            &format!("[scheduler] 目标 {} 排程失败 {e}", goal.id),
+                        ),
+                        _ => {}
+                    }
+                }
+                // 1.55 逐工作线检查长期待办、运行和待审任务
                 let stalled_goals = match db.lock() {
                     Ok(conn) => detect_stalled_executing_goals(&conn, &chrono::Utc::now()),
                     Err(_) => Vec::new(),
@@ -605,14 +692,14 @@ pub fn start_scheduler(
 
                 // 2. 扫描待办队列并按优先级派发
                 let pending = match db.lock() {
-                    Ok(conn) => db::pending_tasks(&conn, 100).unwrap_or_default(),
+                    Ok(conn) => db::auto_pending(&conn).unwrap_or_default(),
                     Err(_) => Vec::new(),
                 };
                 let scanned = pending.len();
                 let mut skipped: Vec<SchedulerSkip> = Vec::new();
                 let mut candidates: Vec<(db::Task, Option<String>)> = Vec::new();
                 for task in pending {
-                    if !task.auto_run {
+                    if !task.auto_run || (goals_only && task.goal_id.is_none()) {
                         continue;
                     }
                     // 校验前置依赖链：全部前置任务必须已 done，否则暂缓派发
@@ -776,96 +863,98 @@ pub fn start_scheduler(
                     }
                 }
 
-                // 3. 低频自动维护：每 6 小时自动运行零 Token 司南规则体检，每 24 小时自动执行记忆库合并治理
-                if let Ok(root) = cfg.read().map(|b| b.workspace_root.clone()) {
-                    let maint = db.lock().ok().and_then(|conn| {
-                        crate::advisor::run_scheduled_maintenance(&conn, &root, 6, 24).ok()
-                    });
-                    if let Some(outcome) = maint {
-                        if outcome.rule_scan_ran {
-                            append_patrol_log(
-                                &cfg,
-                                &format!(
-                                    "[scheduler] 自动规则体检完成：新增 {} 条司南建议",
-                                    outcome.insights_created
-                                ),
-                            );
-                            if outcome.insights_created > 0 {
-                                let _ = app.emit(
-                                    "insights-changed",
-                                    json!({
-                                        "reason": "scheduled-rule-scan",
-                                        "count": outcome.insights_created
-                                    }),
+                if !goals_only {
+                    // 3. 低频自动维护：每 6 小时自动运行零 Token 司南规则体检，每 24 小时自动执行记忆库合并治理
+                    if let Ok(root) = cfg.read().map(|b| b.workspace_root.clone()) {
+                        let maint = db.lock().ok().and_then(|conn| {
+                            crate::advisor::run_scheduled_maintenance(&conn, &root, 6, 24).ok()
+                        });
+                        if let Some(outcome) = maint {
+                            if outcome.rule_scan_ran {
+                                append_patrol_log(
+                                    &cfg,
+                                    &format!(
+                                        "[scheduler] 自动规则体检完成：新增 {} 条司南建议",
+                                        outcome.insights_created
+                                    ),
                                 );
-                                sink.notify(
+                                if outcome.insights_created > 0 {
+                                    let _ = app.emit(
+                                        "insights-changed",
+                                        json!({
+                                            "reason": "scheduled-rule-scan",
+                                            "count": outcome.insights_created
+                                        }),
+                                    );
+                                    sink.notify(
                                     "司南自动体检发现新建议",
                                     &format!(
                                         "新增 {} 条工作优化建议，可在司南主动简报或参谋面板一键处理",
                                         outcome.insights_created
                                     ),
                                 );
+                                }
                             }
-                        }
-                        if outcome.memory_consolidate_ran {
-                            append_patrol_log(
-                                &cfg,
-                                &format!(
+                            if outcome.memory_consolidate_ran {
+                                append_patrol_log(
+                                    &cfg,
+                                    &format!(
                                     "[scheduler] 自动记忆治理完成：合并冗余 {} 条，归档陈旧 {} 条",
                                     outcome.merged_memories, outcome.archived_memories
                                 ),
-                            );
-                            if outcome.merged_memories > 0 || outcome.archived_memories > 0 {
-                                let _ = app.emit(
-                                    "insights-changed",
-                                    json!({
-                                        "reason": "scheduled-memory-consolidate",
-                                        "merged": outcome.merged_memories,
-                                        "archived": outcome.archived_memories
-                                    }),
                                 );
+                                if outcome.merged_memories > 0 || outcome.archived_memories > 0 {
+                                    let _ = app.emit(
+                                        "insights-changed",
+                                        json!({
+                                            "reason": "scheduled-memory-consolidate",
+                                            "merged": outcome.merged_memories,
+                                            "archived": outcome.archived_memories
+                                        }),
+                                    );
+                                }
                             }
                         }
                     }
-                }
 
-                let next_run_at = (chrono::Local::now()
-                    + chrono::Duration::seconds(interval_seconds as i64))
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
-                if let Ok(mut guard) = status.lock() {
-                    // 只在有意义的状态变化时通知前端，避免每轮巡检无条件 emit
-                    let changed = !guard.enabled
-                        || guard.scanned != scanned
-                        || guard.dispatched != dispatched
-                        || guard.skipped != skipped;
-                    *guard = SchedulerStatus {
-                        enabled: true,
-                        last_patrol_at: Some(db::now_string()),
-                        scanned,
-                        dispatched,
-                        skipped: skipped.clone(),
-                        next_run_at: Some(next_run_at),
-                    };
-                    if changed {
-                        let _ = app.emit("scheduler-status", guard.clone());
+                    let next_run_at = (chrono::Local::now()
+                        + chrono::Duration::seconds(interval_seconds as i64))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                    if let Ok(mut guard) = status.lock() {
+                        // 只在有意义的状态变化时通知前端，避免每轮巡检无条件 emit
+                        let changed = !guard.enabled
+                            || guard.scanned != scanned
+                            || guard.dispatched != dispatched
+                            || guard.skipped != skipped;
+                        *guard = SchedulerStatus {
+                            enabled: true,
+                            last_patrol_at: Some(db::now_string()),
+                            scanned,
+                            dispatched,
+                            skipped: skipped.clone(),
+                            next_run_at: Some(next_run_at),
+                        };
+                        if changed {
+                            let _ = app.emit("scheduler-status", guard.clone());
+                        }
                     }
-                }
-                append_patrol_log(
-                    &cfg,
-                    &format!(
-                        "[scheduler] 巡检完成：待办 {scanned}，派发 {dispatched}，跳过 {}",
-                        skipped.len()
-                    ),
-                );
-                for skip in &skipped {
                     append_patrol_log(
                         &cfg,
                         &format!(
-                            "[scheduler] 跳过任务 {}（{}）：{}",
-                            skip.task_id, skip.title, skip.reason
+                            "[scheduler] 巡检完成：待办 {scanned}，派发 {dispatched}，跳过 {}",
+                            skipped.len()
                         ),
                     );
+                    for skip in &skipped {
+                        append_patrol_log(
+                            &cfg,
+                            &format!(
+                                "[scheduler] 跳过任务 {}（{}）：{}",
+                                skip.task_id, skip.title, skip.reason
+                            ),
+                        );
+                    }
                 }
             } else if let Ok(mut guard) = status.lock() {
                 let changed = guard.enabled || guard.last_patrol_at.is_none();
@@ -876,8 +965,18 @@ pub fn start_scheduler(
                 }
             }
 
-            let sleep_seconds = if enabled { interval_seconds } else { 5 };
-            tokio::time::sleep(Duration::from_secs(sleep_seconds)).await;
+            if !enabled || !goals_only {
+                full_patrol = Instant::now()
+                    + Duration::from_secs(if enabled { interval_seconds } else { 5 });
+            }
+            let wait = full_patrol.saturating_duration_since(Instant::now());
+            tokio::select! {
+                _=tokio::time::sleep(wait)=>{},
+                _=crate::goal_engine::WAKE.notified(),if enabled=>{
+                    // Combine bursts of upstream completions.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
         }
     });
 }
@@ -1105,6 +1204,23 @@ mod tests {
         {
             let conn = db_arc.lock().unwrap();
             db::set_task_status(&conn, &t2.id, "done", Some(100)).unwrap();
+            db::update_goal_planning_phase(&conn, &goal.id, "awaiting_approval").unwrap();
+        }
+        // 旧事件仍指向执行中目标。重新审批前不得执行新命令或标记阻塞。
+        assert_eq!(
+            advance_goal_milestones_for_goal(&db_arc, &cfg_arc, &goal).await,
+            0
+        );
+        {
+            let conn = db_arc.lock().unwrap();
+            assert_eq!(
+                db::get_goal_milestone(&conn, &m2_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "in_progress"
+            );
+            db::update_goal_planning_phase(&conn, &goal.id, "executing").unwrap();
         }
         let changed2 = advance_goal_milestones_for_goal(&db_arc, &cfg_arc, &goal).await;
         assert_eq!(changed2, 1);
@@ -1156,8 +1272,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn advance_goal_milestones_triggers_semantic_review_gate_when_reviewer_present() {
+    async fn review_fixture(
+        enabled: bool,
+    ) -> (tempfile::TempDir, Arc<Mutex<Connection>>, db::GoalMilestone) {
         let dir = tempfile::tempdir().unwrap();
         let conn = db::init(&dir.path().join("sched_review.db")).unwrap();
         let bundle = crate::config::load_config(dir.path()).unwrap();
@@ -1179,7 +1296,7 @@ mod tests {
                 default_verify_cmd: None,
                 permission_level: None,
                 allowed_mcp_tools: None,
-                enabled: Some(true),
+                enabled: Some(enabled),
             },
         )
         .unwrap();
@@ -1240,6 +1357,33 @@ mod tests {
 
         let conn = db_arc.lock().unwrap();
         let updated = db::get_goal_milestone(&conn, &m1_id).unwrap().unwrap();
+        drop(conn);
+        (dir, db_arc, updated)
+    }
+
+    #[tokio::test]
+    async fn l4_no_reviewer_never_passes() {
+        let (_dir, _db, ms) = review_fixture(false).await;
+        assert_eq!(ms.status, "blocked");
+        assert!(ms.review_task_id.is_none());
+    }
+    #[tokio::test]
+    async fn l4_review_route_and_protocol() {
+        let (dir, db_arc, updated) = review_fixture(true).await;
+        let goal = db::get_goal(&db_arc.lock().unwrap(), &updated.goal_id)
+            .unwrap()
+            .unwrap();
+        let conn = db_arc.lock().unwrap();
+        let task = db::get_task(&conn, updated.review_task_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.work_dir.as_deref(), dir.path().to_str());
+        assert_eq!(task.assigned_tool.as_deref(), Some("claude"));
+        assert_eq!(task.tags, vec!["milestone-review"]);
+        assert!(task.context_doc_ids.is_empty());
+        for arg in ["decision", "summary", "baseline_paths", "review_task_id"] {
+            assert!(task.description.contains(arg));
+        }
         assert_eq!(updated.status, "verifying");
         assert!(updated.review_task_id.is_some());
         let events = db::list_unhandled_goal_events(&conn, Some(&goal.id), 10).unwrap();
@@ -1276,6 +1420,9 @@ mod tests {
 
         // 模拟 45 分钟后无活跃任务 -> 首次触发 goal_stalled (escalateHuman = false)
         let t1 = chrono::Utc::now() + chrono::Duration::minutes(45);
+        let mut stuck = db::Task::new("未派发".into(), String::new(), None, false, vec![]);
+        stuck.goal_id = Some(goal.id.clone());
+        db::insert_task(&conn, &stuck).unwrap();
         let first = detect_stalled_executing_goals(&conn, &t1);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].0, goal.id);

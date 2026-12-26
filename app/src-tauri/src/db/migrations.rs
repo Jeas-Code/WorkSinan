@@ -35,10 +35,34 @@ const MIGRATIONS: &[Migration] = &[
     (24, migrate_fact_governance),
     (25, migrate_goal_milestones_and_events),
     (26, migrate_goal_quality_loop),
+    (27, |c| {
+        c.execute_batch(include_str!("../goal_engine/v27.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (28, |c| {
+        c.execute_batch(include_str!("../goal_engine/v28.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (29, |c| {
+        c.execute_batch(include_str!("../goal_engine/v29.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (30, |c| {
+        c.execute_batch(include_str!("../goal_engine/v30.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (31, |c| {
+        c.execute_batch(include_str!("../goal_engine/v31.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (32, |c| {
+        c.execute_batch(include_str!("../goal_engine/v32.sql"))
+            .map_err(|e| e.to_string())
+    }),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 26;
+pub const LATEST_VERSION: i64 = 32;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -46,21 +70,23 @@ fn user_version(conn: &Connection) -> Result<i64, String> {
 }
 
 /// 迁移前把数据库复制到 data/ 下的 .bak-时间戳 文件，只保留最近 3 份
-fn backup_before_migration(path: &Path) -> Result<PathBuf, String> {
+fn backup_before_migration(source: &Connection, path: &Path) -> Result<PathBuf, String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "work_assistant.db".to_string());
-    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamp = Local::now().format("%Y%m%d-%H%M%S-%f").to_string();
     let backup = parent.join(format!("{file_name}.bak-{stamp}"));
-    fs::copy(path, &backup).map_err(|e| {
-        format!(
-            "迁移前备份数据库失败（{} -> {}）: {e}，已中止迁移以避免数据损坏",
-            path.display(),
-            backup.display()
-        )
-    })?;
+    source
+        .backup(rusqlite::DatabaseName::Main, &backup, None)
+        .map_err(|e| {
+            format!(
+                "迁移前备份数据库失败（{} -> {}）: {e}，已中止迁移以避免数据损坏",
+                path.display(),
+                backup.display()
+            )
+        })?;
 
     let prefix = format!("{file_name}.bak-");
     let mut backups: Vec<PathBuf> = fs::read_dir(parent)
@@ -89,12 +115,15 @@ pub fn init(path: &Path) -> Result<Connection, String> {
     // 只有已有数据且版本落后时才备份，首次建库无需备份
     if path.exists() && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
         let probe = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
-        let version = user_version(&probe).unwrap_or(0);
-        // 先落盘 WAL，保证备份文件包含最新数据
-        let _ = probe.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        drop(probe);
+        let version = user_version(&probe)?;
+        if version > LATEST_VERSION {
+            return Err(format!(
+                "工作区数据库 v{version} 高于当前程序支持的 v{LATEST_VERSION}，请使用兼容版本"
+            ));
+        }
         if version < LATEST_VERSION {
-            backup_before_migration(path)?;
+            // 在线备份包含 WAL 中已提交的数据，不能仅复制主文件。
+            backup_before_migration(&probe, path)?;
         }
     }
 
@@ -1300,5 +1329,38 @@ mod fts_migration_tests {
         assert!(!ms.require_review);
         assert!(ms.review_task_id.is_none());
         assert!(ms.baseline_artifacts.is_empty());
+    }
+
+    #[test]
+    fn l4_t00_restores_committed_wal_and_rejects_future_schema() {
+        for version in [24, 25, 26] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pilot.db");
+            let source = Connection::open(&path).unwrap();
+            source
+                .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+            for (v, migrate) in &MIGRATIONS[..version] {
+                migrate(&source).unwrap();
+                source.pragma_update(None, "user_version", v).unwrap();
+            }
+            source.execute_batch("INSERT INTO tasks(id,title,status,attachments,created_at,updated_at) VALUES('a','before','todo','[]','t','t'); INSERT INTO tasks(id,title,status,depends_on,created_at,updated_at) VALUES('b','after','todo','[\"a\"]','t','t');").unwrap();
+            db::insert_run(&source, "a", "test", "cli", "fixture.log").unwrap();
+            let backup = backup_before_migration(&source, &path).unwrap();
+            let restore = dir.path().join("restored.db");
+            std::fs::copy(backup, &restore).unwrap();
+            let restored = init(&restore).unwrap();
+            assert_eq!(
+                db::get_task(&restored, "b").unwrap().unwrap().depends_on,
+                vec!["a"]
+            );
+            assert_eq!(db::list_task_runs(&restored, "a").unwrap().len(), 1);
+            assert_eq!(user_version(&restored).unwrap(), LATEST_VERSION);
+            restored
+                .pragma_update(None, "user_version", LATEST_VERSION + 1)
+                .unwrap();
+            drop(restored);
+            assert!(init(&restore).is_err());
+        }
     }
 }

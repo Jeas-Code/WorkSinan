@@ -357,6 +357,9 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
     }
     let status = normalize_status(input.status.as_deref())?;
     let planning_phase = normalize_planning_phase(input.planning_phase.as_deref())?;
+    if status == "completed" || planning_phase == "completed" {
+        return Err("新目标不能直接标记为完成".into());
+    }
     let schedule_kind = input
         .schedule_kind
         .as_deref()
@@ -477,6 +480,9 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
             .as_deref()
             .or(Some(&existing.planning_phase)),
     )?;
+    if status == "completed" || planning_phase == "completed" {
+        return Err("请通过整体验收完成目标".into());
+    }
     let schedule_kind = input
         .schedule_kind
         .as_deref()
@@ -554,6 +560,15 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
 }
 
 pub fn delete_goal(conn: &Connection, id: &str) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if super::all_goal_tasks(conn, id)?
+        .iter()
+        .any(|t| t.status == "running")
+    {
+        return Err("请先等待在途任务结束".into());
+    }
+    conn.execute("UPDATE tasks SET auto_run=0 WHERE goal_id=?1", [id])
+        .map_err(|e| e.to_string())?;
     conn.execute(
         "UPDATE tasks SET goal_id=NULL, milestone_id=NULL WHERE goal_id=?1",
         params![id],
@@ -565,13 +580,13 @@ pub fn delete_goal(conn: &Connection, id: &str) -> Result<(), String> {
         .map_err(|e| format!("删除目标事件失败: {e}"))?;
     conn.execute("DELETE FROM goals WHERE id=?1", params![id])
         .map_err(|e| format!("删除长期目标失败: {e}"))?;
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// 查找已启用（active）且到期的长期目标心跳
 pub fn list_due_goals(conn: &Connection, now: &str) -> Result<Vec<Goal>, String> {
     let sql = format!(
-        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND next_heartbeat_at IS NOT NULL AND next_heartbeat_at <= ?1 ORDER BY next_heartbeat_at ASC"
+        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND NOT EXISTS (SELECT 1 FROM goal_custody WHERE goal_id=goals.id AND state<>'local') AND next_heartbeat_at IS NOT NULL AND next_heartbeat_at <= ?1 ORDER BY next_heartbeat_at ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -619,6 +634,9 @@ pub fn update_goal_planning_phase(
     planning_phase: &str,
 ) -> Result<(), String> {
     let phase = normalize_planning_phase(Some(planning_phase))?;
+    if phase == "completed" {
+        return Err("请通过整体验收完成目标".into());
+    }
     conn.execute(
         "UPDATE goals SET planning_phase=?1, updated_at=?2 WHERE id=?3",
         params![phase, now_string(), id],
@@ -629,36 +647,10 @@ pub fn update_goal_planning_phase(
 
 /// 消耗 1 次当日自主协作预算；若今日预算已满则返回 `Ok(false)`。
 pub fn consume_goal_turn_budget(conn: &Connection, id: &str, today: &str) -> Result<bool, String> {
-    let row: Option<(i64, i64, String)> = conn
-        .query_row(
-            "SELECT daily_turn_budget, turns_used_today, COALESCE(turns_date,'') FROM goals WHERE id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((budget, used, date)) = row else {
-        return Ok(false);
-    };
-    let same_day = date == today;
-    let effective_used = if same_day { used } else { 0 };
-    if effective_used >= budget.max(1) {
-        return Ok(false);
-    }
-    if same_day {
-        conn.execute(
-            "UPDATE goals SET turns_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
-            params![effective_used + 1, today, now_string(), id],
-        )
-        .map_err(|e| format!("更新目标每日协作预算失败: {e}"))?;
-    } else {
-        conn.execute(
-            "UPDATE goals SET turns_used_today=?1, tokens_used_today=0, turns_date=?2, updated_at=?3 WHERE id=?4",
-            params![effective_used + 1, today, now_string(), id],
-        )
-        .map_err(|e| format!("重置并更新目标每日协作预算失败: {e}"))?;
-    }
-    Ok(true)
+    conn.execute("UPDATE goals SET turns_used_today=CASE WHEN turns_date=?1 THEN turns_used_today+1 ELSE 1 END,
+        tokens_used_today=CASE WHEN turns_date=?1 THEN tokens_used_today ELSE 0 END,turns_date=?1
+        WHERE id=?2 AND status='active' AND (turns_date<>?1 OR turns_used_today<daily_turn_budget)",params![today,id])
+        .map(|changed|changed==1).map_err(|e|e.to_string())
 }
 
 /// 累计当日 Token 消耗；返回更新后的今日总消耗，若 `daily_token_budget > 0` 且超限则一并告知。
@@ -748,6 +740,9 @@ pub fn upsert_goal_milestones(
         }
         let seq = item.seq.unwrap_or((idx + 1) as i64).max(1);
         let status = normalize_milestone_status(item.status.as_deref())?;
+        if matches!(status.as_str(), "completed" | "verifying") {
+            return Err("请通过里程碑验收流程变更状态".into());
+        }
         let verify_cmd = item
             .verify_cmd
             .as_deref()
@@ -903,6 +898,16 @@ pub fn delete_goal_milestone(conn: &Connection, id: &str) -> Result<(), String> 
     if mid.is_empty() {
         return Err("缺少 milestone_id".to_string());
     }
+    if conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE milestone_id=?1)",
+            [mid],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        return Err("里程碑已有任务，不能直接删除".into());
+    }
     conn.execute(
         "UPDATE tasks SET milestone_id = NULL WHERE milestone_id = ?1",
         params![mid],
@@ -973,7 +978,7 @@ pub fn list_unhandled_goal_events(
     match goal_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(gid) => {
             let sql = format!(
-                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 AND handled = 0 ORDER BY created_at ASC LIMIT ?2"
+                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 AND handled = 0 AND (lease_until IS NULL OR lease_until<=datetime('now','localtime')) ORDER BY created_at ASC LIMIT ?2"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
@@ -984,7 +989,7 @@ pub fn list_unhandled_goal_events(
         }
         None => {
             let sql = format!(
-                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE handled = 0 ORDER BY created_at ASC LIMIT ?1"
+                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE handled = 0 AND (lease_until IS NULL OR lease_until<=datetime('now','localtime')) ORDER BY created_at ASC LIMIT ?1"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
@@ -1043,7 +1048,7 @@ pub fn list_recent_goal_events(
 pub fn list_goals_with_pending_events(conn: &Connection) -> Result<Vec<Goal>, String> {
     let today = today_date_string();
     let sql = format!(
-        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND id IN (SELECT DISTINCT goal_id FROM goal_events WHERE handled = 0) ORDER BY updated_at ASC"
+        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND NOT EXISTS (SELECT 1 FROM goal_custody WHERE goal_id=goals.id AND state<>'local') AND id IN (SELECT DISTINCT goal_id FROM goal_events WHERE handled = 0) ORDER BY updated_at ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -1147,6 +1152,18 @@ pub fn set_goal_final_report_path(
 }
 
 pub fn complete_goal_verification_db(conn: &Connection, id: &str) -> Result<Goal, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    crate::goal_engine::check_final(conn, id)?;
+    conn.execute(
+        "INSERT INTO goal_verdicts VALUES(?1,?2,?3,?4)",
+        params![
+            id,
+            crate::goal_engine::policy::revision(conn, id)?,
+            crate::goal_engine::board(conn, id)?.to_string(),
+            now_string()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     let existing = get_goal(conn, id)?.ok_or_else(|| format!("长期目标不存在: {id}"))?;
     let now = now_string();
     conn.execute(
@@ -1162,14 +1179,15 @@ pub fn complete_goal_verification_db(conn: &Connection, id: &str) -> Result<Goal
         &serde_json::json!({ "title": existing.title, "finalReportPath": existing.final_report_path })
             .to_string(),
     );
+    tx.commit().map_err(|e| e.to_string())?;
     get_goal(conn, id)?.ok_or_else(|| "读取已完成长期目标失败".to_string())
 }
 
-/// 列出所有处于活跃执行态且启用了停滞检测的长期目标
+/// 本机负责的执行中目标。停滞告警开关不影响派工和按日建单。
 pub fn list_active_executing_goals(conn: &Connection) -> Result<Vec<Goal>, String> {
     let today = today_date_string();
     let sql = format!(
-        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND planning_phase = 'executing' AND COALESCE(stall_timeout_minutes, 30) > 0 ORDER BY updated_at ASC"
+        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND NOT EXISTS (SELECT 1 FROM goal_custody WHERE goal_id=goals.id AND state<>'local') AND planning_phase = 'executing' ORDER BY updated_at ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt

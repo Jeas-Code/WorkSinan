@@ -90,15 +90,15 @@ pub use runs::{
     reset_interrupted_tasks, set_run_pid, ExternalRun,
 };
 pub use tasks::{
-    answer_task_clarification, apply_review, claim_task_for_mcp, create_tag, delete_tag,
-    delete_task, detect_dependency_cycle, escalate_task_rework_limit, get_task,
-    increment_task_retry, insert_task, list_tags, list_tasks_by_goal, list_tasks_for_export,
-    normalize_depends_on, normalize_tag, normalize_tags, pending_tasks, requeue_task_for_rework,
-    search_tasks, set_task_attachments, set_task_clarification_question, set_task_dispatch,
-    set_task_output_dir, set_task_progress, set_task_review_note, set_task_status,
-    task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage,
-    WorkDirCount, DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX,
-    WORK_DIR_UNASSIGNED,
+    all_goal_tasks, answer_task_clarification, apply_review, auto_pending, claim_task_for_mcp,
+    create_tag, delete_tag, delete_task, detect_dependency_cycle, escalate_task_rework_limit,
+    get_task, increment_task_retry, insert_task, list_tags, list_tasks_by_goal,
+    list_tasks_for_export, normalize_depends_on, normalize_tag, normalize_tags, pending_tasks,
+    requeue_task_for_rework, search_tasks, set_task_attachments, set_task_clarification_question,
+    set_task_dispatch, set_task_output_dir, set_task_progress, set_task_review_note,
+    set_task_status, task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo,
+    TaskPage, WorkDirCount, DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP, TAG_MAX_LEN, TASK_PAGE_MAX,
+    TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
 };
 pub use triggers::{
     compute_next_run, delete_trigger, get_trigger, insert_trigger, list_due_triggers,

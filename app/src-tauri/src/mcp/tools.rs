@@ -337,6 +337,36 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
         },
+        "submit_goal_evidence" | "record_metric_observation" | "request_goal_decision" => {
+            let result = (|| -> Result<Value, String> {
+                let root = state
+                    .cfg
+                    .read()
+                    .map_err(|_| "配置不可用")?
+                    .workspace_root
+                    .clone();
+                let c = state.db.lock().map_err(|_| "数据库不可用")?;
+                if name == "request_goal_decision" {
+                    let key = crate::goal_engine::policy::decision(
+                        &c,
+                        arguments["goal_id"].as_str().ok_or("缺少目标")?,
+                        arguments["reason"].as_str().ok_or("缺少理由")?,
+                    )?;
+                    Ok(json!({"decisionId":key}))
+                } else {
+                    crate::goal_engine::evidence::submit(
+                        &c,
+                        &root,
+                        arguments,
+                        name == "record_metric_observation",
+                    )
+                }
+            })();
+            match result {
+                Ok(v) => tool_text(v.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
         "get_goal_board" => match get_goal_board_impl(state, arguments) {
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
@@ -468,8 +498,21 @@ fn claim_task_impl(state: &Arc<McpShared>, root: &Path, task_id: &str) -> Result
         return Err(format!("任务状态为 {}，无法领取", task.status));
     }
 
+    crate::goal_engine::policy::admission(&conn, &task)?;
     // 顺序很重要：先用条件更新抢占任务，抢到了才落盘上下文文件。
     // 反过来的话，并发下抢输的客户端会把 AGENTS.md 重写进赢家正在使用的同一产物目录。
+    if task.goal_id.is_some()
+        && (task.tags.iter().any(|s| s == "milestone-review")
+            || task
+                .milestone_id
+                .as_deref()
+                .map(|mid| db::get_goal_milestone(&conn, mid))
+                .transpose()?
+                .flatten()
+                .is_some_and(|m| m.review_task_id.as_ref() == Some(&task.id)))
+    {
+        return Err("独立审核任务须由指派员工执行，不能由通用客户端代领".into());
+    }
     let expected_dir = runner::output_dir_for(root, &task.id);
     let changed = db::claim_task_for_mcp(&conn, &task.id, &expected_dir.to_string_lossy())?;
     if changed == 0 {
@@ -858,7 +901,76 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
             }
         }
     }
+    if let Some(id) = task.goal_id.as_deref() {
+        let g = crate::goal_engine::policy::active(&conn, id)?;
+        if task.verify_cmd.is_some() {
+            return Err("请通过审批计划设置阶段验收命令".into());
+        }
+        if task.tags.iter().any(|t| t == "milestone-review") {
+            return Err("保留的审核任务标签".into());
+        }
+        if task.employee_id.is_none() {
+            task.employee_id = Some(g.owner_employee_id)
+        }
+        if task.work_dir.is_none() {
+            task.work_dir = g.work_dir
+        }
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if let Some(id) = &task.goal_id {
+        use rusqlite::OptionalExtension;
+        let payload = json!([
+            task.milestone_id,
+            task.title,
+            task.description,
+            task.employee_id,
+            task.work_dir,
+            task.assigned_tool,
+            task.priority,
+            task.auto_run,
+            task.auto_approve,
+            task.depends_on,
+            task.max_retries,
+            task.max_reworks,
+            task.tags,
+            task.source_group_id,
+            task.source_message_id
+        ])
+        .to_string();
+        let key = arguments["request_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&payload);
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT payload,task_id FROM goal_actions WHERE goal_id=?1 AND request_id=?2",
+                [id, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((old, tid)) = existing {
+            if old != payload {
+                return Err("该目标的请求编号已用于不同任务".into());
+            }
+            let item =
+                db::get_task(&conn, &tid)?.ok_or("该请求对应的任务已删除，请核实后使用新编号")?;
+            return Ok(
+                json!({"taskId":tid,"title":item.title,"status":item.status,"goalId":id,"milestoneId":item.milestone_id,"duplicate":true}),
+            );
+        }
+        conn.execute(
+            "INSERT INTO goal_actions VALUES(?1,?2,?3,?4)",
+            rusqlite::params![id, key, payload, task.id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     db::insert_task(&conn, &task)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if task.goal_id.is_some() && task.auto_run {
+        crate::goal_engine::WAKE.notify_one()
+    }
     drop(conn);
 
     state
@@ -2275,10 +2387,10 @@ fn get_goal_board_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
             .into_iter()
             .filter(|g| g.status == "active")
             .collect();
-        active
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("群组 {grp} 下没有活跃的长期目标"))?
+        if active.len() != 1 {
+            return Err("群内没有唯一活跃目标，请明确传入 goal_id".into());
+        }
+        active.into_iter().next().ok_or("未找到目标")?
     } else {
         let active: Vec<db::Goal> = db::list_goals(&conn, None)?
             .into_iter()
@@ -2349,6 +2461,7 @@ fn get_goal_board_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
             "done": done_cnt,
             "failed": failed_cnt
         },
+        "oversight":crate::goal_engine::board(&conn,&goal.id)?,
         "pendingEvents": pending_events
     }))
 }
@@ -2455,12 +2568,37 @@ fn upsert_goal_milestones_impl(state: &Arc<McpShared>, arguments: &Value) -> Res
 
     let (goal, milestones) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let ms = db::upsert_goal_milestones(&conn, goal_id, &inputs)?;
-        if let Some(phase) = planning_phase {
-            db::update_goal_planning_phase(&conn, goal_id, phase)?;
+        let current = crate::goal_engine::policy::active(&conn, goal_id)?;
+        if planning_phase.is_some_and(|p| !matches!(p, "planning" | "awaiting_approval")) {
+            return Err("请由用户批准计划，不能通过工具跳过审批".into());
         }
-        let g =
-            db::get_goal(&conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
+        if current.planning_phase == "awaiting_approval" {
+            return Err("请先退回待审批计划".into());
+        }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let ms = if let Some(reason) = arguments["revision_reason"].as_str() {
+            if planning_phase.is_some() {
+                return Err("授权内调序不允许变更阶段状态".into());
+            }
+            crate::goal_engine::planner::adjust_pending(&tx, &current, &inputs, reason)?
+        } else {
+            if db::get_chat_group(&conn, &current.group_id)?.is_some() {
+                crate::goal_engine::planner::staff(&conn, &current, &mut inputs)?;
+            }
+            let ms = db::upsert_goal_milestones(&conn, goal_id, &inputs)?;
+            crate::goal_engine::planner::snapshot(&conn, goal_id, "负责人提交计划")?;
+            if matches!(current.planning_phase.as_str(), "executing" | "verifying")
+                && planning_phase.is_none()
+            {
+                db::update_goal_planning_phase(&conn, goal_id, "awaiting_approval")?;
+            }
+            if let Some(phase) = planning_phase {
+                db::update_goal_planning_phase(&conn, goal_id, phase)?;
+            }
+            ms
+        };
+        let g = db::get_goal(&conn, goal_id)?.ok_or("目标不存在")?;
+        tx.commit().map_err(|e| e.to_string())?;
         (g, ms)
     };
 
@@ -2523,17 +2661,62 @@ fn resolve_milestone_review_impl(
         .unwrap_or_default();
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    let reviewer = resolve_reviewer_employee(&conn, arguments)?;
-    if !is_reviewer_employee(&reviewer) {
-        return Err(format!(
-            "数字员工 {}（@{}）不具备里程碑审查员权限",
-            reviewer.name, reviewer.handle
-        ));
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let reviewer = authorize_reviewer_action(&conn, arguments, "resolve_milestone_review")?;
+    let ms = db::get_goal_milestone(&conn, milestone_id)?.ok_or("里程碑不存在")?;
+    let rid = arguments["review_task_id"]
+        .as_str()
+        .ok_or("缺少 review_task_id")?;
+    let ticket = arguments["review_ticket"]
+        .as_str()
+        .ok_or("缺少 review_ticket")?;
+    if ms.status != "verifying" || ms.review_task_id.as_deref() != Some(rid) {
+        return Err("审核任务已过期或已裁决".into());
     }
-    let ms = db::get_goal_milestone(&conn, milestone_id)?
-        .ok_or_else(|| format!("未找到目标里程碑: {milestone_id}"))?;
-
-    if decision == "approve" {
+    let review = db::get_task(&conn, rid)?.ok_or("审核任务不存在")?;
+    if review.status != "running"
+        || review.employee_id.as_ref() != Some(&reviewer.id)
+        || review.milestone_id.as_deref() != Some(milestone_id)
+        || !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM goal_review_sessions WHERE task_id=?1 AND ticket=?2)",
+                [rid, ticket],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+    {
+        return Err("审核岗位、运行状态或本次审核凭据不符".into());
+    }
+    crate::goal_engine::policy::admission(&conn, &review)?;
+    let bound: Vec<_> = db::all_goal_tasks(&conn, &ms.goal_id)?
+        .into_iter()
+        .filter(|t| {
+            t.milestone_id.as_deref() == Some(milestone_id)
+                && !t.tags.iter().any(|tag| tag == "milestone-review")
+        })
+        .collect();
+    if bound.is_empty()
+        || bound
+            .iter()
+            .any(|t| t.status != "done" || t.employee_id.as_ref() == Some(&reviewer.id))
+    {
+        return Err("必须由独立审核员验收全部已交付任务".into());
+    }
+    for path in &explicit_paths {
+        let file = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+        if !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() > 0)
+            || !bound.iter().any(|t| {
+                crate::runner::output_dir_for(workspace_root, &t.id)
+                    .canonicalize()
+                    .is_ok_and(|d| file.starts_with(d))
+            })
+        {
+            return Err("基线必须来自当前阶段交付任务的非空文件".into());
+        }
+    }
+    conn.execute("DELETE FROM goal_review_sessions WHERE task_id=?1", [rid])
+        .map_err(|e| e.to_string())?;
+    let result = if decision == "approve" {
         let mut updated = db::update_goal_milestone_status(&conn, &ms.id, "completed", None)?;
         let baselines = if !explicit_paths.is_empty() {
             explicit_paths
@@ -2578,10 +2761,14 @@ fn resolve_milestone_review_impl(
         } else {
             updated.baseline_artifacts.clone()
         };
+        if baselines.is_empty() {
+            return Err("缺少可复核的交付文件".into());
+        }
+        crate::goal_engine::evidence::seal(&conn, &ms.id, &baselines)?;
         if !baselines.is_empty() {
             updated = db::set_goal_milestone_baselines(&conn, &ms.id, &baselines)?;
         }
-        let _ = db::record_goal_event(
+        db::record_goal_event(
             &conn,
             &ms.goal_id,
             "milestone_verified",
@@ -2595,43 +2782,63 @@ fn resolve_milestone_review_impl(
                 "baselineCount": updated.baseline_artifacts.len(),
             })
             .to_string(),
-        );
+        )?;
 
         // 激活下一待办里程碑；若全部完成则切入 verifying 并自动汇编终版交付报告
         let all_ms = db::list_goal_milestones(&conn, &ms.goal_id).unwrap_or_default();
         let mut next_milestone_id: Option<String> = None;
         if all_ms.iter().all(|x| x.status == "completed") {
-            let _ = db::update_goal_planning_phase(&conn, &ms.goal_id, "verifying");
+            db::update_goal_planning_phase(&conn, &ms.goal_id, "verifying")?;
             let _ = crate::commands::goals::compile_goal_final_report_inner(
                 &conn,
                 workspace_root,
                 &ms.goal_id,
             );
-            let _ = db::record_goal_event(
+            db::record_goal_event(
                 &conn,
                 &ms.goal_id,
                 "all_milestones_completed",
                 None,
                 &json!({ "milestoneCount": all_ms.len() }).to_string(),
-            );
-        } else if let Some(next_ms) = all_ms.iter().find(|x| x.status == "pending") {
+            )?;
+        } else if let Some(next_ms) = all_ms
+            .iter()
+            .find(|x| x.status != "completed")
+            .filter(|x| x.status == "pending")
+        {
             let _ = db::update_goal_milestone_status(&conn, &next_ms.id, "in_progress", None);
             next_milestone_id = Some(next_ms.id.clone());
         }
 
         let goal = db::get_goal(&conn, &ms.goal_id)?;
-        Ok(json!({
+        json!({
             "decision": "approve",
             "reviewer": reviewer.name,
             "milestone": updated,
             "nextMilestoneId": next_milestone_id,
             "goalPhase": goal.as_ref().map(|g| g.planning_phase.as_str()),
-        }))
+        })
     } else {
         let reason = blocked_reason_arg.unwrap_or(summary);
-        let updated = db::update_goal_milestone_status(&conn, &ms.id, "blocked", Some(reason))?;
-        let _ = db::set_goal_milestone_review_task(&conn, &ms.id, None);
-        let _ = db::record_goal_event(
+        let retry = bound
+            .iter()
+            .all(|t| t.auto_run && t.rework_count < t.max_reworks);
+        let updated = if retry {
+            for t in &bound {
+                db::requeue_task_for_rework(&conn, &t.id, reason, true)?;
+            }
+            db::set_goal_milestone_baselines(&conn, &ms.id, &[])?;
+            db::update_goal_milestone_status(&conn, &ms.id, "in_progress", None)?
+        } else {
+            crate::goal_engine::policy::decision(
+                &conn,
+                &ms.goal_id,
+                &format!("{} 不能继续自动返工：{reason}", ms.title),
+            )?;
+            db::update_goal_milestone_status(&conn, &ms.id, "blocked", Some(reason))?
+        };
+        db::set_goal_milestone_review_task(&conn, &ms.id, None)?;
+        db::record_goal_event(
             &conn,
             &ms.goal_id,
             "milestone_verify_failed",
@@ -2644,13 +2851,15 @@ fn resolve_milestone_review_impl(
                 "reason": reason.chars().take(400).collect::<String>(),
             })
             .to_string(),
-        );
-        Ok(json!({
+        )?;
+        json!({
             "decision": "reject",
             "reviewer": reviewer.name,
             "milestone": updated,
-        }))
-    }
+        })
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 fn compile_goal_report_impl(
@@ -2680,6 +2889,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, RwLock};
 
+    mod l4;
     struct NullSink;
 
     impl EventSink for NullSink {
@@ -3997,11 +4207,12 @@ mod tests {
             .unwrap()
         };
 
+        assert!(upsert_goal_milestones_impl(&state,&json!({"goal_id":goal.id,"planning_phase":"executing","milestones":[{"title":"不允许越过审批"}]})).is_err());
         let upserted = upsert_goal_milestones_impl(
             &state,
             &json!({
                 "goal_id": goal.id,
-                "planning_phase": "executing",
+                "planning_phase": "awaiting_approval",
                 "milestones": [
                     {
                         "seq": 1,
@@ -4020,7 +4231,7 @@ mod tests {
         )
         .expect("批量写入里程碑应成功");
         assert_eq!(upserted["total"], 2);
-        assert_eq!(upserted["goal"]["planningPhase"], "executing");
+        assert_eq!(upserted["goal"]["planningPhase"], "awaiting_approval");
         let m1_id = upserted["milestones"][0]["id"]
             .as_str()
             .unwrap()

@@ -1129,6 +1129,19 @@ pub fn prepare_context_with_options(
             }
         }
     }
+    if let Some(mid) = task.milestone_id.as_deref() {
+        if db::get_goal_milestone(conn, mid)?
+            .is_some_and(|m| m.review_task_id.as_deref() == Some(&task.id))
+        {
+            let ticket = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT OR REPLACE INTO goal_review_sessions(task_id,ticket) VALUES(?1,?2)",
+                rusqlite::params![task.id, ticket],
+            )
+            .map_err(|e| e.to_string())?;
+            context.push_str(&format!("\n本轮审核凭据仅用于 resolve_milestone_review 的 review_ticket 字段。不得写入报告或聊天。review_ticket={ticket}\n"));
+        }
+    }
     let context_path = out_dir.join(context_file);
     fs::write(&context_path, context).map_err(|e| format!("写入上下文文件失败: {e}"))?;
     Ok((out_dir, context_path))

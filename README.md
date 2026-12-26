@@ -4,6 +4,8 @@
 
 # WorkSinan · 司南
 
+当前源码版本 **v0.4.3** · [已发布的安装包](https://github.com/Jeas-Code/WorkSinan/releases)
+
 > 本地优先的 AI 工作指南针：把知识沉淀、会议待办、AI 工具调度与产物管理收拢到同一个桌面工作区。
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
@@ -45,9 +47,21 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **云端大模型直跑与桌面应用自动化**：配置云端 OpenAI 兼容模型后，任务工作台与主动巡检可直接选择 `cloud_llm` 后台直跑模式（复用数字员工权限边界、进程内 MCP 工具调用与多模态图片附件，直接生成 `RESULT.md`，并精确记录每轮输入/输出 Token 至额度流水）；在「系统设置」可为每个桌面 AI 应用独立配置唤起后自动粘贴（`auto_paste`，默认延迟 1800ms）、自动发送（`auto_submit`）与 MCP 精简领取口令（`mcp_short_prompt`）。
 - **图片与扫描件 OCR 识字**：导入图片/扫描件 PDF 时若本机已安装 `tesseract`（及可选 `pdftoppm`）会自动离线提取中英文文字进入 FTS5 索引；知识库与会议编辑器也支持一键「OCR 识字」（本地优先，云端视觉模型兜底）。
 - **外部 IM 双向触达、内网穿透与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知（飞书配置公网回调后自动升级为带审批按钮的交互卡片），并通过 `/webhook/im/feishu`、`/webhook/im/dingtalk`、`/webhook/im/wecom` 及 `POST /webhook/task/reply` 接收手机端远程审批、回复澄清与文本指令；内置本机 `cloudflared`（一键启停 Cloudflare Quick Tunnel）与 `tailscale` 探测辅助打通公网回调；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。开启公网回调后，同端口 MCP 请求必须携带 Webhook Token，避免临时公网地址成为未鉴权的任务执行入口。
-- **本地 MCP Server、原生联网检索与外部 MCP Hub**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **31 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、长期目标结构化看板/里程碑两阶段验收/最终交付报告汇编（`get_goal_board` / `upsert_goal_milestones` / `resolve_milestone_review` / `compile_goal_report`）、L1/L2 业务事实治理与冲突工单（`submit_fact_candidate` / `list_canonical_facts` / `list_conflict_tickets` / `resolve_conflict_ticket`，支持按 `goal_id` 跨阶段隔离与统一口径）、原生联网检索与网页抓取（`web_search` / `fetch_webpage`，内置 SSRF 拦截）、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、审查员权限控制打回返工与最大返工护栏、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换，并支持挂载外部 `http` / `stdio` MCP Server（自动以 `ext__<server>__<tool>` 命名空间聚合）；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **本地 MCP Server、原生联网检索与外部 MCP Hub**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **34 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、长期目标结构化看板/里程碑两阶段验收/最终交付报告汇编（`get_goal_board` / `upsert_goal_milestones` / `resolve_milestone_review` / `compile_goal_report`）、L1/L2 业务事实治理与冲突工单（`submit_fact_candidate` / `list_canonical_facts` / `list_conflict_tickets` / `resolve_conflict_ticket`，支持按 `goal_id` 跨阶段隔离与统一口径）、原生联网检索与网页抓取（`web_search` / `fetch_webpage`，内置 SSRF 拦截）、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、审查员权限控制打回返工与最大返工护栏、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换，并支持挂载外部 `http` / `stdio` MCP Server（自动以 `ext__<server>__<tool>` 命名空间聚合）；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
 - **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换；也可让 AI 通过本机 MCP 的 `get_app_appearance` / `update_app_appearance` 直接查询与热切换皮肤、明暗模式、清除自定义背景图或调整毛玻璃参数，正在运行的界面即时生效无需重启。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（对话自动持久化至 SQLite，支持在悬浮窗历史抽屉或主窗口「聊天群组 → AI 私聊记录」按 AI 工具/数字员工、会话内容与创建日期检索并随时续聊；支持按需开启「知识库 & MCP」直连本地知识库、会议纪要与项目 MCP 工具（Claude Code CLI 会自动挂载本机 MCP 配置，无需手工改客户端配置文件；CLI 直跑默认 360 秒超时、上限 600 秒，空闲 120 秒无输出即中止，超时会保留已输出的部分内容与完整日志路径），也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
+
+### 长期目标与跨岗位协作
+
+1. 在「长期目标」创建目标，选定群组、负责人、预算和巡检周期。新目标先规划。负责人可提交里程碑，补齐逐项验收标准后由用户批准。批准按钮会再次展示工作目录、命令、预算和复核要求，期间草案变化需要重新核对。
+2. 展开目标，在「执行授权与验收」添加关联里程碑的验收项。同一阶段的文件名须唯一。成果交付填写约定文件名。业务指标填写观察期、单位及目标下限，使用期末 JSON 的分子除以分母。每日运营须与成果和指标分开设置阶段，按设备本地日期逐期建单，每个目标每次巡检最多补建 100 单。结束日留空表示持续运营，该阶段会保持开启。
+3. 审批记录保存当时的团队与阶段。巡检为获批进行中的空阶段生成工作单，优先使用指定负责人，否则按技能匹配、负荷和历史完成量选择。分配的任务接续已完成阶段的依赖，未领取任务原岗位停用时尝试改派。需要用户决定的事项可在目标详情回复。回复不能扩大授权。
+4. 要求复核的阶段由不同于执行人的启用审核岗位验收。独立审核不可用或建单失败会阻塞，不能直接放行。驳回后，在允许自动执行且未达到返工上限时重新入队。验收通过后进入下一阶段。目标只能经整体验收完成，未决冲突、缺件、旧版本、未达目标或持续运营中的事项会阻止结案。
+5. 任务归属在编辑时保留。修改要求、附件、目录、依赖或验收命令会重新进入审批。删除目标前应等在途任务结束，解除关联时停用自动执行。已有任务的阶段不能直接删除。暂停会阻止新的目标任务派发，已启动的外部操作需另行核对。
+6. 启用主动巡检后，目标任务完成、失败、进入待审或用户回复决策时可提前唤醒目标队列，不提前执行普通待办。额度不足或缺少可用员工时保留待处理事件。事件唤醒先保留 30 分钟，最后一轮回复成功保存后才确认。进度百分比和空站会不算实质进展。每日预算按本机日期重置，Token 依据工具回报结算，单次调用可能超过剩余额度。
+7. 「长期目标」新建表单的停滞告警默认 120 分钟，启用范围为 5–1440 分钟。填 0 仅关闭告警，仍可自动派工和按日建单。里程碑的「验收中」和「已完成」由系统更新，不能在编辑器中直接指定。
+
+**当前边界**　工作目录和工具的实际权限仍受本机 CLI 及云端配置影响。审批不能替代操作系统隔离。双节点调度权交接仅在本地隔离库中演练，未提供生产设备配对或远程传输服务。主机退出或关机期间本机不工作。尚未通过真实双机和 14 天验收。
 
 ## 界面导览
 
@@ -57,7 +71,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 | --- | --- |
 | 任务工作台 | 查看司南主动简报（含长期目标与每日站会进展）、新建待办或拉起 Playbook 流水线、指派数字员工、配置高级自治策略与项目记忆卡、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
 | 任务看板 | 按时间、状态、AI 工具、数字员工、任务来源（工作台 / 群聊）、分类标签、工作目录与优先级多维统计任务量、执行时长、交付周期与效率排行 |
-| 长期目标 | 跨群统一管理 AI 团队的长期目标、每日站会心跳排期、单轮 `@` 接力跳数与每日协作轮次预算护栏、活状态看板行内编辑及一键发起站会/直达群聊 |
+| 长期目标 | 跨群管理计划审批、岗位分配、验收项、待决策事项、每日站会心跳排期、单轮 `@` 接力跳数与每日协作轮次预算护栏、活状态看板行内编辑及一键发起站会/直达群聊 |
 | 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、支持 AI 自主 `@` 同事多跳协同与静默巡检、在右侧栏管理本群长期目标、查看实时运行日志与关联任务卡片；非当前群收到数字员工新回复时展示微信风格红点与未读数量；用户消息支持右键复制 / 重新编辑 / 删除 |
 | 数字员工 | 按主能力、部门、分工状态或权限筛选，编辑人设、岗位资料、技能 SOP、执行模式与权限，查看 MCP 白名单 |
 | 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入（含 PDF） |
@@ -249,11 +263,22 @@ WorkSinan/
 
 数据库通过 `PRAGMA user_version` 管理 schema 版本，应用启动时自动执行增量迁移：
 
-- 迁移前自动把数据库复制为 `data/work_assistant.db.bak-<时间戳>`，只保留最近 3 份。
+- 迁移前用 SQLite 在线备份将包含已提交 WAL 数据的一致性副本保存为 `data/work_assistant.db.bak-<时间戳>`，只保留最近 3 份。
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **26**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）、v23 任务审查返工护栏字段（`tasks.rework_count`、`tasks.max_reworks`，默认 2、上限 5，用于审查员自动打回返工计数与超限升级人工复核）、v24 L1/L2 业务事实治理与冲突工单三表（`fact_candidates`、`canonical_facts`、`conflict_tickets`，支持 Rust 侧确定性 `source_quote` 原文核验、自动晋升与幂等冲突去重）、v25 长期目标强绑定与里程碑事件表（`tasks.goal_id`、`tasks.milestone_id`、`goals.planning_phase`、`goals.daily_token_budget`、`goals.tokens_used_today`、`goals.last_event_wakeup_at`、`goal_milestones`、`goal_events`）、v26 长期目标高质量交付闭环字段（`goal_milestones.{owner_employee_id, reviewer_employee_id, require_review, review_task_id, baseline_artifacts}`、`goals.{stall_timeout_minutes, last_stall_alert_at, final_report_path}` 及事实三表 `goal_id` 索引，支持阶段接力负责、两阶段脚本+语义验收、权威基线跨阶段冻结、停滞看门狗与最终交付报告一键汇编）。
+当前 schema 版本为 **32**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）、v23 任务审查返工护栏字段（`tasks.rework_count`、`tasks.max_reworks`，默认 2、上限 5，用于审查员自动打回返工计数与超限升级人工复核）、v24 L1/L2 业务事实治理与冲突工单三表（`fact_candidates`、`canonical_facts`、`conflict_tickets`，支持 Rust 侧确定性 `source_quote` 原文核验、自动晋升与幂等冲突去重）、v25 长期目标强绑定与里程碑事件表（`tasks.goal_id`、`tasks.milestone_id`、`goals.planning_phase`、`goals.daily_token_budget`、`goals.tokens_used_today`、`goals.last_event_wakeup_at`、`goal_milestones`、`goal_events`）、v26 长期目标高质量交付闭环字段（`goal_milestones.{owner_employee_id, reviewer_employee_id, require_review, review_task_id, baseline_artifacts}`、`goals.{stall_timeout_minutes, last_stall_alert_at, final_report_path}` 及事实三表 `goal_id` 索引，支持阶段接力负责、两阶段脚本+语义验收、权威基线跨阶段冻结、停滞看门狗与最终交付报告一键汇编）。
+
+| 增量版本 | 内容 |
+|---|---|
+| v27 | 授权快照、决策、协作轮次和 Token 记账、审核会话与派发检查 |
+| v28 | 事件领取时限、独立进展记录、任务状态与目标事件同步更新 |
+| v29 | 计划修订、岗位分配历史与任务签收 |
+| v30 | 交付要求、证据版本、终验记录 |
+| v31 | 指标观测、按业务日建单、同名事实按目标隔离 |
+| v32 | 设备记录、调度权、移交批次与回执。默认没有配对设备 |
+
+若工作区版本高于当前客户端支持范围，程序拒绝写入。升级前单独保留原始副本，降级时使用匹配版本在隔离目录恢复。切勿让旧应用直接打开升级后的工作区。
 
 ## MCP 与 Webhook 集成
 
@@ -264,7 +289,7 @@ WorkSinan/
 - Webhook 远程澄清/审批：`POST /webhook/task/reply`
 - 健康检查：`http://127.0.0.1:18765/health`
 
-提供的工具（共 31 个）：
+提供的工具（共 34 个）：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -276,7 +301,7 @@ WorkSinan/
 | `report_progress` | 携带 `claim_token` 上报 5–95% 执行进度与过程说明 |
 | `complete_task` | 携带 `claim_token` 回传摘要并标记完成；摘要与产物至少有一项非空 |
 | `fail_task` | 携带 `claim_token` 上报失败原因并结束执行记录 |
-| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`、`goal_id`、`milestone_id`，以及群聊来源与指派字段 `employee_id`、`source_group_id`、`source_message_id`） |
+| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`、`goal_id`、`milestone_id`，以及群聊来源与指派字段 `employee_id`、`source_group_id`、`source_message_id`）。目标任务支持 `request_id`，去重时会核对来源群组和消息。同一编号重复提交相同参数会返回原任务，未指定编号时按任务内容去重。目标的验收命令只允许在计划审批时设置 |
 | `dispatch_task` | 立即把指定任务派发给本地 CLI 模式 AI 工具执行（无需等待后台巡检周期），支持指定 `tool_key` 或基于同目录/同标签/全局历史通过率与耗时自动推荐最优可用 CLI 工具，受并发上限、同工作目录并发互斥与前置依赖链约束 |
 | `get_task_result` | 查询任意任务的最新状态、进度、审核备注、澄清问答、执行历史、最近运行日志、产物清单及 `RESULT.md` 交付内容，也可按 `artifact_path` 读取指定文本产物 |
 | `request_clarification` | 遇需求歧义或高风险决策时携带 `claim_token` 挂起任务、释放并发位并向用户提问；用户回复后任务自动恢复 |
@@ -295,9 +320,12 @@ WorkSinan/
 | `list_canonical_facts` | 查询已核验晋升的 L1 规范业务事实列表（`canonical_facts`），支持按 `work_dir`、`query`、`status`、`limit` 过滤 |
 | `list_conflict_tickets` | 查询业务事实冲突工单（`conflict_tickets`），默认返回 `open` 待裁决工单并按严重度排序 |
 | `resolve_conflict_ticket` | 裁决待处理的事实冲突工单（`accept_new` 采纳新值并递增 L1 版本号 / `keep_old` 保留旧值 / `dismiss` 忽略） |
-| `get_goal_board` | 查询长期目标的结构化看板（规划阶段 `planning_phase`、里程碑进度、强绑定子任务汇总与待处理事件） |
-| `upsert_goal_milestones` | 为长期目标批量创建或更新阶段里程碑（`goal_milestones`），支持设置阶段负责人（`owner_employee_id`）、独立审核员（`reviewer_employee_id`）、是否开启语义复核（`require_review`）、验收标准、`verify_cmd` 与同步更新规划阶段 |
-| `resolve_milestone_review` | 由独立审核员提交里程碑语义验收结论（`approved: true` 通过并冻结基线产物、推进下一里程碑；`false` 驳回并记录原因触发阶段负责人返工） |
+| `get_goal_board` | 查询长期目标的结构化看板（规划阶段 `planning_phase`、里程碑进度、强绑定子任务汇总、待处理事件及 oversight 中的验收项、证据和待决策事项） |
+| `upsert_goal_milestones` | 为长期目标批量创建或更新阶段里程碑（`goal_milestones`），支持设置阶段负责人（`owner_employee_id`）、独立审核员（`reviewer_employee_id`）、是否开启语义复核（`require_review`，工具提交计划时默认开启）、验收标准、`verify_cmd` 与提交规划阶段（planning 或 awaiting_approval），不能自行批准或完成。执行中可用 `revision_reason` 说明依据并提交原阶段 `id`、原 `title`、`seq` 或 `owner_employee_id`，仅允许调整未建单的后续阶段，变更验收条件仍需重新审批 |
+| `resolve_milestone_review` | 当前指派的独立审核员使用 `milestone_id`、`review_task_id`、本次上下文的 `review_ticket`、`reviewer_employee_id` 或 `reviewer`、`decision`（approve / reject）、`summary` 提交裁决。可选 `baseline_paths` 须指向本阶段交付任务产物目录中的非空文件。复核凭据一次有效，通用客户端不可代领独立审核任务。审核任务结束却没有有效裁决时阻塞 |
+| `submit_goal_evidence` | 提交成果或运营证据。必填 `goal_id`、`objective_id`、`task_id`、`request_id`、`note`。读取任务产物目录中的约定文件，最大 50 MB。重复请求须与原内容一致 |
+| `record_metric_observation` | 参数同上，提交 UTF-8 JSON 文件。如 `{"day":"2026-12-26","unit":"条","source":"去重表","complete":true,"numerator":130,"denominator":1}`。分母须为正，更正使用新的请求编号 |
+| `request_goal_decision` | 传入 `goal_id` 和 `reason`，生成目标版本绑定的待决策项，同一版本相同未结问题去重 |
 | `compile_goal_report` | 自动汇编长期目标各里程碑交付基线、完成子任务与 L1 权威事实，生成或刷新目标级 `FINAL_REPORT.md` 最终交付报告 |
 
 此外，可在 `config/tools.yaml` 的 `external_mcp_servers` 中挂载外部 `http`（Streamable HTTP）或 `stdio`（本地子进程）MCP Server；连接后外部工具会自动以 `ext__<server_id>__<tool_name>` 命名空间聚合暴露给云端数字员工、悬浮助手与本地 `/mcp` 端点，并支持 `ext__<server_id>__*` 前缀通配授权。针对高频视频生产场景，仓库已提供按需挂载的多模态媒体工具链包 [`packages/worksinan-media-mcp`](packages/worksinan-media-mcp/README.md)（零外部 npm 依赖，封装 OpenAI 兼容 TTS / 生图 / 视频生成 API 适配器、`ffmpeg` 合成与 VLM 抽帧质检，并附带可供任务 `verify_cmd` 直接调用的视频抽帧验收门禁 `verify-video.js`）。
@@ -366,6 +394,7 @@ app/src/
 └── views/
     ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片（内置「AI 私聊记录」模式切换）
     ├── PrivateChatsView.tsx       # AI 私聊记录：悬浮助手与 1v1 历史会话检索（按工具/员工、内容、创建日期）与续聊
+    ├── goals/GoalOversightPanel.tsx  # 验收项、待决策和分配记录
     ├── GoalsView.tsx              # 长期目标总览：跨群目标 KPI、活状态看板行内编辑、每日轮次预算与一键站会
     ├── EmployeesView.tsx          # 数字员工管理：分类、岗位模板、交付要求、技能与权限
     ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与持久化 AI 快捷对话（含历史抽屉与知识库/MCP 开关）
@@ -375,9 +404,10 @@ app/src/
     └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / goals / watch_folders / facts
-├── db/                            # SQLite 模块：migrations(v26) / tasks / documents(FTS5) / facts / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
+├── goal_engine/                   # 目标授权、选人交接、验收、调度权及版本化 SQL
+├── db/                            # SQLite 模块：migrations(v32) / tasks / documents(FTS5) / facts / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
-├── mcp/                           # 本地 MCP Server & Hub（Axum）：protocol 协议握手、31 个 tools（含原生 web_search/fetch_webpage、长期目标看板/里程碑、事实治理与冲突工单及审查打回返工 reject_and_requeue_task）、client 外部 http/stdio MCP 挂载与 Webhook/IM 双向回调
+├── mcp/                           # 本地 MCP Server & Hub（Axum）：protocol 协议握手、34 个 tools（含原生 web_search/fetch_webpage、长期目标看板/里程碑、事实治理与冲突工单及审查打回返工 reject_and_requeue_task）、client 外部 http/stdio MCP 挂载与 Webhook/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
 ├── appearance.rs                  # 应用外观配置：11 套主题皮肤目录、参数校验与 config/appearance.json 持久化
@@ -432,9 +462,15 @@ app/src-tauri/src/
   18. 验证员工能力和部门交叉筛选、手工分类覆盖、交付物替代示例、同名技能列表提示、模板保留个人 SOP、普通编辑保留受限白名单、群成员筛选保留勾选及群聊按技能补全真实 handle。点击任务推荐后，检查执行工具是否随员工切换、工作目录和验收命令是否仅在空白时补齐，并确认任务未自动派发。
   19. 关闭 WorkBuddy 等桌面工具后进入「额度与工具监控」，点击「刷新探测」并等待至少两轮流量自动刷新。已安装的工具仍能被识别，关闭的工具保持关闭，Windows 下无终端弹出。
 
+  20. 长期目标创建后，验证审批对话框、三类验收项、证据版本、回复决策、审核退回与终验拒绝提示。暂停和继续后核对派工情况。不能从群聊或目标编辑器直接标记完成。
+
+目标回归见 `app/src-tauri/src/mcp/tools/tests/l4.rs`。使用隔离工作区覆盖独立复核、返工与重复裁决、指标修订、逾期补查、关闭告警后继续建单、退回审批后停止派工、预算、归属、暂停和双库交接。正式验收另见 `docs/RELEASE_CHECKLIST.md`。
+
 自动回归覆盖员工分类、跨字段搜索、待确认与禁用排除、推荐和技能去重（`employeeDirectory.test.ts`），以及 v20 升级保留身份与权限、岗位资料读写、白名单保留和上下文注入（Rust `db::` 测试）。
 
 ## 数据与隐私
+
+目标授权和计划版本、决策、用量、交接与观测记录保存在当前 SQLite 库。提交证据会在 `outputs/goals/<目标 ID>/evidence/<版本 ID>/` 保存文件副本，删除目标不会清理已有产物目录。复核上下文带单次本地凭据，请勿转发上下文或原始执行日志。使用云端模型时，交接资料、任务上下文和审核内容可能发送给已配置的服务。当前新增的调度权记录不会主动连接其他设备。
 
 员工岗位资料保存在本机 SQLite 的 `digital_employees.profile`。目录搜索与任务选人推荐在本地进行，不增加网络请求。已填写的交付物与职责边界会随员工上下文提供给所选执行工具或云端模型，请勿填写密钥或不必要的客户信息。
 

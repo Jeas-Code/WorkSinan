@@ -160,7 +160,7 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17, goal_id=?18, milestone_id=?19 WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17, goal_id=COALESCE(goal_id,?18), milestone_id=COALESCE(milestone_id,?19) WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -185,6 +185,20 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
     Ok(())
+}
+
+/// 校验和报告不受展示分页限制。
+pub fn all_goal_tasks(conn: &Connection, goal_id: &str) -> Result<Vec<Task>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE goal_id=?1 ORDER BY created_at,id"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([goal_id], task_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// 按长期目标 ID 查询直接关联的子任务列表（优先返回进行中/待办/待审核，其次最近更新）
@@ -318,9 +332,8 @@ pub fn apply_review(conn: &Connection, id: &str, approved: bool, note: &str) -> 
         )
     }
     .map_err(|e| format!("审核任务失败: {e}"))?;
-    if approved {
-        emit_goal_event_for_task(conn, id, "task_done", note);
-    }
+    notify_goal(conn, id);
+
     Ok(())
 }
 
@@ -377,6 +390,15 @@ pub fn escalate_task_rework_limit(conn: &Connection, id: &str, note: &str) -> Re
     Ok(())
 }
 
+pub fn auto_pending(c: &Connection) -> Result<Vec<Task>, String> {
+    let mut stmt=c.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status='todo' AND auto_run=1 ORDER BY priority DESC,created_at,id")).map_err(|e|e.to_string())?;
+    let rows = stmt
+        .query_map([], task_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
 pub fn pending_tasks(conn: &Connection, limit: i64) -> Result<Vec<Task>, String> {
     let sql = format!(
         "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'todo' ORDER BY priority DESC, created_at ASC LIMIT ?1"
@@ -394,6 +416,19 @@ pub fn get_task(conn: &Connection, id: &str) -> Result<Option<Task>, String> {
     conn.query_row(&sql, params![id], task_from_row)
         .optional()
         .map_err(|e| e.to_string())
+}
+
+fn notify_goal(conn: &Connection, id: &str) {
+    if conn
+        .query_row(
+            "SELECT goal_id IS NOT NULL FROM tasks WHERE id=?1",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    {
+        crate::goal_engine::WAKE.notify_one();
+    }
 }
 
 pub fn set_task_status(
@@ -414,14 +449,8 @@ pub fn set_task_status(
         ),
     }
     .map_err(|e| format!("更新任务状态失败: {e}"))?;
-    let event_type = match status {
-        "done" => Some("task_done"),
-        "failed" => Some("task_failed"),
-        "waiting_review" => Some("task_waiting_review"),
-        _ => None,
-    };
-    if let Some(et) = event_type {
-        emit_goal_event_for_task(conn, id, et, status);
+    if matches!(status, "done" | "failed" | "waiting_review") {
+        notify_goal(conn, id);
     }
     Ok(())
 }

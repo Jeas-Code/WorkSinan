@@ -265,6 +265,7 @@ pub async fn dispatch(
     let (task, employee, tool_key, tool, fallback_notice, cloud_cfg_opt) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
         let task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        crate::goal_engine::policy::admission(&conn, &task)?;
         let employee = task
             .employee_id
             .as_deref()
@@ -407,6 +408,16 @@ pub async fn dispatch(
 
     {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        if task.goal_id.is_some() {
+            let current = db::get_task(&conn, &task_id)?.ok_or("目标任务已删除")?;
+            if current.status != task.status
+                || current.updated_at != task.updated_at
+                || current.goal_id != task.goal_id
+            {
+                return Err("目标任务已发生变更".into());
+            }
+            crate::goal_engine::policy::admission(&conn, &current)?;
+        }
         db::set_task_dispatch(&conn, &task_id, &tool_key, &out_dir.to_string_lossy())?;
     }
 

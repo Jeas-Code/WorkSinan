@@ -221,7 +221,7 @@ fn tool_list() -> Value {
                             "description": "可选：前置依赖任务 ID 列表"
                         },
                         "work_dir": { "type": "string", "description": "可选：本地工作目录绝对路径" },
-                        "verify_cmd": { "type": "string", "description": "可选：自动验收命令，如 cargo test" },
+                        "verify_cmd": { "type": "string", "description": "可选：普通任务的自动验收命令。长期目标须通过计划审批设置阶段命令" },
                         "auto_approve": { "type": "boolean", "description": "验收通过后是否自动完成，默认 false" },
                         "max_retries": { "type": "integer", "description": "最大自动重试次数（0-5）" },
                         "max_reworks": { "type": "integer", "description": "审查打回最大自动返工次数（0-5，默认 2；达到上限后升级人工处理）" },
@@ -230,6 +230,10 @@ fn tool_list() -> Value {
                             "items": { "type": "string" },
                             "description": "可选：任务标签列表"
                         },
+                        "request_id":{"type":"string","description":"同一目标内重试复用此编号，参数相同返回原任务"},
+                        "employee_id":{"type":"string","description":"执行员工 ID，受目标授权约束"},
+                        "source_group_id": { "type": "string", "description": "来源群组 ID" },
+                        "source_message_id": { "type": "string", "description": "来源消息 ID" },
                         "goal_id": { "type": "string", "description": "可选：所属长期目标 ID（绑定后纳入目标看板与事件驱动推进）" },
                         "milestone_id": { "type": "string", "description": "可选：所属长期目标里程碑 ID" }
                     },
@@ -752,6 +756,9 @@ fn tool_list() -> Value {
                     "required": ["ticket_id", "decision"]
                 }
             },
+            {"name": "submit_goal_evidence", "description": "提交已登记的交付文件或当期运营证据，使用产物目录中约定的文件名", "inputSchema": {"type": "object", "properties": {"goal_id": {"type": "string"}, "objective_id": {"type": "string"}, "task_id": {"type": "string"}, "request_id": {"type": "string"}, "note": {"type": "string"}}, "required": ["goal_id", "objective_id", "task_id", "request_id", "note"]}},
+            {"name": "record_metric_observation", "description": "提交指标 JSON 文件，内含 day、unit、source、complete=true、numerator 和正数 denominator", "inputSchema": {"type": "object", "properties": {"goal_id": {"type": "string"}, "objective_id": {"type": "string"}, "task_id": {"type": "string"}, "request_id": {"type": "string"}, "note": {"type": "string"}}, "required": ["goal_id", "objective_id", "task_id", "request_id", "note"]}},
+            {"name": "request_goal_decision", "description": "提交需用户决策的事项和理由，不能赋予新权限", "inputSchema": {"type": "object", "properties": {"goal_id": {"type": "string"}, "reason": {"type": "string"}}, "required": ["goal_id", "reason"]}},
             {
                 "name": "get_goal_board",
                 "description": "查询长期目标的结构化看板，包括目标详情、规划阶段（planning_phase）、里程碑列表（goal_milestones）、强绑定子任务汇总与待处理事件",
@@ -783,9 +790,10 @@ fn tool_list() -> Value {
                             "type": "string",
                             "description": "长期目标 ID"
                         },
+                        "revision_reason":{"type":"string","description":"授权内调整未开始阶段时提供原因。仅同时提交 id、原 title、seq 或 owner_employee_id，不传 planning_phase"},
                         "planning_phase": {
                             "type": "string",
-                            "enum": ["planning", "awaiting_approval", "executing", "verifying", "completed"],
+                            "enum": ["planning", "awaiting_approval"],
                             "description": "可选：同步更新目标规划阶段"
                         },
                         "milestones": {
@@ -802,13 +810,13 @@ fn tool_list() -> Value {
                                     "verify_cmd": { "type": "string", "description": "可选：自动验收命令，例如 cargo test" },
                                     "status": {
                                         "type": "string",
-                                        "enum": ["pending", "in_progress", "verifying", "completed", "blocked"],
+                                        "enum": ["pending", "in_progress", "blocked"],
                                         "description": "可选：里程碑状态，默认 pending"
                                     },
                                     "blocked_reason": { "type": "string", "description": "可选：阻塞原因（仅 blocked 状态需要）" },
-                                    "owner_employee_id": { "type": "string", "description": "可选：阶段负责数字员工 ID（留空回退目标牵头人）" },
+                                    "owner_employee_id": { "type": "string", "description": "可选：阶段负责数字员工 ID，留空时按团队技能和负荷匹配" },
                                     "reviewer_employee_id": { "type": "string", "description": "可选：指定验收审查员数字员工 ID（留空自动匹配群内审查员）" },
-                                    "require_review": { "type": "boolean", "description": "可选：是否强制走独立审查员语义门禁" }
+                                    "require_review": { "type": "boolean", "description": "可选：是否要求独立复核，工具提交计划时默认开启" }
                                 },
                                 "required": ["title"]
                             }
@@ -819,7 +827,7 @@ fn tool_list() -> Value {
             },
             {
                 "name": "resolve_milestone_review",
-                "description": "由具备审查员权限的数字员工对处于验收阶段的长期目标里程碑做出通过（approve，冻结权威基线产物并推进下一阶段）或打回（reject，标记 blocked 并触发阶段负责人修复）裁决",
+                "description": "由具备审查员权限的数字员工对处于验收阶段的长期目标里程碑做出通过（approve，冻结权威基线产物并推进下一阶段）或打回（reject，允许自动执行且未到返工上限时重新派发，否则阻塞并请求用户决策）裁决",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -827,6 +835,8 @@ fn tool_list() -> Value {
                             "type": "string",
                             "description": "待裁决的里程碑 ID"
                         },
+                        "review_task_id":{"type":"string","description":"本次被指派的审核任务 ID"},
+                        "review_ticket":{"type":"string","description":"当前审核任务上下文中的单次凭据"},
                         "decision": {
                             "type": "string",
                             "enum": ["approve", "reject"],
@@ -854,7 +864,7 @@ fn tool_list() -> Value {
                             "description": "可选：approve 时指定要冻结为下游权威基线的产物文件路径列表；留空则自动收录本里程碑已完成任务的 RESULT.md"
                         }
                     },
-                    "required": ["milestone_id", "decision", "summary"]
+                    "required": ["milestone_id","review_task_id","review_ticket","decision","summary"]
                 }
             },
             {
@@ -917,6 +927,9 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "list_conflict_tickets",
     "resolve_conflict_ticket",
     "get_goal_board",
+    "request_goal_decision",
+    "submit_goal_evidence",
+    "record_metric_observation",
     "upsert_goal_milestones",
     "resolve_milestone_review",
     "compile_goal_report",

@@ -322,8 +322,40 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 }
                 let mut args: Value =
                     serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                if !args.is_object() {
+                    args = json!({});
+                }
+                if let Some(gid) = &task.goal_id {
+                    if matches!(
+                        tc.name.as_str(),
+                        "submit_goal_evidence"
+                            | "record_metric_observation"
+                            | "request_goal_decision"
+                            | "get_goal_board"
+                            | "upsert_goal_milestones"
+                            | "submit_fact_candidate"
+                            | "list_canonical_facts"
+                            | "list_conflict_tickets"
+                    ) {
+                        args["goal_id"] = json!(gid);
+                    }
+                    if matches!(
+                        tc.name.as_str(),
+                        "submit_goal_evidence" | "record_metric_observation"
+                    ) {
+                        args["task_id"] = json!(task.id);
+                    }
+                }
+                if tc.name == "resolve_milestone_review" {
+                    args["review_task_id"] = json!(task.id);
+                    args["reviewer_employee_id"] = json!(task.employee_id);
+                }
                 if tc.name == "create_subtask" {
                     if let Some(obj) = args.as_object_mut() {
+                        if let Some(gid) = &task.goal_id {
+                            obj.insert("goal_id".into(), json!(gid));
+                            obj.insert("milestone_id".into(), json!(task.milestone_id));
+                        }
                         if let Some(ref eid) = task.employee_id {
                             obj.entry("employee_id".to_string())
                                 .or_insert_with(|| json!(eid));
@@ -350,7 +382,11 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                     }
                 }
 
-                let call_log = format!("[tool] 调用 {}({})", tc.name, tc.arguments);
+                let call_log = if tc.name == "resolve_milestone_review" {
+                    "[tool] 提交独立复核".to_owned()
+                } else {
+                    format!("[tool] 调用 {}({})", tc.name, tc.arguments)
+                };
                 append_log(&log_path, &call_log);
                 sink.log(&task_id, &call_log);
 

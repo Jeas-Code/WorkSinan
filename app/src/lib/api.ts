@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ObjectiveRule,
   AdvisorScanResult,
   AppearanceConfig,
   AppUpdateCheck,
@@ -612,6 +613,10 @@ export const api = {
       limit: params.limit ?? null,
     }),
 
+  configureGoalObjective: (id: string, rule: ObjectiveRule) =>
+    invoke<string>("configure_goal_objective", { id, rule }),
+  resolveGoalDecision: (id: string, decisionId: string, answer: string) =>
+    invoke<void>("resolve_goal_decision", { id, decisionId, answer }),
   listGoals: (groupId?: string | null) =>
     invoke<Goal[]>("list_goals", {
       groupId: groupId ?? null,
@@ -637,8 +642,8 @@ export const api = {
     }),
   deleteGoalMilestone: (goalId: string, milestoneId: string) =>
     invoke<boolean>("delete_goal_milestone", { goalId, milestoneId }),
-  approveGoalPlan: (id: string, startNow = true) =>
-    invoke<Goal>("approve_goal_plan", { id, startNow }),
+  approveGoalPlan: (id: string, draftVersion: string, startNow = true) =>
+    invoke<Goal>("approve_goal_plan", { id, startNow, draftVersion }),
   requestGoalPlanRevision: (id: string, feedback: string) =>
     invoke<Goal>("request_goal_plan_revision", { id, feedback }),
   updateGoalMilestoneBaselines: (

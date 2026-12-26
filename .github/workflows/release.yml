@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.2)"
+        description: "Release tag (vX.Y.Z)"
         required: true
         type: string
       macos_runner:

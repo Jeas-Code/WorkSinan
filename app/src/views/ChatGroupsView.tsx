@@ -2338,7 +2338,6 @@ export default function ChatGroupsView({
               >
                 <option value="active">进行中（自动巡检）</option>
                 <option value="paused">已暂停</option>
-                <option value="completed">已完成</option>
               </select>
             </Field>
           </div>

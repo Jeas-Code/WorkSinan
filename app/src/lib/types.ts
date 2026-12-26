@@ -1494,6 +1494,8 @@ export interface GoalFinalReport {
 }
 
 export interface GoalBoardDetail {
+  oversight?: GoalOversight;
+  draftVersion: string;
   goal: Goal;
   milestones: GoalMilestone[];
   tasks: TaskItem[];
@@ -1545,4 +1547,30 @@ export interface ReviewInboxSummary {
   openConflictCount: number;
   waitingReviewCount: number;
   activeFactCount: number;
+}
+
+export interface ObjectiveRule {
+  kind: "delivery" | "metric" | "operation";
+  title: string;
+  milestoneId: string;
+  filename: string;
+  startDay: string;
+  endDay: string | null;
+  unit: string | null;
+  target: number | null;
+}
+export interface GoalOversight {
+  version: number;
+  decisions: { id: string; version: number; reason: string; createdAt: string }[];
+  assignments: { taskId: string; employeeId: string; reason: string; at: string }[];
+  assessments: {
+    id: string;
+    rule: ObjectiveRule;
+    status: "missing" | "met" | "operating" | "observing" | "missed";
+    actual: number | null;
+    verified: number;
+    expected: number;
+    late: number;
+    files: { task: string; path: string; current: boolean; period: string | null; day: string | null }[];
+  }[];
 }

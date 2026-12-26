@@ -14,6 +14,8 @@ use crate::AppState;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalBoardDetailDto {
+    pub oversight: serde_json::Value,
+    pub draft_version: String,
     pub goal: Goal,
     pub milestones: Vec<GoalMilestone>,
     pub tasks: Vec<Task>,
@@ -73,6 +75,8 @@ pub fn get_goal_board_detail(
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok());
     Ok(GoalBoardDetailDto {
+        oversight: crate::goal_engine::board(&conn, &id)?,
+        draft_version: crate::goal_engine::policy::draft_version(&conn, &goal)?,
         goal,
         milestones,
         tasks,
@@ -91,6 +95,16 @@ pub fn create_goal(
 ) -> Result<Goal, String> {
     let goal = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        if !matches!(
+            input.planning_phase.as_deref(),
+            None | Some("planning" | "awaiting_approval")
+        ) {
+            return Err("新目标需先规划并批准".into());
+        }
+        let mut input = input;
+        input
+            .planning_phase
+            .get_or_insert_with(|| "planning".into());
         db::insert_goal(&conn, &input)?
     };
     let _ = app.emit(
@@ -109,6 +123,29 @@ pub fn update_goal(
 ) -> Result<Goal, String> {
     let goal = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let current = db::get_goal(&conn, &id)?.ok_or("目标不存在")?;
+        if input.planning_phase.as_deref().is_some_and(|phase| {
+            phase != current.planning_phase && !matches!(phase, "planning" | "awaiting_approval")
+        }) {
+            return Err("请通过计划审批或终验切换阶段".into());
+        }
+        let mut input = input;
+        if matches!(current.planning_phase.as_str(), "executing" | "verifying")
+            && (input.title != current.title
+                || input.owner_employee_id != current.owner_employee_id
+                || input.group_id != current.group_id
+                || input.work_dir != current.work_dir
+                || input.description != current.description
+                || input.success_criteria != current.success_criteria
+                || input
+                    .daily_token_budget
+                    .is_some_and(|v| v != current.daily_token_budget)
+                || input
+                    .daily_turn_budget
+                    .is_some_and(|v| v != current.daily_turn_budget))
+        {
+            input.planning_phase = Some("awaiting_approval".into());
+        }
         db::update_goal(&conn, &id, &input)?
     };
     let _ = app.emit(
@@ -146,6 +183,9 @@ pub fn update_goal_planning_phase(
 ) -> Result<Goal, String> {
     let goal = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        if !matches!(planning_phase.as_str(), "planning" | "awaiting_approval") {
+            return Err("请通过计划审批或验收操作切换阶段".into());
+        }
         db::update_goal_planning_phase(&conn, &id, &planning_phase)?;
         db::get_goal(&conn, &id)?.ok_or_else(|| format!("未找到长期目标: {id}"))?
     };
@@ -166,12 +206,28 @@ pub fn upsert_goal_milestones(
 ) -> Result<Vec<GoalMilestone>, String> {
     let updated = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        if planning_phase
+            .as_deref()
+            .is_some_and(|p| !matches!(p, "planning" | "awaiting_approval"))
+        {
+            return Err("不能用编辑里程碑替代计划审批".into());
+        }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let current = db::get_goal(&conn, &goal_id)?.ok_or("目标不存在")?;
+        if current.status == "completed" {
+            return Err("已完成的目标不可修改".into());
+        }
         let list = db::upsert_goal_milestones(&conn, &goal_id, &milestones)?;
+        crate::goal_engine::planner::snapshot(&conn, &goal_id, "用户调整里程碑")?;
+        if matches!(current.planning_phase.as_str(), "executing" | "verifying") {
+            db::update_goal_planning_phase(&conn, &goal_id, "awaiting_approval")?;
+        }
         if let Some(ref phase) = planning_phase {
             if !phase.trim().is_empty() {
                 db::update_goal_planning_phase(&conn, &goal_id, phase)?;
             }
         }
+        tx.commit().map_err(|e| e.to_string())?;
         list
     };
     let _ = app.emit(
@@ -190,6 +246,20 @@ pub fn delete_goal_milestone(
 ) -> Result<bool, String> {
     {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        if !db::get_goal_milestone(&conn, &milestone_id)?.is_some_and(|m| m.goal_id == goal_id) {
+            return Err("里程碑归属错误".into());
+        }
+        if !db::get_goal(&conn, &goal_id)?
+            .is_some_and(|g| matches!(g.planning_phase.as_str(), "planning" | "awaiting_approval"))
+        {
+            return Err("请先退回计划再移除阶段".into());
+        }
+        if crate::goal_engine::evidence::rules(&conn, &goal_id)?
+            .iter()
+            .any(|(_, r)| r.milestone_id == milestone_id)
+        {
+            return Err("里程碑已有关联验收项".into());
+        }
         db::delete_goal_milestone(&conn, &milestone_id)?;
     }
     let _ = app.emit(
@@ -206,28 +276,33 @@ pub fn approve_goal_plan(
     state: State<'_, AppState>,
     id: String,
     start_now: Option<bool>,
+    draft_version: String,
 ) -> Result<Goal, String> {
     let (goal, notice_msg) = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
         let existing = db::get_goal(&conn, &id)?.ok_or_else(|| format!("未找到长期目标: {id}"))?;
+        let approval = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if crate::goal_engine::policy::draft_version(&approval, &existing)? != draft_version {
+            return Err("审批期间计划或授权范围已变化，请重新核对".into());
+        }
+        crate::goal_engine::policy::approve(&approval, &existing)?;
         db::update_goal_planning_phase(&conn, &id, "executing")?;
 
         let milestones = db::list_goal_milestones(&conn, &id)?;
         let has_in_progress = milestones.iter().any(|m| m.status == "in_progress");
         if !has_in_progress {
             if let Some(first_pending) = milestones.iter().find(|m| m.status == "pending") {
-                let _ =
-                    db::update_goal_milestone_status(&conn, &first_pending.id, "in_progress", None);
+                db::update_goal_milestone_status(&conn, &first_pending.id, "in_progress", None)?;
             }
         }
 
-        let _ = db::record_goal_event(
+        db::record_goal_event(
             &conn,
             &id,
             "plan_approved",
             None,
             &json!({ "title": existing.title, "milestoneCount": milestones.len() }).to_string(),
-        );
+        )?;
 
         let now = db::now_string();
         let notice = ChatMessage {
@@ -255,6 +330,8 @@ pub fn approve_goal_plan(
             None
         };
         let updated = db::get_goal(&conn, &id)?.ok_or_else(|| format!("未找到长期目标: {id}"))?;
+        crate::goal_engine::planner::snapshot(&conn, &id, "用户批准执行计划")?;
+        approval.commit().map_err(|e| e.to_string())?;
         (updated, saved_notice)
     };
 
@@ -267,6 +344,7 @@ pub fn approve_goal_plan(
     );
 
     if start_now.unwrap_or(true) && goal.status == "active" {
+        crate::goal_engine::WAKE.notify_one();
         let _ = chat_orchestrator::trigger_goal_heartbeat(
             &app,
             &state.db,
@@ -359,13 +437,15 @@ pub fn collect_default_milestone_baselines(
     milestone_id: &str,
     review_task_id: Option<&str>,
 ) -> Vec<MilestoneBaselineArtifact> {
-    let tasks = db::list_tasks_by_goal(conn, goal_id, 200).unwrap_or_default();
+    let tasks = db::all_goal_tasks(conn, goal_id).unwrap_or_default();
     let mut out = Vec::new();
     for t in tasks {
         if t.milestone_id.as_deref() != Some(milestone_id) || t.status != "done" {
             continue;
         }
-        if review_task_id.is_some_and(|rid| rid == t.id) {
+        if t.tags.iter().any(|s| s == "milestone-review")
+            || review_task_id.is_some_and(|rid| rid == t.id)
+        {
             continue;
         }
         let result_path = t
@@ -394,9 +474,6 @@ pub fn collect_default_milestone_baselines(
             path: result_path.to_string_lossy().to_string(),
             summary,
         });
-        if out.len() >= 6 {
-            break;
-        }
     }
     out
 }
@@ -409,7 +486,7 @@ pub fn compile_goal_final_report_inner(
 ) -> Result<GoalFinalReportDto, String> {
     let goal = db::get_goal(conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
     let milestones = db::list_goal_milestones(conn, &goal.id)?;
-    let tasks = db::list_tasks_by_goal(conn, &goal.id, 200)?;
+    let tasks = db::all_goal_tasks(conn, goal_id)?;
     let facts = db::list_canonical_facts_for_goal(
         conn,
         Some(&goal.id),
@@ -454,6 +531,14 @@ pub fn compile_goal_final_report_inner(
             String::new()
         }
     ));
+    for a in
+        crate::goal_engine::evidence::assessments(conn, goal_id, chrono::Local::now().date_naive())?
+    {
+        md.push_str(&format!(
+            "\n- {} · {}，有效证据 {}/{}，补交 {}，观测值 {}\n",
+            a["rule"]["title"], a["status"], a["verified"], a["expected"], a["late"], a["actual"]
+        ));
+    }
     if !goal.description.trim().is_empty() {
         md.push_str(&format!("\n## 目标说明\n\n{}\n", goal.description.trim()));
     }
@@ -626,6 +711,7 @@ pub fn complete_goal_verification(
         .map_err(|_| "配置锁不可用".to_string())?;
     let (goal, notice_msg) = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        crate::goal_engine::check_final(&conn, &id)?;
         let report = compile_goal_final_report_inner(&conn, &root, &id)?;
         let saved_doc_rel = if save_to_knowledge.unwrap_or(false) {
             let kb_dir = root.join("data").join("knowledge");
@@ -708,4 +794,35 @@ pub fn complete_goal_verification(
         json!({ "reason": "verification-completed", "goalId": goal.id }),
     );
     Ok(goal)
+}
+
+#[tauri::command]
+pub fn configure_goal_objective(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    rule: crate::goal_engine::evidence::Rule,
+) -> Result<String, String> {
+    let key = {
+        let c = state.db.lock().map_err(|_| "数据库不可用")?;
+        crate::goal_engine::evidence::configure(&c, &id, &rule)?
+    };
+    let _ = app.emit("goals-changed", json!({"goalId":id}));
+    Ok(key)
+}
+
+#[tauri::command]
+pub fn resolve_goal_decision(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    decision_id: String,
+    answer: String,
+) -> Result<(), String> {
+    {
+        let c = state.db.lock().map_err(|_| "数据库不可用")?;
+        crate::goal_engine::answer(&c, &id, &decision_id, &answer)?;
+    }
+    let _ = app.emit("goals-changed", json!({"goalId":id}));
+    Ok(())
 }

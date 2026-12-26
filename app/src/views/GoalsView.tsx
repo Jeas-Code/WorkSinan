@@ -26,6 +26,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { GoalOversightPanel } from "./goals/GoalOversightPanel";
 import { api } from "../lib/api";
 import { useConfirm } from "../lib/confirm";
 import { useTauriEvent } from "../lib/useTauriEvent";
@@ -206,7 +207,7 @@ export default function GoalsView({
     groupId: "",
     ownerEmployeeId: "",
     status: "active",
-    planningPhase: "executing",
+    planningPhase: "planning",
     scheduleKind: "daily",
     scheduleValue: "09:30",
     maxHops: 3,
@@ -460,7 +461,7 @@ export default function GoalsView({
         maxHops: Math.max(1, Math.min(8, Number(form.maxHops) || 3)),
         dailyTurnBudget: Math.max(1, Math.min(50, Number(form.dailyTurnBudget) || 8)),
         dailyTokenBudget: Math.max(0, Math.round(Number(form.dailyTokenBudget) || 0)),
-        stallTimeoutMinutes: Math.max(5, Math.min(1440, Math.round(Number(form.stallTimeoutMinutes) || 120))),
+        stallTimeoutMinutes: form.stallTimeoutMinutes === 0 ? 0 : Math.max(5, Math.min(1440, Math.round(form.stallTimeoutMinutes))),
         currentState: form.currentState.trim(),
       };
       if (editingGoal) {
@@ -496,7 +497,28 @@ export default function GoalsView({
   const handleApprovePlan = async (goal: Goal) => {
     setApprovingGoalId(goal.id);
     try {
-      await api.approveGoalPlan(goal.id, true);
+      const draft = await api.getGoalBoardDetail(goal.id);
+      const lines = draft.milestones.map(m => [
+        "M" + m.seq + " " + m.title, m.acceptanceCriteria || "未设置验收标准",
+        m.verifyCmd ? "将运行命令 " + m.verifyCmd : "",
+        m.requireReview || m.reviewerEmployeeId ? "独立复核" : "未要求独立复核",
+      ].filter(Boolean).join(" · "));
+      const approved = await confirm({
+        title: "批准并启动目标",
+        message: [
+          draft.goal.title, draft.goal.successCriteria,
+          "工作目录 " + (draft.goal.workDir || groupMap.get(draft.goal.groupId)?.defaultWorkDir || "工作区默认目录"),
+          "每日 " + draft.goal.dailyTurnBudget + " 轮，Token 预算 " + (draft.goal.dailyTokenBudget || "不限"),
+          "授权本群可用员工在所列阶段执行，CLI 权限由本机工具配置决定。",
+          ...lines,
+          ...(draft.oversight?.assessments ?? []).map(({ rule: r }) =>
+            [r.title, r.filename, r.startDay, r.endDay, r.kind === "metric" ? "下限 " + r.target + " " + r.unit : ""].filter(Boolean).join(" · "),
+          ),
+        ].filter(Boolean).join("\n"),
+        confirmLabel: "确认授权并启动",
+      });
+      if (!approved) return;
+      await api.approveGoalPlan(goal.id, draft.draftVersion, true);
       notify(`已批准「${goal.title}」执行计划，牵头人已开始推进首个里程碑`, "success");
       await loadAll();
       if (expandedIds[goal.id]) {
@@ -590,39 +612,10 @@ export default function GoalsView({
     }
   };
 
-  const handleMarkCompleted = async (goal: Goal) => {
-    try {
-      await api.updateGoal(goal.id, {
-        title: goal.title,
-        description: goal.description,
-        successCriteria: goal.successCriteria,
-        status: "completed",
-        planningPhase: "completed",
-        groupId: goal.groupId,
-        ownerEmployeeId: goal.ownerEmployeeId,
-        workDir: goal.workDir ?? null,
-        scheduleKind: goal.scheduleKind,
-        scheduleValue: goal.scheduleValue,
-        maxHops: goal.maxHops,
-        dailyTurnBudget: goal.dailyTurnBudget,
-        dailyTokenBudget: goal.dailyTokenBudget,
-        stallTimeoutMinutes: goal.stallTimeoutMinutes,
-        currentState: goal.currentState,
-      });
-      notify(`已将「${goal.title}」标记为已完成`, "success");
-      await loadAll();
-      if (expandedIds[goal.id]) {
-        void loadBoardDetail(goal.id);
-      }
-    } catch (err) {
-      notify(`更新目标状态失败：${errText(err)}`, "error");
-    }
-  };
-
   const handleDelete = async (goal: Goal) => {
     const ok = await confirm({
       title: "删除长期目标",
-      message: `确定要删除「${goal.title}」吗？其下里程碑与事件将被清理，群聊历史与任务本体不会被删除。`,
+      message: `确定要删除「${goal.title}」吗？其下里程碑与事件将被清理，关联任务会停用自动执行并保留任务本体。`,
       confirmLabel: "删除",
       danger: true,
     });
@@ -704,8 +697,8 @@ export default function GoalsView({
         acceptanceCriteria: msForm.acceptanceCriteria.trim(),
         verifyCmd: msForm.verifyCmd.trim() || null,
         status: msForm.status,
-        ownerEmployeeId: msForm.ownerEmployeeId.trim() || null,
-        reviewerEmployeeId: msForm.reviewerEmployeeId.trim() || null,
+        ownerEmployeeId: msForm.ownerEmployeeId.trim(),
+        reviewerEmployeeId: msForm.reviewerEmployeeId.trim(),
         requireReview: msForm.requireReview,
       };
       await api.upsertGoalMilestones(msModalGoalId, [payload]);
@@ -722,12 +715,7 @@ export default function GoalsView({
   };
 
   const handleCycleMilestoneStatus = async (goalId: string, ms: GoalMilestone) => {
-    const nextStatus =
-      ms.status === "completed"
-        ? "in_progress"
-        : ms.status === "in_progress"
-          ? "completed"
-          : "in_progress";
+    const nextStatus = "in_progress";
     try {
       await api.upsertGoalMilestones(goalId, [
         {
@@ -750,7 +738,7 @@ export default function GoalsView({
   const handleDeleteMilestone = async (goalId: string, ms: GoalMilestone) => {
     const ok = await confirm({
       title: "删除里程碑",
-      message: `确定删除里程碑「M${ms.seq}. ${ms.title}」吗？已绑定的任务将保留但解除该里程碑关联。`,
+      message: `确定删除里程碑「M${ms.seq}. ${ms.title}」吗？只能移除规划中尚未绑定任务或验收项的阶段。`,
       confirmLabel: "删除",
       danger: true,
     });
@@ -1283,6 +1271,7 @@ export default function GoalsView({
                             </div>
                           ) : detail ? (
                             <>
+                              <GoalOversightPanel detail={detail} employees={employees} notify={notify} refresh={() => loadBoardDetail(goal.id)} />
                               {/* 里程碑列表 */}
                               <div>
                                 <div className="mb-1.5 flex items-center justify-between">
@@ -1322,7 +1311,7 @@ export default function GoalsView({
                                               <div className="flex flex-wrap items-center gap-1.5">
                                                 <button
                                                   type="button"
-                                                  title="点击快速切换状态"
+                                                  title="开始或恢复里程碑" disabled={ms.status !== "pending" && ms.status !== "blocked"}
                                                   onClick={() =>
                                                     void handleCycleMilestoneStatus(goal.id, ms)
                                                   }
@@ -1351,7 +1340,7 @@ export default function GoalsView({
                                                     审核：{ms.reviewerEmployeeId ? (employeeMap.get(ms.reviewerEmployeeId)?.name ?? ms.reviewerEmployeeId) : "自动指派审核岗"}
                                                   </span>
                                                 ) : null}
-                                                {ms.reviewTaskId ? (
+                                                {ms.status === "verifying" && ms.reviewTaskId ? (
                                                   <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">
                                                     审查任务进行中
                                                   </span>
@@ -1595,16 +1584,6 @@ export default function GoalsView({
                           {goal.status === "active" ? <Pause size={12} /> : <Play size={12} />}
                         </button>
                       ) : null}
-                      {goal.status !== "completed" ? (
-                        <button
-                          type="button"
-                          title="标记目标已完成"
-                          onClick={() => void handleMarkCompleted(goal)}
-                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-emerald-600 transition hover:bg-emerald-50"
-                        >
-                          <CheckCircle2 size={12} />
-                        </button>
-                      ) : null}
                       <button
                         type="button"
                         title="编辑目标"
@@ -1726,7 +1705,7 @@ export default function GoalsView({
               >
                 <option value="active">进行中</option>
                 <option value="paused">已暂停</option>
-                <option value="completed">已完成</option>
+
               </select>
             </Field>
             <Field label="规划阶段" hint="选「先规划待审批」会先产出里程碑再等你批准">
@@ -1742,9 +1721,9 @@ export default function GoalsView({
               >
                 <option value="planning">规划拆解中（先拆解计划，提交审批）</option>
                 <option value="awaiting_approval">待审批计划（暂停自动执行）</option>
-                <option value="executing">执行推进中（直接按计划执行）</option>
-                <option value="verifying">待整体验收</option>
-                <option value="completed">已验收完成</option>
+                {editingGoal?.planningPhase === "executing" && <option value="executing">执行推进中</option>}
+                {editingGoal?.planningPhase === "verifying" && <option value="verifying">待整体验收</option>}
+
               </select>
             </Field>
           </div>
@@ -1826,16 +1805,16 @@ export default function GoalsView({
                 className={inputClass}
               />
             </Field>
-            <Field label="停滞告警阈值（分钟）" hint="默认 120">
+            <Field label="停滞告警阈值（分钟）" hint="默认 120，填 0 关闭告警，启用时最少 5 分钟">
               <input
                 type="number"
-                min={5}
+                min={0}
                 max={1440}
                 value={form.stallTimeoutMinutes}
                 onChange={(e) =>
                   setForm((p) => ({
                     ...p,
-                    stallTimeoutMinutes: Math.max(5, Number(e.target.value) || 120),
+                    stallTimeoutMinutes: Math.max(0, Number(e.target.value)),
                   }))
                 }
                 className={inputClass}
@@ -1874,7 +1853,7 @@ export default function GoalsView({
             >
               取消
             </SecondaryButton>
-            <PrimaryButton onClick={() => void handleSaveMilestone()} disabled={savingMs}>
+            <PrimaryButton onClick={() => void handleSaveMilestone()} disabled={savingMs || msForm.status === "verifying" || msForm.status === "completed"}>
               {savingMs ? "保存中…" : editingMs ? "保存里程碑" : "添加里程碑"}
             </PrimaryButton>
           </>
@@ -1910,8 +1889,8 @@ export default function GoalsView({
                 >
                   <option value="pending">待启动 (pending)</option>
                   <option value="in_progress">进行中 (in_progress)</option>
-                  <option value="verifying">验收中 (verifying)</option>
-                  <option value="completed">已完成 (completed)</option>
+                  {msForm.status === "verifying" && <option disabled value="verifying">验收中，请先选择可编辑状态</option>}
+                  {msForm.status === "completed" && <option disabled value="completed">已完成，修改需重新选择状态并审批</option>}
                   <option value="blocked">已阻塞 (blocked)</option>
                 </select>
               </Field>

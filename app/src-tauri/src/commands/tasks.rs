@@ -250,6 +250,10 @@ pub fn update_task(
         return Err("任务正在执行，无法编辑".to_string());
     }
     let mut updated = make_task(&state, input)?;
+    updated.goal_id = existing.goal_id.clone();
+    updated.milestone_id = existing.milestone_id.clone();
+    updated.source_group_id = existing.source_group_id.clone();
+    updated.source_message_id = existing.source_message_id.clone();
     updated.id = existing.id.clone();
     updated.status = existing.status.clone();
     updated.output_dir = existing.output_dir.clone();
@@ -269,6 +273,10 @@ pub fn update_task(
             );
         }
         db::update_task(&conn, &updated)?;
+        // 目标内容变更可能触发重新审批，返回触发器写回的实际状态。
+        if updated.goal_id.is_some() {
+            updated = db::get_task(&conn, &id)?.ok_or("任务不存在")?;
+        }
     }
     let _ = app.emit(
         "tasks-changed",

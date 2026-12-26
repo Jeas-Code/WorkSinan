@@ -1232,7 +1232,7 @@ async fn wait_upstream_tasks_for_relay(
             for tid in task_ids {
                 if let Ok(Some(task)) = db::get_task(&conn, tid) {
                     match task.status.as_str() {
-                        "running" | "todo" => active_ids.push(tid.clone()),
+                        "running" | "todo" | "waiting_review" => active_ids.push(tid.clone()),
                         "failed" => failed_titles.push(task.title),
                         _ => {}
                     }
@@ -1499,6 +1499,10 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                         None
                     };
                     if status == "done" && !is_silent && needs_human_attention(&display_content) {
+                        if let (Some(gid), Ok(conn)) = (&state_goal_id, ctx.db.lock()) {
+                            let _ =
+                                crate::goal_engine::policy::decision(&conn, gid, &display_content);
+                        }
                         let sink = AppSink {
                             app: ctx.app.clone(),
                         };
@@ -1551,6 +1555,16 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 }
             }
 
+            // Only acknowledge after the final successful hand-off persisted.
+            if final_status == "done"
+                && finished_msg.is_some()
+                && queue.is_empty()
+                && ctx.user_message.sender_id == "goal_event_wakeup"
+            {
+                if let Ok(conn) = ctx.db.lock() {
+                    let _=conn.execute("UPDATE goal_events SET handled=1,handled_at=?1 WHERE lease_message=?2 AND handled=0",rusqlite::params![db::now_string(),ctx.user_message.id]);
+                }
+            }
             if queue.is_empty() {
                 continue;
             }
@@ -1607,6 +1621,7 @@ pub fn trigger_goal_heartbeat(
         let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
         let goal =
             db::get_goal(&conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
+        crate::goal_engine::policy::active(&conn, goal_id)?;
         let next_at = db::compute_next_run(&goal.schedule_kind, &goal.schedule_value)?;
 
         // 无论后续是否因预算耗尽跳过，定时触发时都必须推进下次心跳时间，防止调度器每分钟空转
@@ -1614,7 +1629,7 @@ pub fn trigger_goal_heartbeat(
             db::mark_goal_heartbeat(&conn, &goal.id, &now, &next_at)?;
         }
 
-        if !manual && goal.planning_phase == "awaiting_approval" {
+        if goal.status != "active" || goal.planning_phase == "awaiting_approval" {
             return Err("长期目标正在等待用户审批执行计划".to_string());
         }
         if !manual && goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
@@ -1712,9 +1727,9 @@ pub fn trigger_goal_heartbeat(
             "每日自动巡检"
         };
         let phase_guidance = match goal.planning_phase.as_str() {
-            "planning" => "请执行以下规划动作（先规划后执行，等待人工审批）：\n1. 调研代码库、文档与现有上下文，设计清晰的阶段里程碑（每个里程碑包含验收标准与可选自动验收命令 `verify_cmd`）；\n2. 调用 `upsert_goal_milestones` 写入里程碑清单，并将 `planning_phase` 同步更新为 `awaiting_approval`；\n3. 在未获人工批准前，暂不派发重度写入或高风险后台任务；请在回复中用 `[[NEED_HUMAN]]` 简要呈现计划摘要，等待用户在目标看板点击「批准计划」；\n4. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标状态。",
+            "planning" => "请执行以下规划动作（先规划后执行，等待人工审批）。先核对资料、权限和成功标准，说明未知条件、预计用量、阶段负责人和独立审核人。没有可靠口径或权限时调用 request_goal_decision。\n1. 调研代码库、文档与现有上下文，设计清晰的阶段里程碑（每个里程碑包含验收标准与可选自动验收命令 `verify_cmd`）；\n2. 调用 `upsert_goal_milestones` 写入里程碑清单，并将 `planning_phase` 同步更新为 `awaiting_approval`；\n3. 在未获人工批准前，暂不派发重度写入或高风险后台任务；请在回复中用 `[[NEED_HUMAN]]` 简要呈现计划摘要，等待用户在目标看板点击「批准计划」；\n4. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标状态。",
             "verifying" => "请执行以下整体验收动作：\n1. 全部阶段里程碑已完成，请调用 `get_goal_board` 对照目标总验收标准核验最终交付物与测试结果；\n2. 若发现遗漏请补充任务或里程碑；若全部达标，输出完整交付总结并标记 `[[NEED_HUMAN]]` 请用户在目标看板确认整体验收完成；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新验收结论。",
-            _ => "请执行以下动作：\n1. 可先调用 `get_goal_board` 核查目标看板；若尚未拆解阶段里程碑，调用 `upsert_goal_milestones` 建立或更新里程碑；\n2. 拆解具体工作时调用 `create_subtask` 并绑定 `goal_id` / `milestone_id`，必要时直接 `dispatch_task` 或 `@对方handle` 移交同事；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标最新状态；\n4. 若一切正常且无新动作，直接回复 `[[SILENT]]`。",
+            _ => "请执行以下动作：\n1. 可先调用 `get_goal_board` 核查目标看板；若尚未拆解阶段里程碑，调用 `upsert_goal_milestones` 建立或更新里程碑；\n2. 检查已生成的阶段工作单，不得重复派工。出现新证据时可以用 upsert_goal_milestones 的 revision_reason 说明原因，只调整尚未开工阶段的顺序或授权负责人。仅在有新证据或缺项时调用 `create_subtask` 并绑定 `goal_id` / `milestone_id`，必要时直接 `dispatch_task` 或 `@对方handle` 移交同事；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标最新状态；\n4. 若一切正常且无新动作，直接回复 `[[SILENT]]`。",
         };
         let content = format!(
             "📌 **长期目标{mode_label}：{title}**（ID: `{gid}` | 阶段：`{phase}`）\n\n@{handle} 请作为本次站会牵头人，结合当前进展、里程碑与关联任务状态开展巡检：\n\n**目标说明**\n{desc}\n\n**阶段里程碑**\n{milestones_md}\n\n**当前状态看板**\n{state_preview}\n\n**关联后台任务**\n{recent_tasks_md}\n\n{phase_guidance}",
@@ -1810,11 +1825,9 @@ pub fn trigger_goal_event_wakeup(
 
         let event_ids: Vec<String> = pending_events.iter().map(|e| e.id.clone()).collect();
         if goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
-            let _ = db::mark_goal_events_handled(&conn, &event_ids);
             return Err("今日自主协作轮次预算已用完，跳过事件唤醒".to_string());
         }
         if db::is_goal_token_budget_exceeded(&goal, &today) {
-            let _ = db::mark_goal_events_handled(&conn, &event_ids);
             return Err("今日长期目标 Token 预算已用完，跳过事件唤醒".to_string());
         }
 
@@ -1827,7 +1840,6 @@ pub fn trigger_goal_event_wakeup(
             .filter(|e| member_set.is_empty() || member_set.contains(e.id.as_str()))
             .collect();
         if members.is_empty() {
-            let _ = db::mark_goal_events_handled(&conn, &event_ids);
             return Err("目标所属群组暂无已启用的数字员工".to_string());
         }
         let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
@@ -1842,8 +1854,6 @@ pub fn trigger_goal_event_wakeup(
             .cloned()
             .unwrap_or_else(|| members[0].clone());
 
-        db::mark_goal_event_wakeup(&conn, &goal.id, &now)?;
-        db::mark_goal_events_handled(&conn, &event_ids)?;
         let milestones_md = if milestones.is_empty() {
             "（暂无里程碑）".to_string()
         } else {
@@ -1939,7 +1949,13 @@ pub fn trigger_goal_event_wakeup(
             created_at: now.clone(),
             updated_at: now,
         };
-        db::insert_chat_message(&conn, &kickoff)?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        db::insert_chat_message(&tx, &kickoff)?;
+        db::mark_goal_event_wakeup(&tx, &goal.id, &kickoff.created_at)?;
+        for id in event_ids {
+            tx.execute("UPDATE goal_events SET lease_message=?1,lease_until=datetime('now','localtime','+30 minutes') WHERE id=?2 AND handled=0",rusqlite::params![kickoff.id,id]).map_err(|e|e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         (
             group,
             vec![owner],
@@ -3771,6 +3787,22 @@ async fn run_cloud_llm_reply(
                 break;
             }
             let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            if let (Some(gid), Some(obj)) = (active_goal_id, args.as_object_mut()) {
+                if matches!(
+                    tc.name.as_str(),
+                    "create_subtask"
+                        | "get_goal_board"
+                        | "upsert_goal_milestones"
+                        | "submit_fact_candidate"
+                        | "list_canonical_facts"
+                        | "list_conflict_tickets"
+                        | "request_goal_decision"
+                        | "submit_goal_evidence"
+                        | "record_metric_observation"
+                ) {
+                    obj.insert("goal_id".to_string(), json!(gid));
+                }
+            }
             if tc.name == "create_subtask" {
                 if let Some(obj) = args.as_object_mut() {
                     obj.entry("employee_id".to_string())
@@ -3780,15 +3812,6 @@ async fn run_cloud_llm_reply(
                     obj.entry("source_message_id".to_string())
                         .or_insert_with(|| json!(reply_id));
                     if let Some(gid) = active_goal_id {
-                        let missing_goal = obj
-                            .get("goal_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or_default()
-                            .is_empty();
-                        if missing_goal {
-                            obj.insert("goal_id".to_string(), json!(gid));
-                        }
                         let missing_ms = obj
                             .get("milestone_id")
                             .and_then(Value::as_str)
@@ -3819,23 +3842,6 @@ async fn run_cloud_llm_reply(
                         .or_insert_with(|| json!(employee.id));
                     obj.entry("reviewer".to_string())
                         .or_insert_with(|| json!(employee.name));
-                }
-            } else if matches!(
-                tc.name.as_str(),
-                "submit_fact_candidate" | "list_canonical_facts" | "list_conflict_tickets"
-            ) {
-                if let Some(gid) = active_goal_id {
-                    if let Some(obj) = args.as_object_mut() {
-                        let missing = obj
-                            .get("goal_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or_default()
-                            .is_empty();
-                        if missing {
-                            obj.insert("goal_id".to_string(), json!(gid));
-                        }
-                    }
                 }
             }
             let call_line = format!("[工具调用] {}({})", tc.name, tc.arguments);

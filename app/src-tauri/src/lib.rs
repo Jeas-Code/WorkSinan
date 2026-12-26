@@ -8,6 +8,7 @@ pub mod cloud_llm;
 pub mod commands;
 pub mod config;
 pub mod db;
+pub mod goal_engine;
 pub mod im_push;
 pub mod import;
 pub mod logging;
@@ -781,6 +782,8 @@ pub fn run() {
             commands::chat::read_chat_attachment,
             commands::chat::save_chat_to_knowledge,
             commands::chat::save_chat_to_project_memory,
+            commands::goals::configure_goal_objective,
+            commands::goals::resolve_goal_decision,
             commands::goals::list_goals,
             commands::goals::get_goal_board_detail,
             commands::goals::create_goal,

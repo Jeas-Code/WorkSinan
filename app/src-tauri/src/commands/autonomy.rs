@@ -981,6 +981,12 @@ fn build_daily_digest_goals(
     let mut items: Vec<(u8, String, DigestGoalItem)> = Vec::new();
     let mut goals_needing_human = 0usize;
 
+    let mut active_by_group = std::collections::HashMap::new();
+    for item in goals.iter().filter(|g| g.status == "active") {
+        *active_by_group
+            .entry(item.group_id.clone())
+            .or_insert(0usize) += 1;
+    }
     for g in goals {
         if g.status == "archived" {
             continue;
@@ -999,7 +1005,8 @@ fn build_daily_digest_goals(
             });
         let needs_human = g.status != "completed"
             && (g.planning_phase == "awaiting_approval"
-                || group_flagged
+                || conn.query_row("SELECT EXISTS(SELECT 1 FROM goal_decisions WHERE goal_id=?1 AND answer IS NULL AND version=(SELECT COALESCE(MAX(version),0) FROM goal_policies WHERE goal_id=?1))",[&g.id],|r|r.get::<_,bool>(0)).unwrap_or(false)
+                || (group_flagged && active_by_group.get(&g.group_id)==Some(&1))
                 || crate::chat_orchestrator::needs_human_attention(&g.current_state));
         if needs_human {
             goals_needing_human += 1;

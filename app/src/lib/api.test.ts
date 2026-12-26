@@ -28,3 +28,15 @@ describe("api 外观同步命令参数契约", () => {
     expect(invoke).toHaveBeenCalledWith("get_app_appearance");
   });
 });
+describe("目标审批与证据参数", () => {
+  it("审批携带用户实际核对的版本，回复仅作用于对应决策", async () => {
+    await api.approveGoalPlan("g", "revision", true);
+    expect(invoke).toHaveBeenLastCalledWith("approve_goal_plan", {
+      id: "g", draftVersion: "revision", startNow: true,
+    });
+    await api.resolveGoalDecision("g", "q", "继续");
+    expect(invoke).toHaveBeenLastCalledWith("resolve_goal_decision", {
+      id: "g", decisionId: "q", answer: "继续",
+    });
+  });
+});

@@ -740,6 +740,8 @@ fn apply_remote_task_action(
         let task = db::get_task(&conn, task_id)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("任务不存在: {task_id}")))?;
+        crate::goal_engine::policy::admission(&conn, &task)
+            .map_err(|e| (StatusCode::CONFLICT, e))?;
         let res = match action {
             "clarify" => {
                 if note.trim().is_empty() {

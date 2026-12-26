@@ -184,13 +184,20 @@ pub fn get_active_canonical_fact(
     conn: &Connection,
     subject_key: &str,
 ) -> Result<Option<CanonicalFact>, String> {
+    scoped_fact(conn, subject_key, None)
+}
+fn scoped_fact(
+    conn: &Connection,
+    subject_key: &str,
+    gid: Option<&str>,
+) -> Result<Option<CanonicalFact>, String> {
     let key = normalize_subject_key(subject_key);
     conn.query_row(
         "SELECT id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
                 source_quote, version, status, approved_by, work_dir, created_at, updated_at, goal_id
          FROM canonical_facts
-         WHERE subject_key = ?1 AND status = 'active'",
-        params![key],
+         WHERE subject_key = ?1 AND status = 'active' AND goal_id IS ?2",
+        params![key,gid],
         map_canonical_fact,
     )
     .optional()
@@ -401,7 +408,7 @@ pub fn submit_fact_candidate_for_goal(
         updated_at: now.clone(),
     };
 
-    let existing = get_active_canonical_fact(conn, &norm_key)?;
+    let existing = scoped_fact(conn, &norm_key, clean_gid.as_deref())?;
 
     // 未通过原文引用校验的候选事实：仅留存为 pending 待核验记录，严禁自动晋升或产生误报冲突工单
     if !quote_verified {
@@ -503,9 +510,9 @@ pub fn submit_fact_candidate_for_goal(
                             candidate_value, source_rel_path, source_quote, severity, status,
                             resolution_note, resolved_by, created_at, resolved_at, goal_id
                      FROM conflict_tickets
-                     WHERE status = 'open' AND subject_key = ?1 AND candidate_value = ?2
+                     WHERE status = 'open' AND subject_key = ?1 AND candidate_value = ?2 AND goal_id IS ?3
                      LIMIT 1",
-                    params![norm_key, clean_value],
+                    params![norm_key, clean_value,clean_gid],
                     map_conflict_ticket,
                 )
                 .optional()
@@ -667,7 +674,7 @@ pub fn resolve_conflict_ticket(
             .optional()
             .map_err(|e| format!("读取关联候选事实失败: {e}"))?;
 
-        let existing = get_active_canonical_fact(conn, &ticket.subject_key)?;
+        let existing = scoped_fact(conn, &ticket.subject_key, ticket.goal_id.as_deref())?;
         let (doc_id, pred, wd, gid) = match cand.as_ref() {
             Some(c) => (
                 c.source_doc_id.clone(),
@@ -767,7 +774,7 @@ pub fn resolve_conflict_ticket(
             "UPDATE fact_candidates SET status = 'rejected', updated_at = ?1 WHERE id = ?2",
             params![now, ticket.candidate_id],
         );
-        get_active_canonical_fact(conn, &ticket.subject_key)?
+        scoped_fact(conn, &ticket.subject_key, ticket.goal_id.as_deref())?
     };
 
     conn.execute(

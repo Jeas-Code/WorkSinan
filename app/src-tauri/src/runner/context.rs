@@ -1010,8 +1010,9 @@ pub fn prepare_context_with_options(
         ContextProfile::Light => 10,
         ContextProfile::Standard | ContextProfile::Deep => 20,
     };
-    let canonical_facts = db::list_canonical_facts(
+    let canonical_facts = db::list_canonical_facts_for_goal(
         conn,
+        task.goal_id.as_deref(),
         task.work_dir.as_deref(),
         None,
         Some("active"),
@@ -1041,6 +1042,42 @@ pub fn prepare_context_with_options(
             context.insert_str(pos, &l1_section);
         } else {
             context.push_str(&l1_section);
+        }
+    }
+    // 长期目标权威基线产物注入：优先将前序已完成里程碑冻结的权威交付物注入下游任务上下文，防止跨岗位口径漂移
+    if let Some(ref gid) = task.goal_id {
+        let baselines = db::list_completed_milestone_baselines(conn, gid).unwrap_or_default();
+        if !baselines.is_empty() {
+            let baseline_budget = match profile {
+                ContextProfile::Light => 1_800,
+                ContextProfile::Standard => 3_600,
+                ContextProfile::Deep => 6_000,
+            };
+            let mut used = 0usize;
+            let mut bl_section = String::from(
+                "\n## 已验收里程碑权威基线产物（跨阶段冻结口径）\n\n> 以下为本长期目标前序里程碑已通过验收并冻结的权威交付物，请优先以此为基准；若与早期草稿冲突，以冻结基线为准。\n\n",
+            );
+            for (ms, art) in baselines.iter().take(8) {
+                if used >= baseline_budget {
+                    break;
+                }
+                let mut entry = format!(
+                    "- **M{}. {} / {}**（`{}`）",
+                    ms.seq, ms.title, art.title, art.path
+                );
+                if !art.summary.trim().is_empty() {
+                    let clip: String = art.summary.trim().chars().take(300).collect();
+                    entry.push_str(&format!("：{clip}"));
+                }
+                entry.push('\n');
+                used += entry.chars().count();
+                bl_section.push_str(&entry);
+            }
+            if let Some(pos) = context.find("\n## 关联知识库 / 会议文档\n") {
+                context.insert_str(pos, &bl_section);
+            } else {
+                context.push_str(&bl_section);
+            }
         }
     }
     // 返工轮次自动附带上一轮 RESULT.md 精简基线，帮助 AI 聚焦增量修复而不必重读全部历史

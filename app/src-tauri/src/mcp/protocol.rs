@@ -657,6 +657,10 @@ fn tool_list() -> Value {
                             "type": "string",
                             "description": "可选：关联的本地项目工作目录"
                         },
+                        "goal_id": {
+                            "type": "string",
+                            "description": "可选：关联的长期目标 ID（多领域/非代码目标可按目标隔离与优先召回）"
+                        },
                         "created_by": {
                             "type": "string",
                             "description": "可选：提交来源/数字员工名称，默认 agent"
@@ -671,10 +675,14 @@ fn tool_list() -> Value {
             },
             {
                 "name": "list_canonical_facts",
-                "description": "查询已核验晋升的 L1 规范业务事实列表（canonical_facts），支持按工作目录、关键词与状态过滤",
+                "description": "查询已核验晋升的 L1 规范业务事实列表（canonical_facts），支持按长期目标、工作目录、关键词与状态过滤",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "goal_id": {
+                            "type": "string",
+                            "description": "可选：按关联长期目标 ID 优先过滤"
+                        },
                         "work_dir": {
                             "type": "string",
                             "description": "可选：按关联项目工作目录过滤"
@@ -701,6 +709,10 @@ fn tool_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "goal_id": {
+                            "type": "string",
+                            "description": "可选：按关联长期目标 ID 过滤"
+                        },
                         "status": {
                             "type": "string",
                             "enum": ["open", "accepted_new", "kept_old", "dismissed", "all"],
@@ -793,13 +805,70 @@ fn tool_list() -> Value {
                                         "enum": ["pending", "in_progress", "verifying", "completed", "blocked"],
                                         "description": "可选：里程碑状态，默认 pending"
                                     },
-                                    "blocked_reason": { "type": "string", "description": "可选：阻塞原因（仅 blocked 状态需要）" }
+                                    "blocked_reason": { "type": "string", "description": "可选：阻塞原因（仅 blocked 状态需要）" },
+                                    "owner_employee_id": { "type": "string", "description": "可选：阶段负责数字员工 ID（留空回退目标牵头人）" },
+                                    "reviewer_employee_id": { "type": "string", "description": "可选：指定验收审查员数字员工 ID（留空自动匹配群内审查员）" },
+                                    "require_review": { "type": "boolean", "description": "可选：是否强制走独立审查员语义门禁" }
                                 },
                                 "required": ["title"]
                             }
                         }
                     },
                     "required": ["goal_id", "milestones"]
+                }
+            },
+            {
+                "name": "resolve_milestone_review",
+                "description": "由具备审查员权限的数字员工对处于验收阶段的长期目标里程碑做出通过（approve，冻结权威基线产物并推进下一阶段）或打回（reject，标记 blocked 并触发阶段负责人修复）裁决",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "milestone_id": {
+                            "type": "string",
+                            "description": "待裁决的里程碑 ID"
+                        },
+                        "decision": {
+                            "type": "string",
+                            "enum": ["approve", "reject"],
+                            "description": "裁决结论：approve 通过放行 / reject 打回修复"
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "验收意见或逐条核验摘要"
+                        },
+                        "blocked_reason": {
+                            "type": "string",
+                            "description": "可选：当 decision=reject 时填写具体阻塞/打回原因"
+                        },
+                        "reviewer": {
+                            "type": "string",
+                            "description": "审查数字员工名称或 @handle（例如 晓诗）"
+                        },
+                        "reviewer_employee_id": {
+                            "type": "string",
+                            "description": "可选：审查数字员工 ID"
+                        },
+                        "baseline_paths": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：approve 时指定要冻结为下游权威基线的产物文件路径列表；留空则自动收录本里程碑已完成任务的 RESULT.md"
+                        }
+                    },
+                    "required": ["milestone_id", "decision", "summary"]
+                }
+            },
+            {
+                "name": "compile_goal_report",
+                "description": "为长期目标汇编结构化终版交付报告（汇总各里程碑验收结论、冻结基线产物、任务清单、已核验 L1 事实与未决冲突工单）并落盘至 outputs/goals/<goal_id>/FINAL_REPORT.md",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "goal_id": {
+                            "type": "string",
+                            "description": "长期目标 ID"
+                        }
+                    },
+                    "required": ["goal_id"]
                 }
             }
         ]
@@ -849,6 +918,8 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "resolve_conflict_ticket",
     "get_goal_board",
     "upsert_goal_milestones",
+    "resolve_milestone_review",
+    "compile_goal_report",
 ];
 
 /// 只读权限级别允许的工具集合

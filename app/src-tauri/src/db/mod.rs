@@ -56,19 +56,22 @@ pub use evolution::{
 };
 pub use facts::{
     count_open_conflict_tickets, get_active_canonical_fact, list_canonical_facts,
-    list_conflict_tickets, normalize_for_quote_match, normalize_subject_key,
-    resolve_conflict_ticket, submit_fact_candidate, verify_source_quote, CandidateSubmissionResult,
-    CanonicalFact, ConflictTicket, FactCandidate,
+    list_canonical_facts_for_goal, list_conflict_tickets, list_conflict_tickets_for_goal,
+    normalize_for_quote_match, normalize_subject_key, resolve_conflict_ticket,
+    submit_fact_candidate, submit_fact_candidate_for_goal, verify_source_quote,
+    CandidateSubmissionResult, CanonicalFact, ConflictTicket, FactCandidate,
 };
 pub use goals::{
-    consume_goal_token_budget, consume_goal_turn_budget, delete_goal, delete_goal_milestone,
-    get_goal, get_goal_milestone, insert_goal, is_goal_event_wakeup_cooling_down,
-    is_goal_token_budget_exceeded, list_due_goals, list_goal_milestones, list_goals,
+    complete_goal_verification_db, consume_goal_token_budget, consume_goal_turn_budget,
+    delete_goal, delete_goal_milestone, get_goal, get_goal_milestone, insert_goal,
+    is_goal_event_wakeup_cooling_down, is_goal_token_budget_exceeded, list_active_executing_goals,
+    list_completed_milestone_baselines, list_due_goals, list_goal_milestones, list_goals,
     list_goals_with_pending_events, list_recent_goal_events, list_unhandled_goal_events,
-    mark_goal_event_wakeup, mark_goal_events_handled, mark_goal_heartbeat, record_goal_event,
-    today_date_string, update_goal, update_goal_milestone_status, update_goal_planning_phase,
-    update_goal_state, upsert_goal_milestones, Goal, GoalEvent, GoalInput, GoalMilestone,
-    GoalMilestoneInput,
+    mark_goal_event_wakeup, mark_goal_events_handled, mark_goal_heartbeat, mark_goal_stall_alert,
+    record_goal_event, set_goal_final_report_path, set_goal_milestone_baselines,
+    set_goal_milestone_review_task, today_date_string, update_goal, update_goal_milestone_status,
+    update_goal_planning_phase, update_goal_state, upsert_goal_milestones, Goal, GoalEvent,
+    GoalInput, GoalMilestone, GoalMilestoneInput, MilestoneBaselineArtifact,
 };
 pub use migrations::{init, LATEST_VERSION};
 pub use quick_chat::{

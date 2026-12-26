@@ -44,10 +44,34 @@ pub struct Goal {
     /// 最近一次事件驱动唤醒时间
     #[serde(default)]
     pub last_event_wakeup_at: Option<String>,
+    /// 执行态无活跃任务停滞检测阈值（分钟，0 表示关闭）
+    #[serde(default = "default_stall_timeout_minutes")]
+    pub stall_timeout_minutes: i64,
+    /// 最近一次停滞告警唤醒时间
+    #[serde(default)]
+    pub last_stall_alert_at: Option<String>,
+    /// 终审阶段汇编生成的终版交付报告路径
+    #[serde(default)]
+    pub final_report_path: Option<String>,
 }
 
 fn default_planning_phase() -> String {
     "executing".to_string()
+}
+
+fn default_stall_timeout_minutes() -> i64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneBaselineArtifact {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub title: String,
+    pub path: String,
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +102,8 @@ pub struct GoalInput {
     pub planning_phase: Option<String>,
     #[serde(default)]
     pub daily_token_budget: Option<i64>,
+    #[serde(default)]
+    pub stall_timeout_minutes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +122,21 @@ pub struct GoalMilestone {
     pub completed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 可选阶段负责人（留空回退目标牵头人）
+    #[serde(default)]
+    pub owner_employee_id: Option<String>,
+    /// 可选指定审查员（留空自动匹配群内具备审查权限的员工）
+    #[serde(default)]
+    pub reviewer_employee_id: Option<String>,
+    /// 是否强制走独立审查员门禁
+    #[serde(default)]
+    pub require_review: bool,
+    /// 当前挂载的里程碑验收任务 ID
+    #[serde(default)]
+    pub review_task_id: Option<String>,
+    /// 已冻结的权威基线交付物列表
+    #[serde(default)]
+    pub baseline_artifacts: Vec<MilestoneBaselineArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +157,14 @@ pub struct GoalMilestoneInput {
     pub status: Option<String>,
     #[serde(default)]
     pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub owner_employee_id: Option<String>,
+    #[serde(default)]
+    pub reviewer_employee_id: Option<String>,
+    #[serde(default)]
+    pub require_review: Option<bool>,
+    #[serde(default)]
+    pub baseline_artifacts: Option<Vec<MilestoneBaselineArtifact>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,9 +180,9 @@ pub struct GoalEvent {
     pub handled_at: Option<String>,
 }
 
-const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(planning_phase,'executing'), COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), last_event_wakeup_at";
+const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(planning_phase,'executing'), COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), last_event_wakeup_at, COALESCE(stall_timeout_minutes,30), last_stall_alert_at, final_report_path";
 
-const MILESTONE_COLUMNS: &str = "id, goal_id, seq, title, COALESCE(description,''), COALESCE(acceptance_criteria,''), verify_cmd, status, blocked_reason, completed_at, COALESCE(created_at,''), COALESCE(updated_at,'')";
+const MILESTONE_COLUMNS: &str = "id, goal_id, seq, title, COALESCE(description,''), COALESCE(acceptance_criteria,''), verify_cmd, status, blocked_reason, completed_at, COALESCE(created_at,''), COALESCE(updated_at,''), owner_employee_id, reviewer_employee_id, COALESCE(require_review,0), review_task_id, COALESCE(baseline_artifacts,'[]')";
 
 const EVENT_COLUMNS: &str =
     "id, goal_id, event_type, source_task_id, COALESCE(payload_json,'{}'), handled, COALESCE(created_at,''), handled_at";
@@ -163,10 +212,16 @@ fn goal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         daily_token_budget: row.get(20)?,
         tokens_used_today: row.get(21)?,
         last_event_wakeup_at: row.get(22)?,
+        stall_timeout_minutes: row.get(23)?,
+        last_stall_alert_at: row.get(24)?,
+        final_report_path: row.get(25)?,
     })
 }
 
 fn milestone_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalMilestone> {
+    let baseline_raw: String = row.get(16)?;
+    let baseline_artifacts: Vec<MilestoneBaselineArtifact> =
+        serde_json::from_str(&baseline_raw).unwrap_or_default();
     Ok(GoalMilestone {
         id: row.get(0)?,
         goal_id: row.get(1)?,
@@ -180,6 +235,11 @@ fn milestone_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalMilestone
         completed_at: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        owner_employee_id: row.get(12)?,
+        reviewer_employee_id: row.get(13)?,
+        require_review: row.get::<_, i64>(14)? != 0,
+        review_task_id: row.get(15)?,
+        baseline_artifacts,
     })
 }
 
@@ -354,11 +414,14 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
         daily_token_budget: input.daily_token_budget.unwrap_or(0).max(0),
         tokens_used_today: 0,
         last_event_wakeup_at: None,
+        stall_timeout_minutes: input.stall_timeout_minutes.unwrap_or(30).clamp(0, 1440),
+        last_stall_alert_at: None,
+        final_report_path: None,
     };
 
     conn.execute(
-        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at, stall_timeout_minutes, last_stall_alert_at, final_report_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             goal.id,
             goal.title,
@@ -383,6 +446,9 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
             goal.daily_token_budget,
             goal.tokens_used_today,
             goal.last_event_wakeup_at,
+            goal.stall_timeout_minutes,
+            goal.last_stall_alert_at,
+            goal.final_report_path,
         ],
     )
     .map_err(|e| format!("创建长期目标失败: {e}"))?;
@@ -441,6 +507,10 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
         .daily_token_budget
         .unwrap_or(existing.daily_token_budget)
         .max(0);
+    let stall_timeout_minutes = input
+        .stall_timeout_minutes
+        .unwrap_or(existing.stall_timeout_minutes)
+        .clamp(0, 1440);
     let current_state = input
         .current_state
         .as_deref()
@@ -456,7 +526,7 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
     let now = now_string();
 
     conn.execute(
-        "UPDATE goals SET title=?1, description=?2, success_criteria=?3, status=?4, group_id=?5, owner_employee_id=?6, work_dir=?7, schedule_kind=?8, schedule_value=?9, max_hops=?10, daily_turn_budget=?11, current_state=?12, next_heartbeat_at=?13, updated_at=?14, planning_phase=?15, daily_token_budget=?16 WHERE id=?17",
+        "UPDATE goals SET title=?1, description=?2, success_criteria=?3, status=?4, group_id=?5, owner_employee_id=?6, work_dir=?7, schedule_kind=?8, schedule_value=?9, max_hops=?10, daily_turn_budget=?11, current_state=?12, next_heartbeat_at=?13, updated_at=?14, planning_phase=?15, daily_token_budget=?16, stall_timeout_minutes=?17 WHERE id=?18",
         params![
             title,
             input.description.trim(),
@@ -474,6 +544,7 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
             now,
             planning_phase,
             daily_token_budget,
+            stall_timeout_minutes,
             id,
         ],
     )
@@ -689,6 +760,18 @@ pub fn upsert_goal_milestones(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let owner_employee_id = item
+            .owner_employee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let reviewer_employee_id = item
+            .reviewer_employee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         let existing = match item.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(mid) => get_goal_milestone(conn, mid)?,
@@ -704,8 +787,25 @@ pub fn upsert_goal_milestones(
             } else {
                 None
             };
+            let eff_owner = if item.owner_employee_id.is_some() {
+                owner_employee_id
+            } else {
+                prev.owner_employee_id
+            };
+            let eff_reviewer = if item.reviewer_employee_id.is_some() {
+                reviewer_employee_id
+            } else {
+                prev.reviewer_employee_id
+            };
+            let eff_require_review = item.require_review.unwrap_or(prev.require_review);
+            let eff_baselines = item
+                .baseline_artifacts
+                .as_ref()
+                .unwrap_or(&prev.baseline_artifacts);
+            let baselines_json =
+                serde_json::to_string(eff_baselines).unwrap_or_else(|_| "[]".to_string());
             conn.execute(
-                "UPDATE goal_milestones SET seq=?1, title=?2, description=?3, acceptance_criteria=?4, verify_cmd=?5, status=?6, blocked_reason=?7, completed_at=?8, updated_at=?9 WHERE id=?10",
+                "UPDATE goal_milestones SET seq=?1, title=?2, description=?3, acceptance_criteria=?4, verify_cmd=?5, status=?6, blocked_reason=?7, completed_at=?8, updated_at=?9, owner_employee_id=?10, reviewer_employee_id=?11, require_review=?12, baseline_artifacts=?13 WHERE id=?14",
                 params![
                     seq,
                     title,
@@ -716,6 +816,10 @@ pub fn upsert_goal_milestones(
                     blocked_reason,
                     completed_at,
                     now,
+                    eff_owner,
+                    eff_reviewer,
+                    if eff_require_review { 1 } else { 0 },
+                    baselines_json,
                     prev.id,
                 ],
             )
@@ -733,9 +837,15 @@ pub fn upsert_goal_milestones(
             } else {
                 None
             };
+            let eff_require_review = item.require_review.unwrap_or(false);
+            let baselines_json = item
+                .baseline_artifacts
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_else(|| "[]".to_string());
             conn.execute(
-                "INSERT INTO goal_milestones (id, goal_id, seq, title, description, acceptance_criteria, verify_cmd, status, blocked_reason, completed_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO goal_milestones (id, goal_id, seq, title, description, acceptance_criteria, verify_cmd, status, blocked_reason, completed_at, created_at, updated_at, owner_employee_id, reviewer_employee_id, require_review, review_task_id, baseline_artifacts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL, ?16)",
                 params![
                     mid,
                     gid,
@@ -749,6 +859,10 @@ pub fn upsert_goal_milestones(
                     completed_at,
                     now,
                     now,
+                    owner_employee_id,
+                    reviewer_employee_id,
+                    if eff_require_review { 1 } else { 0 },
+                    baselines_json,
                 ],
             )
             .map_err(|e| format!("创建目标里程碑失败: {e}"))?;
@@ -980,6 +1094,117 @@ pub fn is_goal_event_wakeup_cooling_down(
     elapsed >= 0 && elapsed < cooldown_secs
 }
 
+pub fn set_goal_milestone_review_task(
+    conn: &Connection,
+    milestone_id: &str,
+    review_task_id: Option<&str>,
+) -> Result<(), String> {
+    let clean = review_task_id.map(str::trim).filter(|s| !s.is_empty());
+    conn.execute(
+        "UPDATE goal_milestones SET review_task_id=?1, updated_at=?2 WHERE id=?3",
+        params![clean, now_string(), milestone_id],
+    )
+    .map_err(|e| format!("更新里程碑验收任务关联失败: {e}"))?;
+    Ok(())
+}
+
+pub fn set_goal_milestone_baselines(
+    conn: &Connection,
+    milestone_id: &str,
+    baselines: &[MilestoneBaselineArtifact],
+) -> Result<GoalMilestone, String> {
+    let json_str = serde_json::to_string(baselines).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "UPDATE goal_milestones SET baseline_artifacts=?1, updated_at=?2 WHERE id=?3",
+        params![json_str, now_string(), milestone_id],
+    )
+    .map_err(|e| format!("更新里程碑基线产物失败: {e}"))?;
+    get_goal_milestone(conn, milestone_id)?
+        .ok_or_else(|| format!("目标里程碑不存在: {milestone_id}"))
+}
+
+pub fn mark_goal_stall_alert(conn: &Connection, id: &str, alert_at: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE goals SET last_stall_alert_at=?1, updated_at=?1 WHERE id=?2",
+        params![alert_at, id],
+    )
+    .map_err(|e| format!("更新长期目标停滞告警时间失败: {e}"))?;
+    Ok(())
+}
+
+pub fn set_goal_final_report_path(
+    conn: &Connection,
+    id: &str,
+    path: Option<&str>,
+) -> Result<(), String> {
+    let clean = path.map(str::trim).filter(|s| !s.is_empty());
+    conn.execute(
+        "UPDATE goals SET final_report_path=?1, updated_at=?2 WHERE id=?3",
+        params![clean, now_string(), id],
+    )
+    .map_err(|e| format!("更新长期目标终版交付报告路径失败: {e}"))?;
+    Ok(())
+}
+
+pub fn complete_goal_verification_db(conn: &Connection, id: &str) -> Result<Goal, String> {
+    let existing = get_goal(conn, id)?.ok_or_else(|| format!("长期目标不存在: {id}"))?;
+    let now = now_string();
+    conn.execute(
+        "UPDATE goals SET planning_phase='completed', status='completed', next_heartbeat_at=NULL, updated_at=?1 WHERE id=?2",
+        params![now, id],
+    )
+    .map_err(|e| format!("标记长期目标验收完成失败: {e}"))?;
+    let _ = record_goal_event(
+        conn,
+        id,
+        "goal_completed",
+        None,
+        &serde_json::json!({ "title": existing.title, "finalReportPath": existing.final_report_path })
+            .to_string(),
+    );
+    get_goal(conn, id)?.ok_or_else(|| "读取已完成长期目标失败".to_string())
+}
+
+/// 列出所有处于活跃执行态且启用了停滞检测的长期目标
+pub fn list_active_executing_goals(conn: &Connection) -> Result<Vec<Goal>, String> {
+    let today = today_date_string();
+    let sql = format!(
+        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND planning_phase = 'executing' AND COALESCE(stall_timeout_minutes, 30) > 0 ORDER BY updated_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], goal_from_row)
+        .map_err(|e| e.to_string())?;
+    let mut goals = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for g in &mut goals {
+        if g.turns_date != today {
+            g.turns_used_today = 0;
+            g.tokens_used_today = 0;
+        }
+    }
+    Ok(goals)
+}
+
+/// 列出目标下所有已完成里程碑冻结的权威基线产物（按里程碑序号升序）
+pub fn list_completed_milestone_baselines(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Vec<(GoalMilestone, MilestoneBaselineArtifact)>, String> {
+    let milestones = list_goal_milestones(conn, goal_id)?;
+    let mut out = Vec::new();
+    for m in milestones {
+        if m.status != "completed" || m.baseline_artifacts.is_empty() {
+            continue;
+        }
+        for art in m.baseline_artifacts.clone() {
+            out.push((m.clone(), art));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,6 +1232,7 @@ mod tests {
                 current_state: Some("阶段一：准备建表".to_string()),
                 planning_phase: Some("planning".to_string()),
                 daily_token_budget: Some(50_000),
+                stall_timeout_minutes: None,
             },
         )
         .expect("创建长期目标应成功");
@@ -1085,6 +1311,7 @@ mod tests {
                 current_state: None,
                 planning_phase: Some("executing".to_string()),
                 daily_token_budget: None,
+                stall_timeout_minutes: None,
             },
         )
         .unwrap();
@@ -1102,6 +1329,10 @@ mod tests {
                     verify_cmd: Some("cargo test migrations".to_string()),
                     status: Some("in_progress".to_string()),
                     blocked_reason: None,
+                    owner_employee_id: None,
+                    reviewer_employee_id: None,
+                    require_review: None,
+                    baseline_artifacts: None,
                 },
                 GoalMilestoneInput {
                     id: None,
@@ -1112,6 +1343,10 @@ mod tests {
                     verify_cmd: None,
                     status: None,
                     blocked_reason: None,
+                    owner_employee_id: None,
+                    reviewer_employee_id: None,
+                    require_review: None,
+                    baseline_artifacts: None,
                 },
             ],
         )

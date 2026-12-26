@@ -39,9 +39,11 @@ import type {
   GitSyncStatus,
   Goal,
   GoalBoardDetail,
+  GoalFinalReport,
   GoalInput,
   GoalMilestone,
   GoalMilestoneInput,
+  MilestoneBaselineArtifact,
   ImPushConfig,
   ImportResult,
   McpClient,
@@ -639,6 +641,18 @@ export const api = {
     invoke<Goal>("approve_goal_plan", { id, startNow }),
   requestGoalPlanRevision: (id: string, feedback: string) =>
     invoke<Goal>("request_goal_plan_revision", { id, feedback }),
+  updateGoalMilestoneBaselines: (
+    milestoneId: string,
+    baselines: MilestoneBaselineArtifact[],
+  ) =>
+    invoke<GoalMilestone>("update_goal_milestone_baselines", {
+      milestoneId,
+      baselines,
+    }),
+  compileGoalFinalReport: (id: string) =>
+    invoke<GoalFinalReport>("compile_goal_final_report", { id }),
+  completeGoalVerification: (id: string, saveToKb = false) =>
+    invoke<Goal>("complete_goal_verification", { id, saveToKb }),
   deleteGoal: (id: string) => invoke<boolean>("delete_goal", { id }),
   runGoalHeartbeatNow: (id: string) =>
     invoke<ChatMessage>("run_goal_heartbeat_now", { id }),

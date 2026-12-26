@@ -493,6 +493,42 @@ pub fn build_chat_context_md_for_hop(
                     ));
                 }
             }
+            let baselines = db::list_completed_milestone_baselines(conn, &g.id).unwrap_or_default();
+            if !baselines.is_empty() {
+                out.push_str("\n#### 已验收权威基线产物\n\n");
+                for (ms, art) in baselines.iter().take(6) {
+                    let sum = if art.summary.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "：{}",
+                            art.summary.trim().chars().take(160).collect::<String>()
+                        )
+                    };
+                    out.push_str(&format!(
+                        "- M{}. {} / **{}** (`{}`){}\n",
+                        ms.seq, ms.title, art.title, art.path, sum
+                    ));
+                }
+            }
+            let goal_facts = db::list_canonical_facts_for_goal(
+                conn,
+                Some(&g.id),
+                g.work_dir.as_deref(),
+                None,
+                Some("active"),
+                8,
+            )
+            .unwrap_or_default();
+            if !goal_facts.is_empty() {
+                out.push_str("\n#### 目标已核验规范事实（L1）\n\n");
+                for f in &goal_facts {
+                    out.push_str(&format!(
+                        "- `{}` = **{}** (v{})\n",
+                        f.subject_key, f.fact_value, f.version
+                    ));
+                }
+            }
             if !g.current_state.trim().is_empty() {
                 let clipped: String = g.current_state.chars().take(4000).collect();
                 out.push_str(&format!(
@@ -1600,17 +1636,21 @@ pub fn trigger_goal_heartbeat(
             return Err("目标所属群组暂无已启用的数字员工".to_string());
         }
 
-        let owner = members
-            .iter()
-            .find(|e| e.id == goal.owner_employee_id)
-            .cloned()
-            .unwrap_or_else(|| members[0].clone());
-
         let eff_work_dir = goal
             .work_dir
             .as_deref()
             .or(group.default_work_dir.as_deref());
         let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
+        let stage_owner_id = milestones
+            .iter()
+            .find(|m| m.status == "blocked")
+            .or_else(|| milestones.iter().find(|m| m.status == "in_progress"))
+            .and_then(|m| m.owner_employee_id.as_deref());
+        let owner = stage_owner_id
+            .and_then(|sid| members.iter().find(|e| e.id == sid))
+            .or_else(|| members.iter().find(|e| e.id == goal.owner_employee_id))
+            .cloned()
+            .unwrap_or_else(|| members[0].clone());
         let milestones_md = if milestones.is_empty() {
             "（尚未拆解阶段里程碑，可调用 `upsert_goal_milestones` 建立里程碑清单）".to_string()
         } else {
@@ -1790,16 +1830,20 @@ pub fn trigger_goal_event_wakeup(
             let _ = db::mark_goal_events_handled(&conn, &event_ids);
             return Err("目标所属群组暂无已启用的数字员工".to_string());
         }
-        let owner = members
+        let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
+        let stage_owner_id = milestones
             .iter()
-            .find(|e| e.id == goal.owner_employee_id)
+            .find(|m| m.status == "blocked")
+            .or_else(|| milestones.iter().find(|m| m.status == "in_progress"))
+            .and_then(|m| m.owner_employee_id.as_deref());
+        let owner = stage_owner_id
+            .and_then(|sid| members.iter().find(|e| e.id == sid))
+            .or_else(|| members.iter().find(|e| e.id == goal.owner_employee_id))
             .cloned()
             .unwrap_or_else(|| members[0].clone());
 
         db::mark_goal_event_wakeup(&conn, &goal.id, &now)?;
         db::mark_goal_events_handled(&conn, &event_ids)?;
-
-        let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
         let milestones_md = if milestones.is_empty() {
             "（暂无里程碑）".to_string()
         } else {
@@ -1859,9 +1903,21 @@ pub fn trigger_goal_event_wakeup(
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let needs_human_escalation = pending_events.iter().any(|ev| {
+            ev.event_type == "goal_stalled"
+                && serde_json::from_str::<Value>(&ev.payload_json)
+                    .ok()
+                    .and_then(|v| v.get("escalateHuman").and_then(Value::as_bool))
+                    .unwrap_or(false)
+        });
+        let escalation_note = if needs_human_escalation {
+            "\n\n⚠️ **连续停滞升级提醒**：该长期目标已连续超过停滞阈值且仍无有效推进。请立即排查阻塞点；若确实缺少外部信息、权限或需人工拍板，请务必在回复中标记 `[[NEED_HUMAN]]` 并清晰列出需用户决策的具体事项。"
+        } else {
+            ""
+        };
 
         let content = format!(
-            "⚡ **长期目标事件驱动唤醒：{title}**（ID: `{gid}` | 阶段：`{phase}`）\n\n@{handle} 目标关联任务或里程碑状态发生变更，请及时推进下一步：\n\n**最新事件**\n{events_md}\n\n**阶段里程碑**\n{milestones_md}\n\n**关联后台任务**\n{recent_tasks_md}\n\n请根据事件采取行动：\n1. 若前置任务已完成且下一任务尚未派发，可调用 `create_subtask` / `dispatch_task` 或 `@同事` 推进；\n2. 若任务失败、里程碑验收未通过或触发人工澄清/返工上限，请分析根因并决定修复、拆分或标记 `[[NEED_HUMAN]]`；\n3. 回复末尾请用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 刷新目标最新进展；如无需立即动作请回复 `[[SILENT]]`。",
+            "⚡ **长期目标事件驱动唤醒：{title}**（ID: `{gid}` | 阶段：`{phase}`）\n\n@{handle} 目标关联任务或里程碑状态发生变更，请及时推进下一步：\n\n**最新事件**\n{events_md}\n\n**阶段里程碑**\n{milestones_md}\n\n**关联后台任务**\n{recent_tasks_md}\n\n请根据事件采取行动：\n1. 若前置任务已完成且下一任务尚未派发，可调用 `create_subtask` / `dispatch_task` 或 `@同事` 推进；\n2. 若任务失败、里程碑验收未通过或触发人工澄清/返工上限，请分析根因并决定修复、拆分或标记 `[[NEED_HUMAN]]`；\n3. 回复末尾请用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 刷新目标最新进展；如无需立即动作请回复 `[[SILENT]]`。{escalation_note}",
             title = goal.title,
             gid = goal.id,
             phase = goal.planning_phase,
@@ -2311,6 +2367,21 @@ pub(crate) fn friendly_mcp_tool_call(tool_name: &str, args: &Value) -> (String, 
             };
             ("更新长期目标里程碑".to_string(), detail)
         }
+        "resolve_milestone_review" => {
+            let approved = args
+                .get("approved")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                "提交里程碑语义验收结论".to_string(),
+                Some(if approved {
+                    "验收通过".to_string()
+                } else {
+                    "驳回返工".to_string()
+                }),
+            )
+        }
+        "compile_goal_report" => ("汇编长期目标最终交付报告".to_string(), None),
         "get_app_appearance" => ("读取当前应用外观主题设置".to_string(), None),
         "update_app_appearance" => {
             let skin = args
@@ -2982,6 +3053,22 @@ pub(crate) fn summarize_tool_call_output(
             "upsert_goal_milestones" => {
                 let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
                 return format!("已更新 {total} 个目标里程碑");
+            }
+            "resolve_milestone_review" => {
+                let approved = v.get("approved").and_then(Value::as_bool).unwrap_or(false);
+                let title = v.get("title").and_then(Value::as_str).unwrap_or("里程碑");
+                return if approved {
+                    format!("已通过「{title}」语义验收并冻结基线")
+                } else {
+                    format!("已驳回「{title}」并通知阶段负责人返工")
+                };
+            }
+            "compile_goal_report" => {
+                let path = v
+                    .get("reportPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("FINAL_REPORT.md");
+                return format!("已生成最终交付报告：{path}");
             }
             "get_app_appearance" => {
                 let skin = v.get("skinName").and_then(Value::as_str).unwrap_or("");
@@ -3725,13 +3812,30 @@ async fn run_cloud_llm_reply(
                 }
             } else if matches!(
                 tc.name.as_str(),
-                "post_task_review_note" | "reject_and_requeue_task"
+                "post_task_review_note" | "reject_and_requeue_task" | "resolve_milestone_review"
             ) {
                 if let Some(obj) = args.as_object_mut() {
                     obj.entry("reviewer_employee_id".to_string())
                         .or_insert_with(|| json!(employee.id));
                     obj.entry("reviewer".to_string())
                         .or_insert_with(|| json!(employee.name));
+                }
+            } else if matches!(
+                tc.name.as_str(),
+                "submit_fact_candidate" | "list_canonical_facts" | "list_conflict_tickets"
+            ) {
+                if let Some(gid) = active_goal_id {
+                    if let Some(obj) = args.as_object_mut() {
+                        let missing = obj
+                            .get("goal_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .is_empty();
+                        if missing {
+                            obj.insert("goal_id".to_string(), json!(gid));
+                        }
+                    }
                 }
             }
             let call_line = format!("[工具调用] {}({})", tc.name, tc.arguments);

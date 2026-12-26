@@ -1253,6 +1253,7 @@ mod tests {
                 current_state: Some("常规推进中".to_string()),
                 planning_phase: None,
                 daily_token_budget: None,
+                stall_timeout_minutes: None,
             },
         )
         .unwrap();
@@ -1273,6 +1274,7 @@ mod tests {
                 current_state: Some("[[NEED_HUMAN]] 请确认发布窗口".to_string()),
                 planning_phase: None,
                 daily_token_budget: None,
+                stall_timeout_minutes: None,
             },
         )
         .unwrap();

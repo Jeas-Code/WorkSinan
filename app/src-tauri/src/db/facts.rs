@@ -19,6 +19,8 @@ pub struct FactCandidate {
     pub status: String,
     pub created_by: String,
     pub work_dir: Option<String>,
+    #[serde(default)]
+    pub goal_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -37,6 +39,8 @@ pub struct CanonicalFact {
     pub status: String,
     pub approved_by: String,
     pub work_dir: Option<String>,
+    #[serde(default)]
+    pub goal_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -56,6 +60,8 @@ pub struct ConflictTicket {
     pub status: String,
     pub resolution_note: Option<String>,
     pub resolved_by: Option<String>,
+    #[serde(default)]
+    pub goal_id: Option<String>,
     pub created_at: String,
     pub resolved_at: Option<String>,
 }
@@ -131,6 +137,7 @@ fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactCandidate> {
         work_dir: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
+        goal_id: row.get(14)?,
     })
 }
 
@@ -149,6 +156,7 @@ fn map_canonical_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalFact
         work_dir: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        goal_id: row.get(13)?,
     })
 }
 
@@ -168,6 +176,7 @@ fn map_conflict_ticket(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictTick
         resolved_by: row.get(11)?,
         created_at: row.get(12)?,
         resolved_at: row.get(13)?,
+        goal_id: row.get(14)?,
     })
 }
 
@@ -178,7 +187,7 @@ pub fn get_active_canonical_fact(
     let key = normalize_subject_key(subject_key);
     conn.query_row(
         "SELECT id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
-                source_quote, version, status, approved_by, work_dir, created_at, updated_at
+                source_quote, version, status, approved_by, work_dir, created_at, updated_at, goal_id
          FROM canonical_facts
          WHERE subject_key = ?1 AND status = 'active'",
         params![key],
@@ -195,8 +204,20 @@ pub fn list_canonical_facts(
     status: Option<&str>,
     limit: usize,
 ) -> Result<Vec<CanonicalFact>, String> {
+    list_canonical_facts_for_goal(conn, None, work_dir, query, status, limit)
+}
+
+pub fn list_canonical_facts_for_goal(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    work_dir: Option<&str>,
+    query: Option<&str>,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CanonicalFact>, String> {
     let safe_limit = limit.clamp(1, 200) as i64;
     let status_filter = status.unwrap_or("active").trim();
+    let gid_filter = goal_id.map(str::trim).filter(|s| !s.is_empty());
     let wd_filter = work_dir.map(str::trim).filter(|s| !s.is_empty());
     let q_filter = query
         .map(|s| format!("%{}%", s.trim().to_lowercase()))
@@ -205,19 +226,23 @@ pub fn list_canonical_facts(
     let mut stmt = conn
         .prepare(
             "SELECT id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
-                    source_quote, version, status, approved_by, work_dir, created_at, updated_at
+                    source_quote, version, status, approved_by, work_dir, created_at, updated_at, goal_id
              FROM canonical_facts
              WHERE (?1 = 'all' OR status = ?1)
-               AND (?2 IS NULL OR work_dir IS NULL OR work_dir = '' OR LOWER(work_dir) = LOWER(?2))
+               AND (
+                 (?5 IS NOT NULL AND goal_id = ?5)
+                 OR (?5 IS NULL AND (?2 IS NULL OR work_dir IS NULL OR work_dir = '' OR LOWER(work_dir) = LOWER(?2)))
+                 OR (?5 IS NOT NULL AND goal_id IS NULL AND (?2 IS NULL OR work_dir IS NULL OR work_dir = '' OR LOWER(work_dir) = LOWER(?2)))
+               )
                AND (?3 IS NULL OR LOWER(subject_key) LIKE ?3 OR LOWER(predicate) LIKE ?3 OR LOWER(fact_value) LIKE ?3)
-             ORDER BY updated_at DESC, id DESC
+             ORDER BY CASE WHEN ?5 IS NOT NULL AND goal_id = ?5 THEN 0 ELSE 1 END ASC, updated_at DESC, id DESC
              LIMIT ?4",
         )
         .map_err(|e| format!("准备规范事实查询失败: {e}"))?;
 
     let rows = stmt
         .query_map(
-            params![status_filter, wd_filter, q_filter, safe_limit],
+            params![status_filter, wd_filter, q_filter, safe_limit, gid_filter],
             map_canonical_fact,
         )
         .map_err(|e| format!("查询规范事实列表失败: {e}"))?;
@@ -230,15 +255,26 @@ pub fn list_conflict_tickets(
     status: Option<&str>,
     limit: usize,
 ) -> Result<Vec<ConflictTicket>, String> {
+    list_conflict_tickets_for_goal(conn, None, status, limit)
+}
+
+pub fn list_conflict_tickets_for_goal(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ConflictTicket>, String> {
     let safe_limit = limit.clamp(1, 200) as i64;
     let status_filter = status.unwrap_or("open").trim();
+    let gid_filter = goal_id.map(str::trim).filter(|s| !s.is_empty());
     let mut stmt = conn
         .prepare(
             "SELECT id, subject_key, existing_fact_id, existing_value, candidate_id,
                     candidate_value, source_rel_path, source_quote, severity, status,
-                    resolution_note, resolved_by, created_at, resolved_at
+                    resolution_note, resolved_by, created_at, resolved_at, goal_id
              FROM conflict_tickets
              WHERE (?1 = 'all' OR status = ?1)
+               AND (?3 IS NULL OR goal_id = ?3)
              ORDER BY
                CASE severity WHEN 'high' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC,
                created_at DESC
@@ -247,7 +283,10 @@ pub fn list_conflict_tickets(
         .map_err(|e| format!("准备冲突工单查询失败: {e}"))?;
 
     let rows = stmt
-        .query_map(params![status_filter, safe_limit], map_conflict_ticket)
+        .query_map(
+            params![status_filter, safe_limit, gid_filter],
+            map_conflict_ticket,
+        )
         .map_err(|e| format!("查询冲突工单列表失败: {e}"))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取冲突工单失败: {e}"))
@@ -278,6 +317,41 @@ pub fn submit_fact_candidate(
     severity: &str,
     auto_promote_if_new: bool,
 ) -> Result<CandidateSubmissionResult, String> {
+    submit_fact_candidate_for_goal(
+        conn,
+        subject_key,
+        predicate,
+        fact_value,
+        source_doc_id,
+        source_rel_path,
+        source_quote,
+        quote_verified,
+        confidence,
+        created_by,
+        work_dir,
+        None,
+        severity,
+        auto_promote_if_new,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn submit_fact_candidate_for_goal(
+    conn: &Connection,
+    subject_key: &str,
+    predicate: &str,
+    fact_value: &str,
+    source_doc_id: Option<&str>,
+    source_rel_path: &str,
+    source_quote: &str,
+    quote_verified: bool,
+    confidence: f64,
+    created_by: &str,
+    work_dir: Option<&str>,
+    goal_id: Option<&str>,
+    severity: &str,
+    auto_promote_if_new: bool,
+) -> Result<CandidateSubmissionResult, String> {
     let norm_key = normalize_subject_key(subject_key);
     if norm_key.is_empty() {
         return Err("subject_key 不能为空".to_string());
@@ -303,6 +377,10 @@ pub fn submit_fact_candidate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let clean_gid = goal_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let now = now_string();
 
     let mut candidate = FactCandidate {
@@ -318,6 +396,7 @@ pub fn submit_fact_candidate(
         status: "pending".to_string(),
         created_by: clean_by.clone(),
         work_dir: clean_wd.clone(),
+        goal_id: clean_gid.clone(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -353,14 +432,15 @@ pub fn submit_fact_candidate(
                 status: "active".to_string(),
                 approved_by: format!("auto_verified:{clean_by}"),
                 work_dir: clean_wd,
+                goal_id: clean_gid,
                 created_at: now.clone(),
                 updated_at: now,
             };
             conn.execute(
                 "INSERT INTO canonical_facts (
                     id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
-                    source_quote, version, status, approved_by, work_dir, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    source_quote, version, status, approved_by, work_dir, created_at, updated_at, goal_id
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     fact.id,
                     fact.subject_key,
@@ -375,6 +455,7 @@ pub fn submit_fact_candidate(
                     fact.work_dir,
                     fact.created_at,
                     fact.updated_at,
+                    fact.goal_id,
                 ],
             )
             .map_err(|e| format!("写入 L1 规范事实失败: {e}"))?;
@@ -420,7 +501,7 @@ pub fn submit_fact_candidate(
                 .query_row(
                     "SELECT id, subject_key, existing_fact_id, existing_value, candidate_id,
                             candidate_value, source_rel_path, source_quote, severity, status,
-                            resolution_note, resolved_by, created_at, resolved_at
+                            resolution_note, resolved_by, created_at, resolved_at, goal_id
                      FROM conflict_tickets
                      WHERE status = 'open' AND subject_key = ?1 AND candidate_value = ?2
                      LIMIT 1",
@@ -453,6 +534,7 @@ pub fn submit_fact_candidate(
                 status: "open".to_string(),
                 resolution_note: None,
                 resolved_by: None,
+                goal_id: clean_gid.or_else(|| existing_fact.goal_id.clone()),
                 created_at: now,
                 resolved_at: None,
             };
@@ -460,8 +542,8 @@ pub fn submit_fact_candidate(
                 "INSERT INTO conflict_tickets (
                     id, subject_key, existing_fact_id, existing_value, candidate_id,
                     candidate_value, source_rel_path, source_quote, severity, status,
-                    resolution_note, resolved_by, created_at, resolved_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                    resolution_note, resolved_by, created_at, resolved_at, goal_id
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     ticket.id,
                     ticket.subject_key,
@@ -477,6 +559,7 @@ pub fn submit_fact_candidate(
                     ticket.resolved_by,
                     ticket.created_at,
                     ticket.resolved_at,
+                    ticket.goal_id,
                 ],
             )
             .map_err(|e| format!("创建冲突工单失败: {e}"))?;
@@ -499,8 +582,8 @@ fn insert_candidate_row(conn: &Connection, c: &FactCandidate) -> Result<(), Stri
         "INSERT INTO fact_candidates (
             id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
             source_quote, quote_verified, confidence, status, created_by, work_dir,
-            created_at, updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            created_at, updated_at, goal_id
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             c.id,
             c.subject_key,
@@ -516,6 +599,7 @@ fn insert_candidate_row(conn: &Connection, c: &FactCandidate) -> Result<(), Stri
             c.work_dir,
             c.created_at,
             c.updated_at,
+            c.goal_id,
         ],
     )
     .map_err(|e| format!("写入 L2 候选事实失败: {e}"))?;
@@ -545,7 +629,7 @@ pub fn resolve_conflict_ticket(
         .query_row(
             "SELECT id, subject_key, existing_fact_id, existing_value, candidate_id,
                     candidate_value, source_rel_path, source_quote, severity, status,
-                    resolution_note, resolved_by, created_at, resolved_at
+                    resolution_note, resolved_by, created_at, resolved_at, goal_id
              FROM conflict_tickets
              WHERE id = ?1",
             params![ticket_id],
@@ -575,7 +659,7 @@ pub fn resolve_conflict_ticket(
             .query_row(
                 "SELECT id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
                         source_quote, quote_verified, confidence, status, created_by, work_dir,
-                        created_at, updated_at
+                        created_at, updated_at, goal_id
                  FROM fact_candidates WHERE id = ?1",
                 params![ticket.candidate_id],
                 map_candidate,
@@ -584,13 +668,14 @@ pub fn resolve_conflict_ticket(
             .map_err(|e| format!("读取关联候选事实失败: {e}"))?;
 
         let existing = get_active_canonical_fact(conn, &ticket.subject_key)?;
-        let (doc_id, pred, wd) = match cand.as_ref() {
+        let (doc_id, pred, wd, gid) = match cand.as_ref() {
             Some(c) => (
                 c.source_doc_id.clone(),
                 c.predicate.clone(),
                 c.work_dir.clone(),
+                c.goal_id.clone().or_else(|| ticket.goal_id.clone()),
             ),
-            None => (None, String::new(), None),
+            None => (None, String::new(), None, ticket.goal_id.clone()),
         };
         let fact = if let Some(mut cur) = existing {
             cur.fact_value = ticket.candidate_value.clone();
@@ -603,14 +688,17 @@ pub fn resolve_conflict_ticket(
             if wd.is_some() {
                 cur.work_dir = wd;
             }
+            if gid.is_some() {
+                cur.goal_id = gid;
+            }
             cur.version += 1;
             cur.approved_by = resolver.clone();
             cur.updated_at = now.clone();
             conn.execute(
                 "UPDATE canonical_facts
                  SET predicate = ?1, fact_value = ?2, source_doc_id = ?3, source_rel_path = ?4,
-                     source_quote = ?5, version = ?6, approved_by = ?7, work_dir = ?8, updated_at = ?9
-                 WHERE id = ?10",
+                     source_quote = ?5, version = ?6, approved_by = ?7, work_dir = ?8, updated_at = ?9, goal_id = ?10
+                 WHERE id = ?11",
                 params![
                     cur.predicate,
                     cur.fact_value,
@@ -621,6 +709,7 @@ pub fn resolve_conflict_ticket(
                     cur.approved_by,
                     cur.work_dir,
                     cur.updated_at,
+                    cur.goal_id,
                     cur.id,
                 ],
             )
@@ -639,14 +728,15 @@ pub fn resolve_conflict_ticket(
                 status: "active".to_string(),
                 approved_by: resolver.clone(),
                 work_dir: wd,
+                goal_id: gid,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
             conn.execute(
                 "INSERT INTO canonical_facts (
                     id, subject_key, predicate, fact_value, source_doc_id, source_rel_path,
-                    source_quote, version, status, approved_by, work_dir, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    source_quote, version, status, approved_by, work_dir, created_at, updated_at, goal_id
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     created.id,
                     created.subject_key,
@@ -661,6 +751,7 @@ pub fn resolve_conflict_ticket(
                     created.work_dir,
                     created.created_at,
                     created.updated_at,
+                    created.goal_id,
                 ],
             )
             .map_err(|e| format!("写入 L1 规范事实失败: {e}"))?;

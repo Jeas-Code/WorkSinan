@@ -119,6 +119,10 @@ function formatGoalEvent(ev: GoalEvent): { label: string; detail: string; tone: 
     task_escalated: { label: "返工升级", tone: "text-rose-700 bg-rose-50" },
     milestone_verified: { label: "里程碑通过", tone: "text-emerald-700 bg-emerald-50" },
     milestone_verify_failed: { label: "里程碑失败", tone: "text-rose-700 bg-rose-50" },
+    milestone_review_requested: { label: "已派发语义审核", tone: "text-violet-700 bg-violet-50" },
+    milestone_review_rejected: { label: "语义审核驳回", tone: "text-rose-700 bg-rose-50" },
+    goal_stalled: { label: "目标停滞告警", tone: "text-amber-700 bg-amber-50" },
+    goal_completed: { label: "整体验收结项", tone: "text-emerald-700 bg-emerald-50" },
     plan_approved: { label: "计划已批准", tone: "text-indigo-700 bg-indigo-50" },
     plan_revision_requested: { label: "计划退回修订", tone: "text-amber-700 bg-amber-50" },
   };
@@ -156,6 +160,10 @@ export default function GoalsView({
   const [keyword, setKeyword] = useState("");
   const [runningGoalId, setRunningGoalId] = useState<string | null>(null);
   const [approvingGoalId, setApprovingGoalId] = useState<string | null>(null);
+  const [compilingReportGoalId, setCompilingReportGoalId] = useState<string | null>(null);
+  const [completingGoalId, setCompletingGoalId] = useState<string | null>(null);
+  const [saveReportToKb, setSaveReportToKb] = useState(true);
+  const [reportExpandedIds, setReportExpandedIds] = useState<Record<string, boolean>>({});
 
   // 退回修改计划的行内反馈输入
   const [revisingGoalId, setRevisingGoalId] = useState<string | null>(null);
@@ -189,6 +197,7 @@ export default function GoalsView({
     maxHops: number;
     dailyTurnBudget: number;
     dailyTokenBudget: number;
+    stallTimeoutMinutes: number;
     currentState: string;
   }>({
     title: "",
@@ -203,6 +212,7 @@ export default function GoalsView({
     maxHops: 3,
     dailyTurnBudget: 8,
     dailyTokenBudget: 0,
+    stallTimeoutMinutes: 120,
     currentState: "",
   });
 
@@ -217,6 +227,9 @@ export default function GoalsView({
     acceptanceCriteria: string;
     verifyCmd: string;
     status: "pending" | "in_progress" | "verifying" | "completed" | "blocked";
+    ownerEmployeeId: string;
+    reviewerEmployeeId: string;
+    requireReview: boolean;
   }>({
     seq: 1,
     title: "",
@@ -224,6 +237,9 @@ export default function GoalsView({
     acceptanceCriteria: "",
     verifyCmd: "",
     status: "pending",
+    ownerEmployeeId: "",
+    reviewerEmployeeId: "",
+    requireReview: false,
   });
 
   const loadBoardDetail = useCallback(
@@ -385,6 +401,7 @@ export default function GoalsView({
       maxHops: 3,
       dailyTurnBudget: 8,
       dailyTokenBudget: 0,
+      stallTimeoutMinutes: 120,
       currentState: "",
     });
     setModalOpen(true);
@@ -405,6 +422,7 @@ export default function GoalsView({
       maxHops: goal.maxHops || 3,
       dailyTurnBudget: goal.dailyTurnBudget || 8,
       dailyTokenBudget: goal.dailyTokenBudget ?? 0,
+      stallTimeoutMinutes: goal.stallTimeoutMinutes ?? 120,
       currentState: goal.currentState || "",
     });
     setModalOpen(true);
@@ -442,6 +460,7 @@ export default function GoalsView({
         maxHops: Math.max(1, Math.min(8, Number(form.maxHops) || 3)),
         dailyTurnBudget: Math.max(1, Math.min(50, Number(form.dailyTurnBudget) || 8)),
         dailyTokenBudget: Math.max(0, Math.round(Number(form.dailyTokenBudget) || 0)),
+        stallTimeoutMinutes: Math.max(5, Math.min(1440, Math.round(Number(form.stallTimeoutMinutes) || 120))),
         currentState: form.currentState.trim(),
       };
       if (editingGoal) {
@@ -525,12 +544,49 @@ export default function GoalsView({
         maxHops: goal.maxHops,
         dailyTurnBudget: goal.dailyTurnBudget,
         dailyTokenBudget: goal.dailyTokenBudget,
+        stallTimeoutMinutes: goal.stallTimeoutMinutes,
         currentState: goal.currentState,
       });
       notify(nextStatus === "active" ? "已恢复每日自动站会" : "已暂停自动巡检", "success");
       await loadAll();
     } catch (err) {
       notify(`切换目标状态失败：${errText(err)}`, "error");
+    }
+  };
+
+  const handleCompileFinalReport = async (goalId: string) => {
+    setCompilingReportGoalId(goalId);
+    try {
+      const res = await api.compileGoalFinalReport(goalId);
+      notify(`已生成最终交付报告：${res.reportPath}`, "success");
+      setReportExpandedIds((prev) => ({ ...prev, [goalId]: true }));
+      await loadBoardDetail(goalId);
+      await loadAll();
+    } catch (err) {
+      notify(`汇编最终报告失败：${errText(err)}`, "error");
+    } finally {
+      setCompilingReportGoalId(null);
+    }
+  };
+
+  const handleCompleteVerification = async (goal: Goal) => {
+    setCompletingGoalId(goal.id);
+    try {
+      await api.completeGoalVerification(goal.id, saveReportToKb);
+      notify(
+        saveReportToKb
+          ? `「${goal.title}」已完成整体验收，报告已沉淀至知识库`
+          : `「${goal.title}」已完成整体验收并结项`,
+        "success",
+      );
+      await loadAll();
+      if (expandedIds[goal.id]) {
+        void loadBoardDetail(goal.id);
+      }
+    } catch (err) {
+      notify(`整体验收结项失败：${errText(err)}`, "error");
+    } finally {
+      setCompletingGoalId(null);
     }
   };
 
@@ -550,6 +606,7 @@ export default function GoalsView({
         maxHops: goal.maxHops,
         dailyTurnBudget: goal.dailyTurnBudget,
         dailyTokenBudget: goal.dailyTokenBudget,
+        stallTimeoutMinutes: goal.stallTimeoutMinutes,
         currentState: goal.currentState,
       });
       notify(`已将「${goal.title}」标记为已完成`, "success");
@@ -606,6 +663,9 @@ export default function GoalsView({
       acceptanceCriteria: "",
       verifyCmd: "",
       status: existing.length === 0 ? "in_progress" : "pending",
+      ownerEmployeeId: "",
+      reviewerEmployeeId: "",
+      requireReview: false,
     });
   };
 
@@ -621,6 +681,9 @@ export default function GoalsView({
       status:
         (ms.status as "pending" | "in_progress" | "verifying" | "completed" | "blocked") ||
         "pending",
+      ownerEmployeeId: ms.ownerEmployeeId ?? "",
+      reviewerEmployeeId: ms.reviewerEmployeeId ?? "",
+      requireReview: Boolean(ms.requireReview),
     });
   };
 
@@ -641,6 +704,9 @@ export default function GoalsView({
         acceptanceCriteria: msForm.acceptanceCriteria.trim(),
         verifyCmd: msForm.verifyCmd.trim() || null,
         status: msForm.status,
+        ownerEmployeeId: msForm.ownerEmployeeId.trim() || null,
+        reviewerEmployeeId: msForm.reviewerEmployeeId.trim() || null,
+        requireReview: msForm.requireReview,
       };
       await api.upsertGoalMilestones(msModalGoalId, [payload]);
       notify(editingMs ? "里程碑已更新" : "已添加新里程碑", "success");
@@ -980,20 +1046,79 @@ export default function GoalsView({
                       </div>
                     ) : null}
 
-                    {/* 整体验收确认横幅 */}
+                    {/* 整体验收确认与最终报告横幅 */}
                     {goal.status !== "completed" && goal.planningPhase === "verifying" ? (
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-2">
-                        <span className="flex items-center gap-1.5 text-xs font-semibold text-violet-800">
-                          <CheckCircle2 size={14} className="text-violet-600" />
-                          所有阶段里程碑已完成，可核验最终交付并结项
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleMarkCompleted(goal)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-violet-700"
-                        >
-                          <Check size={11} /> 确认整体验收完成
-                        </button>
+                      <div className="mt-3 space-y-2 rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 text-xs font-semibold text-violet-800">
+                            <CheckCircle2 size={14} className="text-violet-600" />
+                            所有阶段里程碑已完成，可核验最终交付报告并结项
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-violet-700">
+                              <input
+                                type="checkbox"
+                                checked={saveReportToKb}
+                                onChange={(e) => setSaveReportToKb(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-violet-300 text-violet-600"
+                              />
+                              沉淀至知识库
+                            </label>
+                            <button
+                              type="button"
+                              disabled={compilingReportGoalId === goal.id}
+                              onClick={() => void handleCompileFinalReport(goal.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-violet-300 bg-white px-2.5 py-1 text-[11px] font-medium text-violet-700 transition hover:bg-violet-100 disabled:opacity-50"
+                            >
+                              {compilingReportGoalId === goal.id ? (
+                                <Loader2 size={11} className="animate-spin" />
+                              ) : (
+                                <RefreshCw size={11} />
+                              )}
+                              重新汇编报告
+                            </button>
+                            <button
+                              type="button"
+                              disabled={completingGoalId === goal.id}
+                              onClick={() => void handleCompleteVerification(goal)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-violet-700 disabled:opacity-50"
+                            >
+                              {completingGoalId === goal.id ? (
+                                <Loader2 size={11} className="animate-spin" />
+                              ) : (
+                                <Check size={11} />
+                              )}
+                              确认整体验收完成
+                            </button>
+                          </div>
+                        </div>
+                        {goal.finalReportPath ? (
+                          <div className="flex items-center justify-between text-[11px] text-violet-700">
+                            <span className="truncate font-mono">
+                              交付报告：{goal.finalReportPath}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!boardDetails[goal.id]) {
+                                  void loadBoardDetail(goal.id);
+                                }
+                                setReportExpandedIds((prev) => ({
+                                  ...prev,
+                                  [goal.id]: !prev[goal.id],
+                                }));
+                              }}
+                              className="shrink-0 font-medium underline hover:text-violet-900"
+                            >
+                              {reportExpandedIds[goal.id] ? "收起预览" : "预览报告"}
+                            </button>
+                          </div>
+                        ) : null}
+                        {reportExpandedIds[goal.id] && boardDetails[goal.id]?.finalReportContent ? (
+                          <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap rounded-lg border border-violet-200/80 bg-white p-2.5 font-mono text-[11px] leading-5 text-slate-700">
+                            {boardDetails[goal.id].finalReportContent}
+                          </pre>
+                        ) : null}
                       </div>
                     ) : null}
 
@@ -1216,6 +1341,21 @@ export default function GoalsView({
                                                     任务 {doneBound}/{boundTasks.length}
                                                   </span>
                                                 ) : null}
+                                                {ms.ownerEmployeeId ? (
+                                                  <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                                                    阶段负责：{employeeMap.get(ms.ownerEmployeeId)?.name ?? ms.ownerEmployeeId}
+                                                  </span>
+                                                ) : null}
+                                                {ms.requireReview || ms.reviewerEmployeeId ? (
+                                                  <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700">
+                                                    审核：{ms.reviewerEmployeeId ? (employeeMap.get(ms.reviewerEmployeeId)?.name ?? ms.reviewerEmployeeId) : "自动指派审核岗"}
+                                                  </span>
+                                                ) : null}
+                                                {ms.reviewTaskId ? (
+                                                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">
+                                                    审查任务进行中
+                                                  </span>
+                                                ) : null}
                                               </div>
                                               {ms.acceptanceCriteria ? (
                                                 <p className="mt-1 text-[11px] text-slate-500">
@@ -1226,6 +1366,22 @@ export default function GoalsView({
                                                 <p className="mt-1 inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
                                                   <Terminal size={10} /> {ms.verifyCmd}
                                                 </p>
+                                              ) : null}
+                                              {(ms.baselineArtifacts ?? []).length > 0 ? (
+                                                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                                  <span className="text-[10px] font-medium text-emerald-700">
+                                                    冻结基线：
+                                                  </span>
+                                                  {(ms.baselineArtifacts ?? []).map((b, idx) => (
+                                                    <span
+                                                      key={`${b.path}-${idx}`}
+                                                      title={b.summary || b.path}
+                                                      className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 ring-1 ring-emerald-200/70"
+                                                    >
+                                                      {b.title || b.path}
+                                                    </span>
+                                                  ))}
+                                                </div>
                                               ) : null}
                                               {ms.blockedReason ? (
                                                 <p className="mt-1 flex items-start gap-1 rounded bg-rose-50 px-2 py-1 text-[10.5px] text-rose-700">
@@ -1311,6 +1467,40 @@ export default function GoalsView({
                                   </div>
                                 )}
                               </div>
+
+                              {/* 目标级 L1 权威事实与待裁决冲突摘要 */}
+                              {((detail.canonicalFacts?.length ?? 0) > 0 ||
+                                (detail.openConflicts?.length ?? 0) > 0) ? (
+                                <div className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-2">
+                                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-700">
+                                    <span>
+                                      跨阶段权威口径（L1 事实 {detail.canonicalFacts?.length ?? 0} 条）
+                                    </span>
+                                    {(detail.openConflicts?.length ?? 0) > 0 ? (
+                                      <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200">
+                                        待裁决冲突 {detail.openConflicts?.length ?? 0} 条
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {(detail.canonicalFacts?.length ?? 0) > 0 ? (
+                                    <div className="space-y-1">
+                                      {(detail.canonicalFacts ?? []).slice(0, 5).map((f) => (
+                                        <div
+                                          key={f.id}
+                                          className="flex items-center justify-between gap-2 text-[10.5px] text-slate-600"
+                                        >
+                                          <span className="truncate">
+                                            <strong className="text-slate-800">{f.subjectKey}</strong> · {f.predicate}：{f.factValue}
+                                          </span>
+                                          <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                            v{f.version}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ) : null}
 
                               {/* 近期目标事件时间线 */}
                               <div>
@@ -1598,7 +1788,7 @@ export default function GoalsView({
               />
             </Field>
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="单轮最大 @ 跳数" hint="建议 2~4">
               <input
                 type="number"
@@ -1631,6 +1821,21 @@ export default function GoalsView({
                   setForm((p) => ({
                     ...p,
                     dailyTokenBudget: Math.max(0, Number(e.target.value) || 0),
+                  }))
+                }
+                className={inputClass}
+              />
+            </Field>
+            <Field label="停滞告警阈值（分钟）" hint="默认 120">
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                value={form.stallTimeoutMinutes}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    stallTimeoutMinutes: Math.max(5, Number(e.target.value) || 120),
                   }))
                 }
                 className={inputClass}
@@ -1745,6 +1950,57 @@ export default function GoalsView({
               className={cn(inputClass, "font-mono text-xs")}
             />
           </Field>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="阶段负责人（可选）" hint="留空沿用目标总负责人">
+              <select
+                value={msForm.ownerEmployeeId}
+                onChange={(e) => setMsForm((p) => ({ ...p, ownerEmployeeId: e.target.value }))}
+                className={inputClass}
+              >
+                <option value="">沿用目标总负责人</option>
+                {employees
+                  .filter((e) => e.enabled)
+                  .map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.name} (@{emp.handle}){emp.role ? ` · ${emp.role}` : ""}
+                    </option>
+                  ))}
+              </select>
+            </Field>
+            <Field label="独立审核员（可选）" hint="用于两阶段语义验收">
+              <select
+                value={msForm.reviewerEmployeeId}
+                onChange={(e) =>
+                  setMsForm((p) => ({
+                    ...p,
+                    reviewerEmployeeId: e.target.value,
+                    requireReview: e.target.value ? true : p.requireReview,
+                  }))
+                }
+                className={inputClass}
+              >
+                <option value="">不指定（开启复核时自动选审核岗）</option>
+                {employees
+                  .filter((e) => e.enabled)
+                  .map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.name} (@{emp.handle}){emp.role ? ` · ${emp.role}` : ""}
+                    </option>
+                  ))}
+              </select>
+            </Field>
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+            <input
+              type="checkbox"
+              checked={msForm.requireReview}
+              onChange={(e) => setMsForm((p) => ({ ...p, requireReview: e.target.checked }))}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+            />
+            <span>
+              开启里程碑独立语义验收（绑定任务与脚本门禁通过后自动派发审核任务，审核通过才冻结基线并推进下一阶段）
+            </span>
+          </label>
         </div>
       </Modal>
     </div>

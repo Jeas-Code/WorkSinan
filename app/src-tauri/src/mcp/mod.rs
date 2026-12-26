@@ -1,6 +1,6 @@
 pub mod client;
 mod protocol;
-mod tools;
+pub(crate) mod tools;
 mod web;
 
 use std::collections::HashMap;

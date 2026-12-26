@@ -1,10 +1,13 @@
+use std::path::Path;
+
 use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::chat_orchestrator;
 use crate::db::{
-    self, ChatMessage, Goal, GoalEvent, GoalInput, GoalMilestone, GoalMilestoneInput, Task,
+    self, CanonicalFact, ChatMessage, ConflictTicket, Goal, GoalEvent, GoalInput, GoalMilestone,
+    GoalMilestoneInput, MilestoneBaselineArtifact, Task,
 };
 use crate::AppState;
 
@@ -15,6 +18,23 @@ pub struct GoalBoardDetailDto {
     pub milestones: Vec<GoalMilestone>,
     pub tasks: Vec<Task>,
     pub recent_events: Vec<GoalEvent>,
+    pub canonical_facts: Vec<CanonicalFact>,
+    pub open_conflicts: Vec<ConflictTicket>,
+    pub final_report_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalFinalReportDto {
+    pub goal_id: String,
+    pub report_path: String,
+    pub markdown: String,
+    pub milestone_count: usize,
+    pub completed_milestones: usize,
+    pub task_count: usize,
+    pub done_tasks: usize,
+    pub fact_count: usize,
+    pub open_conflict_count: usize,
 }
 
 #[tauri::command]
@@ -36,11 +56,30 @@ pub fn get_goal_board_detail(
     let milestones = db::list_goal_milestones(&conn, &goal.id)?;
     let tasks = db::list_tasks_by_goal(&conn, &goal.id, 100)?;
     let recent_events = db::list_recent_goal_events(&conn, &goal.id, 20)?;
+    let canonical_facts = db::list_canonical_facts_for_goal(
+        &conn,
+        Some(&goal.id),
+        goal.work_dir.as_deref(),
+        None,
+        Some("active"),
+        50,
+    )
+    .unwrap_or_default();
+    let open_conflicts =
+        db::list_conflict_tickets_for_goal(&conn, Some(&goal.id), Some("open"), 20)
+            .unwrap_or_default();
+    let final_report_content = goal
+        .final_report_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
     Ok(GoalBoardDetailDto {
         goal,
         milestones,
         tasks,
         recent_events,
+        canonical_facts,
+        open_conflicts,
+        final_report_content,
     })
 }
 
@@ -310,4 +349,363 @@ pub fn run_goal_heartbeat_now(
         &id,
         true,
     )
+}
+
+/// 自动收集某里程碑下已完成普通任务的 RESULT.md 作为默认冻结基线产物
+pub fn collect_default_milestone_baselines(
+    conn: &rusqlite::Connection,
+    workspace_root: &Path,
+    goal_id: &str,
+    milestone_id: &str,
+    review_task_id: Option<&str>,
+) -> Vec<MilestoneBaselineArtifact> {
+    let tasks = db::list_tasks_by_goal(conn, goal_id, 200).unwrap_or_default();
+    let mut out = Vec::new();
+    for t in tasks {
+        if t.milestone_id.as_deref() != Some(milestone_id) || t.status != "done" {
+            continue;
+        }
+        if review_task_id.is_some_and(|rid| rid == t.id) {
+            continue;
+        }
+        let result_path = t
+            .output_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("outputs").join(&t.id))
+            .join("RESULT.md");
+        if !result_path.is_file() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&result_path).unwrap_or_default();
+        let summary: String = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("---"))
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        out.push(MilestoneBaselineArtifact {
+            task_id: Some(t.id.clone()),
+            title: t.title.clone(),
+            path: result_path.to_string_lossy().to_string(),
+            summary,
+        });
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    out
+}
+
+/// 确定性汇编长期目标终版交付报告并落盘至 `outputs/goals/<goal_id>/FINAL_REPORT.md`
+pub fn compile_goal_final_report_inner(
+    conn: &rusqlite::Connection,
+    workspace_root: &Path,
+    goal_id: &str,
+) -> Result<GoalFinalReportDto, String> {
+    let goal = db::get_goal(conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
+    let milestones = db::list_goal_milestones(conn, &goal.id)?;
+    let tasks = db::list_tasks_by_goal(conn, &goal.id, 200)?;
+    let facts = db::list_canonical_facts_for_goal(
+        conn,
+        Some(&goal.id),
+        goal.work_dir.as_deref(),
+        None,
+        Some("active"),
+        50,
+    )
+    .unwrap_or_default();
+    let open_conflicts = db::list_conflict_tickets_for_goal(conn, Some(&goal.id), Some("open"), 30)
+        .unwrap_or_default();
+
+    let completed_milestones = milestones
+        .iter()
+        .filter(|m| m.status == "completed")
+        .count();
+    let done_tasks = tasks.iter().filter(|t| t.status == "done").count();
+    let now = db::now_string();
+
+    let mut md = String::new();
+    md.push_str(&format!("# 长期目标终版交付报告：{}\n\n", goal.title));
+    md.push_str(&format!("- 目标 ID：`{}`\n", goal.id));
+    md.push_str(&format!(
+        "- 当前状态：`{}` | 规划阶段：`{}` | 汇编时间：{}\n",
+        goal.status, goal.planning_phase, now
+    ));
+    md.push_str(&format!(
+        "- 里程碑进度：{}/{} | 关联任务完成：{}/{}\n",
+        completed_milestones,
+        milestones.len(),
+        done_tasks,
+        tasks.len()
+    ));
+    md.push_str(&format!(
+        "- 今日协作轮次：{}/{} | 今日 Token 消耗：{}{}\n",
+        goal.turns_used_today,
+        goal.daily_turn_budget,
+        goal.tokens_used_today,
+        if goal.daily_token_budget > 0 {
+            format!("/{}", goal.daily_token_budget)
+        } else {
+            String::new()
+        }
+    ));
+    if !goal.description.trim().is_empty() {
+        md.push_str(&format!("\n## 目标说明\n\n{}\n", goal.description.trim()));
+    }
+    if !goal.success_criteria.trim().is_empty() {
+        md.push_str(&format!(
+            "\n## 总验收标准\n\n{}\n",
+            goal.success_criteria.trim()
+        ));
+    }
+
+    md.push_str("\n## 阶段里程碑与基线交付物\n\n");
+    if milestones.is_empty() {
+        md.push_str("（未配置阶段里程碑）\n");
+    } else {
+        for m in &milestones {
+            md.push_str(&format!(
+                "### M{}. {}（状态：`{}`）\n\n",
+                m.seq, m.title, m.status
+            ));
+            if !m.acceptance_criteria.trim().is_empty() {
+                md.push_str(&format!("- 验收标准：{}\n", m.acceptance_criteria.trim()));
+            }
+            if let Some(ref cmd) = m.verify_cmd {
+                if !cmd.trim().is_empty() {
+                    md.push_str(&format!("- 自动验收命令：`{}`\n", cmd.trim()));
+                }
+            }
+            if let Some(ref reason) = m.blocked_reason {
+                if !reason.trim().is_empty() {
+                    md.push_str(&format!("- 阻塞/打回原因：{}\n", reason.trim()));
+                }
+            }
+            if !m.baseline_artifacts.is_empty() {
+                md.push_str("- 冻结基线产物：\n");
+                for art in &m.baseline_artifacts {
+                    let sum = if art.summary.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", art.summary.trim())
+                    };
+                    md.push_str(&format!("  - **{}** (`{}`){}\n", art.title, art.path, sum));
+                }
+            }
+            let ms_tasks: Vec<&Task> = tasks
+                .iter()
+                .filter(|t| t.milestone_id.as_deref() == Some(m.id.as_str()))
+                .collect();
+            if !ms_tasks.is_empty() {
+                md.push_str("- 阶段关联任务：\n");
+                for t in ms_tasks {
+                    let note = t
+                        .review_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("（{}）", s.chars().take(120).collect::<String>()))
+                        .unwrap_or_default();
+                    md.push_str(&format!(
+                        "  - [{}] {} (`{}`){}\n",
+                        t.status, t.title, t.id, note
+                    ));
+                }
+            }
+            md.push('\n');
+        }
+    }
+
+    md.push_str("## 已核验规范事实（L1）\n\n");
+    if facts.is_empty() {
+        md.push_str("（暂无绑定到本目标的已核验规范事实）\n");
+    } else {
+        for f in &facts {
+            md.push_str(&format!(
+                "- **{}** = `{}` (v{}, 出处: `{}`)\n",
+                f.subject_key, f.fact_value, f.version, f.source_rel_path
+            ));
+        }
+    }
+
+    if !open_conflicts.is_empty() {
+        md.push_str("\n## 待裁决事实冲突（需人工关注）\n\n");
+        for c in &open_conflicts {
+            md.push_str(&format!(
+                "- [{}] `{}`：现有值 `{}` vs 新候选 `{}`（出处：`{}`）\n",
+                c.severity, c.subject_key, c.existing_value, c.candidate_value, c.source_rel_path
+            ));
+        }
+    }
+
+    if !goal.current_state.trim().is_empty() {
+        md.push_str(&format!(
+            "\n## 最新活状态摘要\n\n{}\n",
+            goal.current_state.trim()
+        ));
+    }
+
+    let out_dir = workspace_root.join("outputs").join("goals").join(&goal.id);
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建目标交付目录失败: {e}"))?;
+    let report_file = out_dir.join("FINAL_REPORT.md");
+    std::fs::write(&report_file, &md).map_err(|e| format!("写入目标终版交付报告失败: {e}"))?;
+    let report_path = report_file.to_string_lossy().to_string();
+    db::set_goal_final_report_path(conn, &goal.id, Some(&report_path))?;
+
+    Ok(GoalFinalReportDto {
+        goal_id: goal.id,
+        report_path,
+        markdown: md,
+        milestone_count: milestones.len(),
+        completed_milestones,
+        task_count: tasks.len(),
+        done_tasks,
+        fact_count: facts.len(),
+        open_conflict_count: open_conflicts.len(),
+    })
+}
+
+#[tauri::command]
+pub fn update_goal_milestone_baselines(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    goal_id: String,
+    milestone_id: String,
+    baselines: Vec<MilestoneBaselineArtifact>,
+) -> Result<GoalMilestone, String> {
+    let updated = {
+        let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        db::set_goal_milestone_baselines(&conn, &milestone_id, &baselines)?
+    };
+    let _ = app.emit(
+        "goals-changed",
+        json!({ "reason": "baselines-updated", "goalId": goal_id }),
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn compile_goal_final_report(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GoalFinalReportDto, String> {
+    let root = state
+        .config
+        .read()
+        .map(|b| b.workspace_root.clone())
+        .map_err(|_| "配置锁不可用".to_string())?;
+    let dto = {
+        let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        compile_goal_final_report_inner(&conn, &root, &id)?
+    };
+    let _ = app.emit(
+        "goals-changed",
+        json!({ "reason": "final-report-compiled", "goalId": id }),
+    );
+    Ok(dto)
+}
+
+/// 人工确认长期目标整体验收完成：汇编最新终版报告、可选沉淀至知识库、并标记目标与阶段均为 completed
+#[tauri::command]
+pub fn complete_goal_verification(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    save_to_knowledge: Option<bool>,
+) -> Result<Goal, String> {
+    let root = state
+        .config
+        .read()
+        .map(|b| b.workspace_root.clone())
+        .map_err(|_| "配置锁不可用".to_string())?;
+    let (goal, notice_msg) = {
+        let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let report = compile_goal_final_report_inner(&conn, &root, &id)?;
+        let saved_doc_rel = if save_to_knowledge.unwrap_or(false) {
+            let kb_dir = root.join("data").join("knowledge");
+            let _ = std::fs::create_dir_all(&kb_dir);
+            let safe_slug: String = id.chars().take(8).collect();
+            let date_tag = db::today_date_string();
+            let filename = format!("{date_tag}-goal-report-{safe_slug}.md");
+            let rel_path = format!("data/knowledge/{filename}");
+            let full_path = root.join(&rel_path);
+            let doc_title = format!(
+                "{} - 终版交付报告",
+                db::get_goal(&conn, &id)?
+                    .map(|g| g.title)
+                    .unwrap_or_else(|| id.clone())
+            );
+            let content = format!(
+                "---\ntitle: \"{}\"\ntags: [长期目标, 交付报告]\n---\n\n{}",
+                doc_title.replace('"', "'"),
+                report.markdown
+            );
+            if std::fs::write(&full_path, &content).is_ok() {
+                let _ = db::upsert_document(
+                    &conn,
+                    "knowledge",
+                    &rel_path,
+                    &doc_title,
+                    r#"["长期目标","交付报告"]"#,
+                    &format!(
+                        "长期目标终版交付报告（里程碑 {}/{}）",
+                        report.completed_milestones, report.milestone_count
+                    ),
+                    &content,
+                    &db::now_string(),
+                );
+                Some(rel_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let done_goal = db::complete_goal_verification_db(&conn, &id)?;
+        let now = db::now_string();
+        let kb_hint = saved_doc_rel
+            .as_deref()
+            .map(|p| format!("，并已沉淀至知识库 `{p}`"))
+            .unwrap_or_default();
+        let notice = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            group_id: done_goal.group_id.clone(),
+            sender_type: "system".to_string(),
+            sender_id: "goal_completed".to_string(),
+            content: format!(
+                "🎉 **长期目标整体验收完成：{title}**（终版报告：`{path}`{kb_hint}）",
+                title = done_goal.title,
+                path = report.report_path,
+            ),
+            mentions: Vec::new(),
+            reply_to_id: None,
+            linked_task_ids: Vec::new(),
+            tool_calls_log: Vec::new(),
+            attachments: Vec::new(),
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let saved_notice = if db::insert_chat_message(&conn, &notice).is_ok() {
+            Some(notice)
+        } else {
+            None
+        };
+        (done_goal, saved_notice)
+    };
+
+    if let Some(ref msg) = notice_msg {
+        let _ = app.emit("chat-message-created", msg);
+    }
+    let _ = app.emit(
+        "goals-changed",
+        json!({ "reason": "verification-completed", "goalId": goal.id }),
+    );
+    Ok(goal)
 }

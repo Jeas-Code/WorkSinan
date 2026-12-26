@@ -1412,6 +1412,9 @@ export interface Goal {
   dailyTokenBudget?: number;
   tokensUsedToday?: number;
   lastEventWakeupAt?: string | null;
+  stallTimeoutMinutes?: number;
+  lastStallAlertAt?: string | null;
+  finalReportPath?: string | null;
 }
 
 export interface GoalInput {
@@ -1429,6 +1432,13 @@ export interface GoalInput {
   currentState?: string;
   planningPhase?: GoalPlanningPhase | string;
   dailyTokenBudget?: number;
+  stallTimeoutMinutes?: number;
+}
+
+export interface MilestoneBaselineArtifact {
+  title: string;
+  path: string;
+  summary?: string;
 }
 
 export interface GoalMilestone {
@@ -1444,6 +1454,11 @@ export interface GoalMilestone {
   completedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+  ownerEmployeeId?: string | null;
+  reviewerEmployeeId?: string | null;
+  requireReview?: boolean;
+  reviewTaskId?: string | null;
+  baselineArtifacts?: MilestoneBaselineArtifact[];
 }
 
 export interface GoalMilestoneInput {
@@ -1455,6 +1470,10 @@ export interface GoalMilestoneInput {
   verifyCmd?: string | null;
   status?: "pending" | "in_progress" | "verifying" | "completed" | "blocked" | string;
   blockedReason?: string | null;
+  ownerEmployeeId?: string | null;
+  reviewerEmployeeId?: string | null;
+  requireReview?: boolean;
+  baselineArtifacts?: MilestoneBaselineArtifact[];
 }
 
 export interface GoalEvent {
@@ -1468,11 +1487,20 @@ export interface GoalEvent {
   handledAt?: string | null;
 }
 
+export interface GoalFinalReport {
+  goalId: string;
+  reportPath: string;
+  content: string;
+}
+
 export interface GoalBoardDetail {
   goal: Goal;
   milestones: GoalMilestone[];
   tasks: TaskItem[];
   recentEvents: GoalEvent[];
+  canonicalFacts?: CanonicalFact[];
+  openConflicts?: ConflictTicket[];
+  finalReportContent?: string | null;
 }
 
 export interface CanonicalFact {

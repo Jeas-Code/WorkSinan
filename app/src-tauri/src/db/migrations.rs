@@ -34,10 +34,11 @@ const MIGRATIONS: &[Migration] = &[
     (23, migrate_task_rework_guardrail),
     (24, migrate_fact_governance),
     (25, migrate_goal_milestones_and_events),
+    (26, migrate_goal_quality_loop),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 25;
+pub const LATEST_VERSION: i64 = 26;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -931,6 +932,46 @@ fn migrate_goal_milestones_and_events(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建长期目标里程碑与事件表失败: {e}"))
 }
 
+/// v26：长期目标多岗位质量闭环（里程碑阶段负责人/审查员/审查门禁/冻结基线产物、目标停滞看门狗/终版报告路径、事实治理 goal_id 关联）
+fn migrate_goal_quality_loop(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "goal_milestones", "owner_employee_id", "TEXT")?;
+    add_column_if_missing(conn, "goal_milestones", "reviewer_employee_id", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "goal_milestones",
+        "require_review",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(conn, "goal_milestones", "review_task_id", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "goal_milestones",
+        "baseline_artifacts",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goals",
+        "stall_timeout_minutes",
+        "INTEGER NOT NULL DEFAULT 30",
+    )?;
+    add_column_if_missing(conn, "goals", "last_stall_alert_at", "DATETIME")?;
+    add_column_if_missing(conn, "goals", "final_report_path", "TEXT")?;
+    add_column_if_missing(conn, "fact_candidates", "goal_id", "TEXT")?;
+    add_column_if_missing(conn, "canonical_facts", "goal_id", "TEXT")?;
+    add_column_if_missing(conn, "conflict_tickets", "goal_id", "TEXT")?;
+
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_canonical_facts_goal
+            ON canonical_facts(goal_id, status);
+        CREATE INDEX IF NOT EXISTS idx_conflict_tickets_goal
+            ON conflict_tickets(goal_id, status);
+        "#,
+    )
+    .map_err(|e| format!("创建长期目标质量闭环索引失败: {e}"))
+}
+
 #[cfg(test)]
 mod fts_migration_tests {
     use super::*;
@@ -1213,5 +1254,51 @@ mod fts_migration_tests {
                 .unwrap();
             assert_eq!(exists, 1, "表 {table} 应已创建");
         }
+    }
+
+    #[test]
+    fn migrates_v25_to_v26_goal_quality_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v25.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..25] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO goals (id, title, status, group_id, owner_employee_id, schedule_kind, schedule_value, created_at, updated_at)
+                 VALUES ('g-v25', '历史 v25 目标', 'active', 'grp-1', 'emp-1', 'daily', '09:30', '2026-12-25 09:00:00', '2026-12-25 09:00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO goal_milestones (id, goal_id, seq, title, status, created_at, updated_at)
+                 VALUES ('m-v25', 'g-v25', 1, '阶段一', 'in_progress', '2026-12-25 09:00:00', '2026-12-25 09:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v25 升级到 v26 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+        run_migrations(&conn).unwrap();
+
+        let goal = db::get_goal(&conn, "g-v25")
+            .unwrap()
+            .expect("历史目标应保留");
+        assert_eq!(goal.stall_timeout_minutes, 30);
+        assert!(goal.last_stall_alert_at.is_none());
+        assert!(goal.final_report_path.is_none());
+
+        let ms = db::get_goal_milestone(&conn, "m-v25")
+            .unwrap()
+            .expect("历史里程碑应保留");
+        assert!(ms.owner_employee_id.is_none());
+        assert!(ms.reviewer_employee_id.is_none());
+        assert!(!ms.require_review);
+        assert!(ms.review_task_id.is_none());
+        assert!(ms.baseline_artifacts.is_empty());
     }
 }

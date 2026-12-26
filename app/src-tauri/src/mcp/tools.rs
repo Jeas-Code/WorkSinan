@@ -345,6 +345,28 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
         },
+        "resolve_milestone_review" => {
+            let root = state
+                .cfg
+                .read()
+                .map(|b| b.workspace_root.clone())
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            match resolve_milestone_review_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "compile_goal_report" => {
+            let root = state
+                .cfg
+                .read()
+                .map(|b| b.workspace_root.clone())
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            match compile_goal_report_impl(state, &root, arguments) {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
         other if super::client::parse_external_tool_name(other).is_some() => {
             super::client::global_external_registry()
                 .call_qualified_tool(other, arguments)
@@ -811,6 +833,31 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
     task.milestone_id = milestone_id;
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    // CLI 兜底：若未显式传入 goal_id 但传入了 source_group_id，且该群存在唯一活跃目标，自动继承目标与当前进行中里程碑
+    if task.goal_id.is_none() {
+        if let Some(ref grp_id) = task.source_group_id {
+            if let Ok(goals) = db::list_goals(&conn, Some(grp_id)) {
+                let active: Vec<db::Goal> =
+                    goals.into_iter().filter(|g| g.status == "active").collect();
+                if active.len() == 1 {
+                    task.goal_id = Some(active[0].id.clone());
+                }
+            }
+        }
+    }
+    if task.milestone_id.is_none() {
+        if let Some(ref gid) = task.goal_id {
+            if let Ok(milestones) = db::list_goal_milestones(&conn, gid) {
+                if let Some(active_ms) = milestones
+                    .iter()
+                    .find(|m| m.status == "in_progress")
+                    .or_else(|| milestones.iter().find(|m| m.status == "pending"))
+                {
+                    task.milestone_id = Some(active_ms.id.clone());
+                }
+            }
+        }
+    }
     db::insert_task(&conn, &task)?;
     drop(conn);
 
@@ -1514,7 +1561,7 @@ const REVIEWER_ROLE_KEYWORDS: &[&str] = &[
 /// 判断数字员工是否具备审查/验收资格：
 /// 1) 在 allowed_mcp_tools 白名单中显式授予 `reject_and_requeue_task`（不能仅靠通配符 `*` 绕过角色隔离）；
 /// 2) 或其岗位角色/名称明确属于审查、测试、验收、质检类岗位（不扫描技能正文，避免开发技能中的“编写单元测试/验收命令”误授权）。
-fn is_reviewer_employee(emp: &db::DigitalEmployee) -> bool {
+pub(crate) fn is_reviewer_employee(emp: &db::DigitalEmployee) -> bool {
     let explicitly_granted = emp
         .allowed_mcp_tools
         .iter()
@@ -2044,6 +2091,11 @@ fn submit_fact_candidate_impl(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let goal_id = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let created_by = arguments
         .get("created_by")
         .and_then(|v| v.as_str())
@@ -2061,7 +2113,7 @@ fn submit_fact_candidate_impl(
     let res = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let source_doc_id = db::get_document_by_rel(&conn, source_rel_path)?.map(|doc| doc.id);
-        db::submit_fact_candidate(
+        db::submit_fact_candidate_for_goal(
             &conn,
             subject_key,
             predicate,
@@ -2073,6 +2125,7 @@ fn submit_fact_candidate_impl(
             confidence,
             created_by,
             work_dir,
+            goal_id,
             severity,
             auto_promote_if_new,
         )?
@@ -2091,6 +2144,11 @@ fn submit_fact_candidate_impl(
 }
 
 fn list_canonical_facts_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let goal_id = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let work_dir = arguments
         .get("work_dir")
         .and_then(|v| v.as_str())
@@ -2112,7 +2170,7 @@ fn list_canonical_facts_impl(state: &Arc<McpShared>, arguments: &Value) -> Resul
         .unwrap_or(50)
         .clamp(1, 200) as usize;
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    let facts = db::list_canonical_facts(&conn, work_dir, query, status, limit)?;
+    let facts = db::list_canonical_facts_for_goal(&conn, goal_id, work_dir, query, status, limit)?;
     let open_conflicts = db::count_open_conflict_tickets(&conn);
     Ok(json!({
         "total": facts.len(),
@@ -2122,6 +2180,11 @@ fn list_canonical_facts_impl(state: &Arc<McpShared>, arguments: &Value) -> Resul
 }
 
 fn list_conflict_tickets_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let goal_id = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let status = arguments
         .get("status")
         .and_then(|v| v.as_str())
@@ -2133,7 +2196,7 @@ fn list_conflict_tickets_impl(state: &Arc<McpShared>, arguments: &Value) -> Resu
         .unwrap_or(50)
         .clamp(1, 200) as usize;
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    let tickets = db::list_conflict_tickets(&conn, status, limit)?;
+    let tickets = db::list_conflict_tickets_for_goal(&conn, goal_id, status, limit)?;
     let open_count = db::count_open_conflict_tickets(&conn);
     Ok(json!({
         "total": tickets.len(),
@@ -2358,6 +2421,28 @@ fn upsert_goal_milestones_impl(state: &Arc<McpShared>, arguments: &Value) -> Res
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            owner_employee_id: item
+                .get("owner_employee_id")
+                .or_else(|| item.get("ownerEmployeeId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            reviewer_employee_id: item
+                .get("reviewer_employee_id")
+                .or_else(|| item.get("reviewerEmployeeId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            require_review: item
+                .get("require_review")
+                .or_else(|| item.get("requireReview"))
+                .and_then(|v| v.as_bool()),
+            baseline_artifacts: item
+                .get("baseline_artifacts")
+                .or_else(|| item.get("baselineArtifacts"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
         });
     }
 
@@ -2388,6 +2473,203 @@ fn upsert_goal_milestones_impl(state: &Arc<McpShared>, arguments: &Value) -> Res
         "milestones": milestones,
         "total": milestones.len()
     }))
+}
+
+fn resolve_milestone_review_impl(
+    state: &Arc<McpShared>,
+    workspace_root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let milestone_id = arguments
+        .get("milestone_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if milestone_id.is_empty() {
+        return Err("缺少 milestone_id 参数".to_string());
+    }
+    let decision = arguments
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if !matches!(decision, "approve" | "reject") {
+        return Err("decision 仅支持 approve 或 reject".to_string());
+    }
+    let summary = arguments
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if summary.is_empty() {
+        return Err("缺少 summary 验收意见".to_string());
+    }
+    let blocked_reason_arg = arguments
+        .get("blocked_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_paths: Vec<String> = arguments
+        .get("baseline_paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let reviewer = resolve_reviewer_employee(&conn, arguments)?;
+    if !is_reviewer_employee(&reviewer) {
+        return Err(format!(
+            "数字员工 {}（@{}）不具备里程碑审查员权限",
+            reviewer.name, reviewer.handle
+        ));
+    }
+    let ms = db::get_goal_milestone(&conn, milestone_id)?
+        .ok_or_else(|| format!("未找到目标里程碑: {milestone_id}"))?;
+
+    if decision == "approve" {
+        let mut updated = db::update_goal_milestone_status(&conn, &ms.id, "completed", None)?;
+        let baselines = if !explicit_paths.is_empty() {
+            explicit_paths
+                .iter()
+                .map(|p| {
+                    let title = Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p)
+                        .to_string();
+                    let raw = std::fs::read_to_string(p).unwrap_or_default();
+                    let excerpt: String = raw
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(240)
+                        .collect();
+                    db::MilestoneBaselineArtifact {
+                        task_id: None,
+                        title,
+                        path: p.clone(),
+                        summary: if excerpt.is_empty() {
+                            summary.chars().take(200).collect()
+                        } else {
+                            excerpt
+                        },
+                    }
+                })
+                .collect()
+        } else if updated.baseline_artifacts.is_empty() {
+            crate::commands::goals::collect_default_milestone_baselines(
+                &conn,
+                workspace_root,
+                &ms.goal_id,
+                &ms.id,
+                ms.review_task_id.as_deref(),
+            )
+        } else {
+            updated.baseline_artifacts.clone()
+        };
+        if !baselines.is_empty() {
+            updated = db::set_goal_milestone_baselines(&conn, &ms.id, &baselines)?;
+        }
+        let _ = db::record_goal_event(
+            &conn,
+            &ms.goal_id,
+            "milestone_verified",
+            ms.review_task_id.as_deref(),
+            &json!({
+                "milestoneId": ms.id,
+                "seq": ms.seq,
+                "title": ms.title,
+                "reviewer": reviewer.name,
+                "detail": summary.chars().take(400).collect::<String>(),
+                "baselineCount": updated.baseline_artifacts.len(),
+            })
+            .to_string(),
+        );
+
+        // 激活下一待办里程碑；若全部完成则切入 verifying 并自动汇编终版交付报告
+        let all_ms = db::list_goal_milestones(&conn, &ms.goal_id).unwrap_or_default();
+        let mut next_milestone_id: Option<String> = None;
+        if all_ms.iter().all(|x| x.status == "completed") {
+            let _ = db::update_goal_planning_phase(&conn, &ms.goal_id, "verifying");
+            let _ = crate::commands::goals::compile_goal_final_report_inner(
+                &conn,
+                workspace_root,
+                &ms.goal_id,
+            );
+            let _ = db::record_goal_event(
+                &conn,
+                &ms.goal_id,
+                "all_milestones_completed",
+                None,
+                &json!({ "milestoneCount": all_ms.len() }).to_string(),
+            );
+        } else if let Some(next_ms) = all_ms.iter().find(|x| x.status == "pending") {
+            let _ = db::update_goal_milestone_status(&conn, &next_ms.id, "in_progress", None);
+            next_milestone_id = Some(next_ms.id.clone());
+        }
+
+        let goal = db::get_goal(&conn, &ms.goal_id)?;
+        Ok(json!({
+            "decision": "approve",
+            "reviewer": reviewer.name,
+            "milestone": updated,
+            "nextMilestoneId": next_milestone_id,
+            "goalPhase": goal.as_ref().map(|g| g.planning_phase.as_str()),
+        }))
+    } else {
+        let reason = blocked_reason_arg.unwrap_or(summary);
+        let updated = db::update_goal_milestone_status(&conn, &ms.id, "blocked", Some(reason))?;
+        let _ = db::set_goal_milestone_review_task(&conn, &ms.id, None);
+        let _ = db::record_goal_event(
+            &conn,
+            &ms.goal_id,
+            "milestone_verify_failed",
+            ms.review_task_id.as_deref(),
+            &json!({
+                "milestoneId": ms.id,
+                "seq": ms.seq,
+                "title": ms.title,
+                "reviewer": reviewer.name,
+                "reason": reason.chars().take(400).collect::<String>(),
+            })
+            .to_string(),
+        );
+        Ok(json!({
+            "decision": "reject",
+            "reviewer": reviewer.name,
+            "milestone": updated,
+        }))
+    }
+}
+
+fn compile_goal_report_impl(
+    state: &Arc<McpShared>,
+    workspace_root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let goal_id = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if goal_id.is_empty() {
+        return Err("缺少 goal_id 参数".to_string());
+    }
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let dto =
+        crate::commands::goals::compile_goal_final_report_inner(&conn, workspace_root, goal_id)?;
+    serde_json::to_value(dto).map_err(|e| format!("序列化交付报告失败: {e}"))
 }
 
 #[cfg(test)]
@@ -3709,6 +3991,7 @@ mod tests {
                     current_state: None,
                     planning_phase: Some("planning".to_string()),
                     daily_token_budget: Some(100_000),
+                    stall_timeout_minutes: None,
                 },
             )
             .unwrap()

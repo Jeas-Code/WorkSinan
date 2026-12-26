@@ -61,8 +61,14 @@ pub use facts::{
     CanonicalFact, ConflictTicket, FactCandidate,
 };
 pub use goals::{
-    consume_goal_turn_budget, delete_goal, get_goal, insert_goal, list_due_goals, list_goals,
-    mark_goal_heartbeat, today_date_string, update_goal, update_goal_state, Goal, GoalInput,
+    consume_goal_token_budget, consume_goal_turn_budget, delete_goal, delete_goal_milestone,
+    get_goal, get_goal_milestone, insert_goal, is_goal_event_wakeup_cooling_down,
+    is_goal_token_budget_exceeded, list_due_goals, list_goal_milestones, list_goals,
+    list_goals_with_pending_events, list_recent_goal_events, list_unhandled_goal_events,
+    mark_goal_event_wakeup, mark_goal_events_handled, mark_goal_heartbeat, record_goal_event,
+    today_date_string, update_goal, update_goal_milestone_status, update_goal_planning_phase,
+    update_goal_state, upsert_goal_milestones, Goal, GoalEvent, GoalInput, GoalMilestone,
+    GoalMilestoneInput,
 };
 pub use migrations::{init, LATEST_VERSION};
 pub use quick_chat::{
@@ -83,12 +89,12 @@ pub use runs::{
 pub use tasks::{
     answer_task_clarification, apply_review, claim_task_for_mcp, create_tag, delete_tag,
     delete_task, detect_dependency_cycle, escalate_task_rework_limit, get_task,
-    increment_task_retry, insert_task, list_tags, list_tasks_for_export, normalize_depends_on,
-    normalize_tag, normalize_tags, pending_tasks, requeue_task_for_rework, search_tasks,
-    set_task_attachments, set_task_clarification_question, set_task_dispatch, set_task_output_dir,
-    set_task_progress, set_task_review_note, set_task_status, task_status_counts,
-    task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage, WorkDirCount,
-    DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX,
+    increment_task_retry, insert_task, list_tags, list_tasks_by_goal, list_tasks_for_export,
+    normalize_depends_on, normalize_tag, normalize_tags, pending_tasks, requeue_task_for_rework,
+    search_tasks, set_task_attachments, set_task_clarification_question, set_task_dispatch,
+    set_task_output_dir, set_task_progress, set_task_review_note, set_task_status,
+    task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo, TaskPage,
+    WorkDirCount, DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP, TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX,
     WORK_DIR_UNASSIGNED,
 };
 pub use triggers::{
@@ -195,6 +201,12 @@ pub struct Task {
     /// 由聊天群组发起时的来源消息 ID
     #[serde(default)]
     pub source_message_id: Option<String>,
+    /// 所属长期目标 ID（强绑定 Goal → Task）
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    /// 所属长期目标里程碑 ID（强绑定 Milestone → Task）
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     pub output_dir: Option<String>,
     pub progress: i64,
     pub review_note: Option<String>,
@@ -263,6 +275,8 @@ impl Task {
             employee_id: None,
             source_group_id: None,
             source_message_id: None,
+            goal_id: None,
+            milestone_id: None,
             output_dir: None,
             progress: 0,
             review_note: None,

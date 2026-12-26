@@ -27,6 +27,8 @@ fn sample_task() -> Task {
         employee_id: None,
         source_group_id: None,
         source_message_id: None,
+        goal_id: None,
+        milestone_id: None,
         output_dir: None,
         progress: 0,
         review_note: None,

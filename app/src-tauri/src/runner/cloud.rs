@@ -453,6 +453,16 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                             "unavailable"
                         },
                     );
+                    if let Some(ref gid) = task.goal_id {
+                        if total_tokens > 0 {
+                            let _ = db::consume_goal_token_budget(
+                                &conn,
+                                gid,
+                                total_tokens,
+                                &db::today_date_string(),
+                            );
+                        }
+                    }
                 }
                 sink.status(&task_id, "waiting_review", last_progress);
                 sink.notify(
@@ -582,6 +592,16 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                     "unavailable"
                 },
             );
+            if let Some(ref gid) = task.goal_id {
+                if total_tokens > 0 {
+                    let _ = db::consume_goal_token_budget(
+                        &conn,
+                        gid,
+                        total_tokens,
+                        &db::today_date_string(),
+                    );
+                }
+            }
             if will_retry_attempt.is_none() {
                 if status == "done" && task.auto_approve {
                     let _ = db::apply_review(&conn, &task_id, true, "云端执行并通过自动验收");

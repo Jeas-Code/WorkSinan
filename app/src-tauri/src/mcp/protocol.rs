@@ -229,7 +229,9 @@ fn tool_list() -> Value {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "可选：任务标签列表"
-                        }
+                        },
+                        "goal_id": { "type": "string", "description": "可选：所属长期目标 ID（绑定后纳入目标看板与事件驱动推进）" },
+                        "milestone_id": { "type": "string", "description": "可选：所属长期目标里程碑 ID" }
                     },
                     "required": ["title"]
                 }
@@ -737,6 +739,68 @@ fn tool_list() -> Value {
                     },
                     "required": ["ticket_id", "decision"]
                 }
+            },
+            {
+                "name": "get_goal_board",
+                "description": "查询长期目标的结构化看板，包括目标详情、规划阶段（planning_phase）、里程碑列表（goal_milestones）、强绑定子任务汇总与待处理事件",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "goal_id": {
+                            "type": "string",
+                            "description": "可选：长期目标 ID；未传时可按 group_id 自动定位该群唯一活跃目标"
+                        },
+                        "group_id": {
+                            "type": "string",
+                            "description": "可选：当未指定 goal_id 时，按群组 ID 查找活跃目标"
+                        },
+                        "task_limit": {
+                            "type": "integer",
+                            "description": "可选：最多返回多少条绑定子任务（1-200，默认 50）"
+                        }
+                    }
+                }
+            },
+            {
+                "name": "upsert_goal_milestones",
+                "description": "为长期目标批量创建或更新阶段性里程碑（goal_milestones），支持设置序号、验收标准、自动验收命令 verify_cmd、状态与可选同步更新目标规划阶段（planning_phase）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "goal_id": {
+                            "type": "string",
+                            "description": "长期目标 ID"
+                        },
+                        "planning_phase": {
+                            "type": "string",
+                            "enum": ["planning", "awaiting_approval", "executing", "verifying", "completed"],
+                            "description": "可选：同步更新目标规划阶段"
+                        },
+                        "milestones": {
+                            "type": "array",
+                            "description": "要创建或更新的里程碑列表（传入 id 则更新原里程碑，否则新增）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "description": "可选：已有里程碑 ID（留空则新建）" },
+                                    "seq": { "type": "integer", "description": "可选：阶段序号（从 1 开始）" },
+                                    "title": { "type": "string", "description": "里程碑标题" },
+                                    "description": { "type": "string", "description": "可选：里程碑目标说明" },
+                                    "acceptance_criteria": { "type": "string", "description": "可选：验收标准" },
+                                    "verify_cmd": { "type": "string", "description": "可选：自动验收命令，例如 cargo test" },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "verifying", "completed", "blocked"],
+                                        "description": "可选：里程碑状态，默认 pending"
+                                    },
+                                    "blocked_reason": { "type": "string", "description": "可选：阻塞原因（仅 blocked 状态需要）" }
+                                },
+                                "required": ["title"]
+                            }
+                        }
+                    },
+                    "required": ["goal_id", "milestones"]
+                }
             }
         ]
     })
@@ -783,6 +847,8 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "list_canonical_facts",
     "list_conflict_tickets",
     "resolve_conflict_ticket",
+    "get_goal_board",
+    "upsert_goal_milestones",
 ];
 
 /// 只读权限级别允许的工具集合
@@ -798,6 +864,7 @@ const READONLY_ASSISTANT_TOOLS: &[&str] = &[
     "fetch_webpage",
     "list_canonical_facts",
     "list_conflict_tickets",
+    "get_goal_board",
 ];
 
 /// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组（含已挂载外部 MCP 工具）

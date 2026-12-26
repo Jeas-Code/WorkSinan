@@ -41,6 +41,152 @@ fn append_patrol_log(cfg: &Arc<RwLock<ConfigBundle>>, message: &str) {
     }
 }
 
+/// 自动推进长期目标的里程碑状态：当某里程碑下所有绑定任务均已 `done` 时，
+/// 若配置了 `verify_cmd` 则执行独立门禁验证，通过则标记 `completed` 并推进下一里程碑，失败则标记 `blocked` 并写事件。
+pub(crate) async fn advance_goal_milestones_for_goal(
+    db: &Arc<Mutex<Connection>>,
+    cfg: &Arc<RwLock<ConfigBundle>>,
+    goal: &db::Goal,
+) -> usize {
+    let (milestones, tasks, run_dir) = {
+        let Ok(conn) = db.lock() else {
+            return 0;
+        };
+        let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
+        if milestones.is_empty() {
+            return 0;
+        }
+        let tasks = db::list_tasks_by_goal(&conn, &goal.id, 200).unwrap_or_default();
+        let group_wd = db::get_chat_group(&conn, &goal.group_id)
+            .ok()
+            .flatten()
+            .and_then(|g| g.default_work_dir);
+        let fallback_root = cfg
+            .read()
+            .map(|b| b.workspace_root.clone())
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let resolved_dir = goal
+            .work_dir
+            .as_deref()
+            .or(group_wd.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or(fallback_root);
+        (milestones, tasks, resolved_dir)
+    };
+
+    let mut changed = 0usize;
+    for m in &milestones {
+        if !matches!(m.status.as_str(), "in_progress" | "pending") {
+            continue;
+        }
+        let bound: Vec<&db::Task> = tasks
+            .iter()
+            .filter(|t| t.milestone_id.as_deref() == Some(m.id.as_str()))
+            .collect();
+        if bound.is_empty() || !bound.iter().all(|t| t.status == "done") {
+            continue;
+        }
+
+        let verify_cmd = m
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cmd) = verify_cmd {
+            match runner::run_milestone_verify_command(&run_dir, cmd, 180).await {
+                Ok(output) => {
+                    if let Ok(conn) = db.lock() {
+                        if db::update_goal_milestone_status(&conn, &m.id, "completed", None).is_ok()
+                        {
+                            let payload = json!({
+                                "milestoneId": m.id,
+                                "seq": m.seq,
+                                "title": m.title,
+                                "verifyCmd": cmd,
+                                "detail": output.chars().take(400).collect::<String>(),
+                            })
+                            .to_string();
+                            let _ = db::record_goal_event(
+                                &conn,
+                                &goal.id,
+                                "milestone_verified",
+                                None,
+                                &payload,
+                            );
+                            changed += 1;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let reason: String = err.chars().take(400).collect();
+                    if let Ok(conn) = db.lock() {
+                        if db::update_goal_milestone_status(&conn, &m.id, "blocked", Some(&reason))
+                            .is_ok()
+                        {
+                            let payload = json!({
+                                "milestoneId": m.id,
+                                "seq": m.seq,
+                                "title": m.title,
+                                "verifyCmd": cmd,
+                                "reason": reason,
+                            })
+                            .to_string();
+                            let _ = db::record_goal_event(
+                                &conn,
+                                &goal.id,
+                                "milestone_verify_failed",
+                                None,
+                                &payload,
+                            );
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+        } else if let Ok(conn) = db.lock() {
+            if db::update_goal_milestone_status(&conn, &m.id, "completed", None).is_ok() {
+                let payload = json!({
+                    "milestoneId": m.id,
+                    "seq": m.seq,
+                    "title": m.title,
+                    "detail": "该里程碑下全部绑定任务已完成",
+                })
+                .to_string();
+                let _ =
+                    db::record_goal_event(&conn, &goal.id, "milestone_verified", None, &payload);
+                changed += 1;
+            }
+        }
+    }
+
+    if changed > 0 {
+        if let Ok(conn) = db.lock() {
+            if let Ok(updated) = db::list_goal_milestones(&conn, &goal.id) {
+                let has_in_progress = updated.iter().any(|m| m.status == "in_progress");
+                if !has_in_progress {
+                    if let Some(next_pending) = updated.iter().find(|m| m.status == "pending") {
+                        let _ = db::update_goal_milestone_status(
+                            &conn,
+                            &next_pending.id,
+                            "in_progress",
+                            None,
+                        );
+                    }
+                }
+                if !updated.is_empty()
+                    && updated.iter().all(|m| m.status == "completed")
+                    && goal.planning_phase == "executing"
+                {
+                    let _ = db::update_goal_planning_phase(&conn, &goal.id, "verifying");
+                }
+            }
+        }
+    }
+
+    changed
+}
+
 /// 主动工作引擎：定时巡检待办任务，在额度与并发允许时自动派发
 pub fn start_scheduler(
     app: AppHandle,
@@ -209,6 +355,41 @@ pub fn start_scheduler(
                                 &cfg,
                                 &format!(
                                     "[scheduler] 跳过长期目标站会 {} ({}): {}",
+                                    goal.title, goal.id, err
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                // 1.6 消费长期目标事件流：先执行里程碑自动验收门禁，再按冷却窗口即时唤醒目标负责人
+                let event_goals = match db.lock() {
+                    Ok(conn) => db::list_goals_with_pending_events(&conn).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                for goal in event_goals {
+                    let ms_changed = advance_goal_milestones_for_goal(&db, &cfg, &goal).await;
+                    if ms_changed > 0 {
+                        let _ = app.emit("goals-changed", json!({ "goalId": goal.id }));
+                    }
+                    match crate::chat_orchestrator::trigger_goal_event_wakeup(
+                        &app, &db, &cfg, &running, &goal.id,
+                    ) {
+                        Ok(Some(_)) => {
+                            append_patrol_log(
+                                &cfg,
+                                &format!(
+                                    "[scheduler] 已事件驱动唤醒长期目标：{} ({})",
+                                    goal.title, goal.id
+                                ),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            append_patrol_log(
+                                &cfg,
+                                &format!(
+                                    "[scheduler] 跳过长期目标事件唤醒 {} ({}): {}",
                                     goal.title, goal.id, err
                                 ),
                             );
@@ -615,4 +796,143 @@ pub fn start_meeting_watcher(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn advance_goal_milestones_verifies_pass_promotes_next_and_blocks_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("sched.db")).unwrap();
+        let bundle = crate::config::load_config(dir.path()).unwrap();
+        let goal = db::insert_goal(
+            &conn,
+            &db::GoalInput {
+                title: "里程碑自动验收测试".to_string(),
+                description: String::new(),
+                success_criteria: String::new(),
+                status: Some("active".to_string()),
+                group_id: "grp-1".to_string(),
+                owner_employee_id: "emp-1".to_string(),
+                work_dir: Some(dir.path().to_string_lossy().to_string()),
+                schedule_kind: Some("daily".to_string()),
+                schedule_value: Some("09:30".to_string()),
+                max_hops: Some(2),
+                daily_turn_budget: Some(8),
+                current_state: None,
+                planning_phase: Some("executing".to_string()),
+                daily_token_budget: None,
+            },
+        )
+        .unwrap();
+
+        let milestones = db::upsert_goal_milestones(
+            &conn,
+            &goal.id,
+            &[
+                db::GoalMilestoneInput {
+                    id: None,
+                    seq: Some(1),
+                    title: "M1 通过门禁".to_string(),
+                    description: String::new(),
+                    acceptance_criteria: String::new(),
+                    verify_cmd: Some("echo milestone-ok".to_string()),
+                    status: Some("in_progress".to_string()),
+                    blocked_reason: None,
+                },
+                db::GoalMilestoneInput {
+                    id: None,
+                    seq: Some(2),
+                    title: "M2 失败门禁".to_string(),
+                    description: String::new(),
+                    acceptance_criteria: String::new(),
+                    verify_cmd: Some("exit 1".to_string()),
+                    status: Some("pending".to_string()),
+                    blocked_reason: None,
+                },
+            ],
+        )
+        .unwrap();
+        let m1_id = milestones[0].id.clone();
+        let m2_id = milestones[1].id.clone();
+
+        let mut t1 = db::Task::new("M1 任务".into(), String::new(), None, false, vec![]);
+        t1.goal_id = Some(goal.id.clone());
+        t1.milestone_id = Some(m1_id.clone());
+        t1.status = "done".to_string();
+        db::insert_task(&conn, &t1).unwrap();
+
+        let mut t2 = db::Task::new("M2 任务".into(), String::new(), None, false, vec![]);
+        t2.goal_id = Some(goal.id.clone());
+        t2.milestone_id = Some(m2_id.clone());
+        t2.status = "todo".to_string();
+        db::insert_task(&conn, &t2).unwrap();
+
+        let db_arc = Arc::new(Mutex::new(conn));
+        let cfg_arc = Arc::new(RwLock::new(bundle));
+
+        // 第一轮：M1 绑定任务已全部 done，verify_cmd 成功 -> M1 completed，M2 自动推进为 in_progress
+        let changed1 = advance_goal_milestones_for_goal(&db_arc, &cfg_arc, &goal).await;
+        assert_eq!(changed1, 1);
+        {
+            let conn = db_arc.lock().unwrap();
+            let m1 = db::get_goal_milestone(&conn, &m1_id).unwrap().unwrap();
+            let m2 = db::get_goal_milestone(&conn, &m2_id).unwrap().unwrap();
+            assert_eq!(m1.status, "completed");
+            assert_eq!(m2.status, "in_progress");
+            let events = db::list_unhandled_goal_events(&conn, Some(&goal.id), 10).unwrap();
+            assert!(events.iter().any(|e| e.event_type == "milestone_verified"));
+        }
+
+        // 第二轮：将 M2 任务置为 done，但 verify_cmd 返回 exit 1 -> M2 标记 blocked 并记录失败事件
+        {
+            let conn = db_arc.lock().unwrap();
+            db::set_task_status(&conn, &t2.id, "done", Some(100)).unwrap();
+        }
+        let changed2 = advance_goal_milestones_for_goal(&db_arc, &cfg_arc, &goal).await;
+        assert_eq!(changed2, 1);
+        {
+            let conn = db_arc.lock().unwrap();
+            let m2 = db::get_goal_milestone(&conn, &m2_id).unwrap().unwrap();
+            assert_eq!(m2.status, "blocked");
+            assert!(m2
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("退出码"));
+            let events = db::list_unhandled_goal_events(&conn, Some(&goal.id), 20).unwrap();
+            assert!(events
+                .iter()
+                .any(|e| e.event_type == "milestone_verify_failed"));
+        }
+
+        // 第三轮：把 M2 改为无 verify_cmd 且恢复 in_progress，验证全完成自动切换目标阶段为 verifying
+        {
+            let conn = db_arc.lock().unwrap();
+            db::upsert_goal_milestones(
+                &conn,
+                &goal.id,
+                &[db::GoalMilestoneInput {
+                    id: Some(m2_id.clone()),
+                    seq: Some(2),
+                    title: "M2 修复通过".to_string(),
+                    description: String::new(),
+                    acceptance_criteria: String::new(),
+                    verify_cmd: None,
+                    status: Some("in_progress".to_string()),
+                    blocked_reason: None,
+                }],
+            )
+            .unwrap();
+        }
+        let changed3 = advance_goal_milestones_for_goal(&db_arc, &cfg_arc, &goal).await;
+        assert_eq!(changed3, 1);
+        {
+            let conn = db_arc.lock().unwrap();
+            let updated_goal = db::get_goal(&conn, &goal.id).unwrap().unwrap();
+            assert_eq!(updated_goal.planning_phase, "verifying");
+        }
+    }
 }

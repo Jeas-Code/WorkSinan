@@ -294,6 +294,8 @@ mod tests {
             employee_id: None,
             source_group_id: None,
             source_message_id: None,
+            goal_id: None,
+            milestone_id: None,
             output_dir: Some(output_dir.to_string_lossy().to_string()),
             progress: 100,
             review_note: None,

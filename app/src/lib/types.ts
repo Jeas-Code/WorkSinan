@@ -327,6 +327,10 @@ export interface TaskItem {
   sourceGroupId?: string | null;
   /** 由聊天群组发起时的来源消息 ID */
   sourceMessageId?: string | null;
+  /** 所属长期目标 ID */
+  goalId?: string | null;
+  /** 所属目标里程碑 ID */
+  milestoneId?: string | null;
   outputDir?: string | null;
   progress: number;
   reviewNote?: string | null;
@@ -1377,6 +1381,13 @@ export interface QuickChatSessionPatch {
 
 export type GoalStatus = "active" | "paused" | "completed" | "archived";
 
+export type GoalPlanningPhase =
+  | "planning"
+  | "awaiting_approval"
+  | "executing"
+  | "verifying"
+  | "completed";
+
 export interface Goal {
   id: string;
   title: string;
@@ -1397,6 +1408,10 @@ export interface Goal {
   nextHeartbeatAt?: string | null;
   createdAt: string;
   updatedAt: string;
+  planningPhase?: GoalPlanningPhase | string;
+  dailyTokenBudget?: number;
+  tokensUsedToday?: number;
+  lastEventWakeupAt?: string | null;
 }
 
 export interface GoalInput {
@@ -1412,6 +1427,52 @@ export interface GoalInput {
   maxHops?: number;
   dailyTurnBudget?: number;
   currentState?: string;
+  planningPhase?: GoalPlanningPhase | string;
+  dailyTokenBudget?: number;
+}
+
+export interface GoalMilestone {
+  id: string;
+  goalId: string;
+  seq: number;
+  title: string;
+  description: string;
+  acceptanceCriteria: string;
+  verifyCmd?: string | null;
+  status: "pending" | "in_progress" | "verifying" | "completed" | "blocked" | string;
+  blockedReason?: string | null;
+  completedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoalMilestoneInput {
+  id?: string | null;
+  seq?: number | null;
+  title: string;
+  description?: string;
+  acceptanceCriteria?: string;
+  verifyCmd?: string | null;
+  status?: "pending" | "in_progress" | "verifying" | "completed" | "blocked" | string;
+  blockedReason?: string | null;
+}
+
+export interface GoalEvent {
+  id: string;
+  goalId: string;
+  eventType: string;
+  sourceTaskId?: string | null;
+  payloadJson: string;
+  handled: boolean;
+  createdAt: string;
+  handledAt?: string | null;
+}
+
+export interface GoalBoardDetail {
+  goal: Goal;
+  milestones: GoalMilestone[];
+  tasks: TaskItem[];
+  recentEvents: GoalEvent[];
 }
 
 export interface CanonicalFact {

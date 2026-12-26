@@ -463,7 +463,7 @@ pub fn build_chat_context_md_for_hop(
     if !active_goals.is_empty() {
         out.push_str("\n## 当前长期目标（Goal）\n\n");
         for g in active_goals.iter().take(3) {
-            out.push_str(&format!("### {}\n\n", g.title));
+            out.push_str(&format!("### {}（ID: `{}`）\n\n", g.title, g.id));
             if !g.description.trim().is_empty() {
                 out.push_str(&format!("- 目标说明：{}\n", g.description.trim()));
             }
@@ -471,9 +471,28 @@ pub fn build_chat_context_md_for_hop(
                 out.push_str(&format!("- 验收标准：{}\n", g.success_criteria.trim()));
             }
             out.push_str(&format!(
-                "- 巡检频率：`{}` `{}` | 今日协作轮次：{}/{}\n",
-                g.schedule_kind, g.schedule_value, g.turns_used_today, g.daily_turn_budget
+                "- 规划阶段：`{}` | 巡检频率：`{}` `{}` | 今日协作轮次：{}/{}\n",
+                g.planning_phase,
+                g.schedule_kind,
+                g.schedule_value,
+                g.turns_used_today,
+                g.daily_turn_budget
             ));
+            let milestones = db::list_goal_milestones(conn, &g.id).unwrap_or_default();
+            if !milestones.is_empty() {
+                out.push_str("\n#### 目标里程碑\n\n");
+                for m in &milestones {
+                    let verify = m
+                        .verify_cmd
+                        .as_deref()
+                        .map(|c| format!(" | verify: `{c}`"))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "- [{}] M{}. {} (ID: `{}`){}\n",
+                        m.status, m.seq, m.title, m.id, verify
+                    ));
+                }
+            }
             if !g.current_state.trim().is_empty() {
                 let clipped: String = g.current_state.chars().take(4000).collect();
                 out.push_str(&format!(
@@ -1271,6 +1290,22 @@ pub fn spawn_group_relay(ctx: RelayContext) {
 
             if let Some(ref gid) = policy.goal_id {
                 let today = db::today_date_string();
+                let token_exceeded = ctx
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|conn| db::get_goal(&conn, gid).ok().flatten())
+                    .is_some_and(|g| db::is_goal_token_budget_exceeded(&g, &today));
+                if token_exceeded {
+                    emit_system_notice(
+                        &ctx,
+                        "今日长期目标 Token 预算已用完，已自动熔断暂停后续自主接力（可在右侧目标面板调高预算或明日继续）。"
+                            .to_string(),
+                        Vec::new(),
+                    );
+                    let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+                    break;
+                }
                 let allowed = ctx
                     .db
                     .lock()
@@ -1361,6 +1396,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                     &turn.trigger_msg,
                     &reply_id,
                     turn.hop,
+                    state_goal_id.as_deref(),
                     &relay_cancel,
                 )
                 .await
@@ -1371,6 +1407,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                     &turn.trigger_msg,
                     &reply_id,
                     turn.hop,
+                    state_goal_id.as_deref(),
                     &relay_cancel,
                 )
                 .await
@@ -1541,8 +1578,14 @@ pub fn trigger_goal_heartbeat(
             db::mark_goal_heartbeat(&conn, &goal.id, &now, &next_at)?;
         }
 
+        if !manual && goal.planning_phase == "awaiting_approval" {
+            return Err("长期目标正在等待用户审批执行计划".to_string());
+        }
         if !manual && goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
             return Err("今日自主协作轮次预算已用完".to_string());
+        }
+        if !manual && db::is_goal_token_budget_exceeded(&goal, &today) {
+            return Err("今日长期目标 Token 预算已用完".to_string());
         }
 
         let group = db::get_chat_group(&conn, &goal.group_id)?
@@ -1567,16 +1610,52 @@ pub fn trigger_goal_heartbeat(
             .work_dir
             .as_deref()
             .or(group.default_work_dir.as_deref());
+        let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
+        let milestones_md = if milestones.is_empty() {
+            "（尚未拆解阶段里程碑，可调用 `upsert_goal_milestones` 建立里程碑清单）".to_string()
+        } else {
+            milestones
+                .iter()
+                .map(|m| {
+                    let verify = m
+                        .verify_cmd
+                        .as_deref()
+                        .map(|c| format!(" | verify: `{c}`"))
+                        .unwrap_or_default();
+                    format!(
+                        "- [{}] M{}. {} (ID: `{}`){}",
+                        m.status, m.seq, m.title, m.id, verify
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let recent_tasks_md = {
-            let page = db::search_tasks(&conn, None, None, eff_work_dir, 8, 0).ok();
-            match page {
-                Some(p) if !p.items.is_empty() => p
-                    .items
+            let goal_tasks = db::list_tasks_by_goal(&conn, &goal.id, 30).unwrap_or_default();
+            if !goal_tasks.is_empty() {
+                goal_tasks
                     .iter()
-                    .map(|t| format!("- [{}] {} (ID: `{}`)", t.status, t.title, t.id))
+                    .map(|t| {
+                        let ms = t
+                            .milestone_id
+                            .as_deref()
+                            .map(|mid| format!(" [M:{}]", short_id(mid)))
+                            .unwrap_or_default();
+                        format!("- [{}] {}{} (ID: `{}`)", t.status, t.title, ms, t.id)
+                    })
                     .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => "（暂无关联后台任务）".to_string(),
+                    .join("\n")
+            } else {
+                let page = db::search_tasks(&conn, None, None, eff_work_dir, 8, 0).ok();
+                match page {
+                    Some(p) if !p.items.is_empty() => p
+                        .items
+                        .iter()
+                        .map(|t| format!("- [{}] {} (ID: `{}`)", t.status, t.title, t.id))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => "（暂无关联后台任务）".to_string(),
+                }
             }
         };
 
@@ -1592,9 +1671,16 @@ pub fn trigger_goal_heartbeat(
         } else {
             "每日自动巡检"
         };
+        let phase_guidance = match goal.planning_phase.as_str() {
+            "planning" => "请执行以下规划动作（先规划后执行，等待人工审批）：\n1. 调研代码库、文档与现有上下文，设计清晰的阶段里程碑（每个里程碑包含验收标准与可选自动验收命令 `verify_cmd`）；\n2. 调用 `upsert_goal_milestones` 写入里程碑清单，并将 `planning_phase` 同步更新为 `awaiting_approval`；\n3. 在未获人工批准前，暂不派发重度写入或高风险后台任务；请在回复中用 `[[NEED_HUMAN]]` 简要呈现计划摘要，等待用户在目标看板点击「批准计划」；\n4. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标状态。",
+            "verifying" => "请执行以下整体验收动作：\n1. 全部阶段里程碑已完成，请调用 `get_goal_board` 对照目标总验收标准核验最终交付物与测试结果；\n2. 若发现遗漏请补充任务或里程碑；若全部达标，输出完整交付总结并标记 `[[NEED_HUMAN]]` 请用户在目标看板确认整体验收完成；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新验收结论。",
+            _ => "请执行以下动作：\n1. 可先调用 `get_goal_board` 核查目标看板；若尚未拆解阶段里程碑，调用 `upsert_goal_milestones` 建立或更新里程碑；\n2. 拆解具体工作时调用 `create_subtask` 并绑定 `goal_id` / `milestone_id`，必要时直接 `dispatch_task` 或 `@对方handle` 移交同事；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标最新状态；\n4. 若一切正常且无新动作，直接回复 `[[SILENT]]`。",
+        };
         let content = format!(
-            "📌 **长期目标{mode_label}：{title}**\n\n@{handle} 请作为本次站会牵头人，结合当前进展与近期任务状态开展巡检：\n\n**目标说明**\n{desc}\n\n**当前状态看板**\n{state_preview}\n\n**近期相关任务**\n{recent_tasks_md}\n\n请执行以下动作：\n1. 核查最新代码/文档/任务进展，识别阻塞或待验证项；\n2. 如需同群同事协助、核实或接手，直接 `@对方handle` 并提出明确问题；\n3. 在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 更新目标最新状态；\n4. 若一切正常且无新动作，直接回复 `[[SILENT]]`。",
+            "📌 **长期目标{mode_label}：{title}**（ID: `{gid}` | 阶段：`{phase}`）\n\n@{handle} 请作为本次站会牵头人，结合当前进展、里程碑与关联任务状态开展巡检：\n\n**目标说明**\n{desc}\n\n**阶段里程碑**\n{milestones_md}\n\n**当前状态看板**\n{state_preview}\n\n**关联后台任务**\n{recent_tasks_md}\n\n{phase_guidance}",
             title = goal.title,
+            gid = goal.id,
+            phase = goal.planning_phase,
             handle = owner.handle,
             desc = if goal.description.trim().is_empty() {
                 "（无补充说明）"
@@ -1622,6 +1708,269 @@ pub fn trigger_goal_heartbeat(
         if manual {
             let _ = db::mark_goal_heartbeat(&conn, &goal.id, &now, &next_at);
         }
+        (
+            group,
+            vec![owner],
+            kickoff,
+            goal.max_hops.clamp(0, 6) as usize,
+        )
+    };
+
+    let _ = app.emit("chat-message-created", &kickoff_msg);
+    let _ = app.emit("goals-changed", json!({ "goalId": goal_id }));
+
+    spawn_group_relay(RelayContext {
+        app: app.clone(),
+        db: db.clone(),
+        cfg: cfg.clone(),
+        running: running.clone(),
+        group,
+        user_message: kickoff_msg.clone(),
+        targets,
+        a2a: Some(A2aPolicy {
+            goal_id: Some(goal_id.to_string()),
+            max_hops,
+        }),
+    });
+
+    Ok(kickoff_msg)
+}
+
+pub const GOAL_EVENT_WAKEUP_COOLDOWN_SECS: i64 = 60;
+
+/// 由 `goal_events` 触发的长期目标事件驱动即时唤醒（带 60s 冷却防风暴 + 预算硬熔断）
+pub fn trigger_goal_event_wakeup(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    cfg: &Arc<RwLock<ConfigBundle>>,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    goal_id: &str,
+) -> Result<Option<ChatMessage>, String> {
+    let now = db::now_string();
+    let today = db::today_date_string();
+    let (group, targets, kickoff_msg, max_hops) = {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let Some(goal) = db::get_goal(&conn, goal_id)? else {
+            return Ok(None);
+        };
+        if goal.status != "active" || goal.planning_phase == "awaiting_approval" {
+            return Ok(None);
+        }
+        let pending_events = db::list_unhandled_goal_events(&conn, Some(&goal.id), 20)?;
+        if pending_events.is_empty() {
+            return Ok(None);
+        }
+        if db::is_goal_event_wakeup_cooling_down(
+            goal.last_event_wakeup_at.as_deref(),
+            &now,
+            GOAL_EVENT_WAKEUP_COOLDOWN_SECS,
+        ) {
+            return Ok(None);
+        }
+
+        let event_ids: Vec<String> = pending_events.iter().map(|e| e.id.clone()).collect();
+        if goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
+            let _ = db::mark_goal_events_handled(&conn, &event_ids);
+            return Err("今日自主协作轮次预算已用完，跳过事件唤醒".to_string());
+        }
+        if db::is_goal_token_budget_exceeded(&goal, &today) {
+            let _ = db::mark_goal_events_handled(&conn, &event_ids);
+            return Err("今日长期目标 Token 预算已用完，跳过事件唤醒".to_string());
+        }
+
+        let group = db::get_chat_group(&conn, &goal.group_id)?
+            .ok_or_else(|| format!("长期目标绑定的群组不存在: {}", goal.group_id))?;
+        let all_emps = db::list_employees(&conn, true)?;
+        let member_set: HashSet<&str> = group.member_ids.iter().map(String::as_str).collect();
+        let members: Vec<DigitalEmployee> = all_emps
+            .into_iter()
+            .filter(|e| member_set.is_empty() || member_set.contains(e.id.as_str()))
+            .collect();
+        if members.is_empty() {
+            let _ = db::mark_goal_events_handled(&conn, &event_ids);
+            return Err("目标所属群组暂无已启用的数字员工".to_string());
+        }
+        let owner = members
+            .iter()
+            .find(|e| e.id == goal.owner_employee_id)
+            .cloned()
+            .unwrap_or_else(|| members[0].clone());
+
+        db::mark_goal_event_wakeup(&conn, &goal.id, &now)?;
+        db::mark_goal_events_handled(&conn, &event_ids)?;
+
+        let milestones = db::list_goal_milestones(&conn, &goal.id).unwrap_or_default();
+        let milestones_md = if milestones.is_empty() {
+            "（暂无里程碑）".to_string()
+        } else {
+            milestones
+                .iter()
+                .map(|m| {
+                    let blocked = m
+                        .blocked_reason
+                        .as_deref()
+                        .map(|r| format!(" | 阻塞: {}", clip_single_line(r, 80)))
+                        .unwrap_or_default();
+                    format!(
+                        "- [{}] M{}. {} (ID: `{}`){}",
+                        m.status, m.seq, m.title, m.id, blocked
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let goal_tasks = db::list_tasks_by_goal(&conn, &goal.id, 30).unwrap_or_default();
+        let recent_tasks_md = if goal_tasks.is_empty() {
+            "（暂无绑定任务）".to_string()
+        } else {
+            goal_tasks
+                .iter()
+                .map(|t| {
+                    let ms = t
+                        .milestone_id
+                        .as_deref()
+                        .map(|mid| format!(" [M:{}]", short_id(mid)))
+                        .unwrap_or_default();
+                    format!("- [{}] {}{} (ID: `{}`)", t.status, t.title, ms, t.id)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let events_md = pending_events
+            .iter()
+            .map(|ev| {
+                let task_tag = ev
+                    .source_task_id
+                    .as_deref()
+                    .map(|tid| format!(" [任务 {}]", short_id(tid)))
+                    .unwrap_or_default();
+                let detail = serde_json::from_str::<Value>(&ev.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("title")
+                            .or_else(|| v.get("detail"))
+                            .or_else(|| v.get("reason"))
+                            .or_else(|| v.get("question"))
+                            .and_then(Value::as_str)
+                            .map(|s| format!("：{}", clip_single_line(s, 100)))
+                    })
+                    .unwrap_or_default();
+                format!("- `{}`{}{}", ev.event_type, task_tag, detail)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let content = format!(
+            "⚡ **长期目标事件驱动唤醒：{title}**（ID: `{gid}` | 阶段：`{phase}`）\n\n@{handle} 目标关联任务或里程碑状态发生变更，请及时推进下一步：\n\n**最新事件**\n{events_md}\n\n**阶段里程碑**\n{milestones_md}\n\n**关联后台任务**\n{recent_tasks_md}\n\n请根据事件采取行动：\n1. 若前置任务已完成且下一任务尚未派发，可调用 `create_subtask` / `dispatch_task` 或 `@同事` 推进；\n2. 若任务失败、里程碑验收未通过或触发人工澄清/返工上限，请分析根因并决定修复、拆分或标记 `[[NEED_HUMAN]]`；\n3. 回复末尾请用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 刷新目标最新进展；如无需立即动作请回复 `[[SILENT]]`。",
+            title = goal.title,
+            gid = goal.id,
+            phase = goal.planning_phase,
+            handle = owner.handle,
+        );
+
+        let kickoff = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            group_id: group.id.clone(),
+            sender_type: "system".to_string(),
+            sender_id: "goal_event_wakeup".to_string(),
+            content,
+            mentions: vec![owner.id.clone()],
+            reply_to_id: None,
+            linked_task_ids: Vec::new(),
+            tool_calls_log: Vec::new(),
+            attachments: Vec::new(),
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db::insert_chat_message(&conn, &kickoff)?;
+        (
+            group,
+            vec![owner],
+            kickoff,
+            goal.max_hops.clamp(0, 6) as usize,
+        )
+    };
+
+    let _ = app.emit("chat-message-created", &kickoff_msg);
+    let _ = app.emit("goals-changed", json!({ "goalId": goal_id }));
+
+    spawn_group_relay(RelayContext {
+        app: app.clone(),
+        db: db.clone(),
+        cfg: cfg.clone(),
+        running: running.clone(),
+        group,
+        user_message: kickoff_msg.clone(),
+        targets,
+        a2a: Some(A2aPolicy {
+            goal_id: Some(goal_id.to_string()),
+            max_hops,
+        }),
+    });
+
+    Ok(Some(kickoff_msg))
+}
+
+/// 用户退回修改长期目标执行计划时，在群聊中向牵头人发送修订反馈并触发一轮重新规划
+pub fn trigger_goal_plan_revision(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    cfg: &Arc<RwLock<ConfigBundle>>,
+    running: &Arc<Mutex<HashMap<String, RunningProc>>>,
+    goal_id: &str,
+    feedback: &str,
+) -> Result<ChatMessage, String> {
+    let now = db::now_string();
+    let trimmed_feedback = feedback.trim();
+    let (group, targets, kickoff_msg, max_hops) = {
+        let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let goal =
+            db::get_goal(&conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
+        let group = db::get_chat_group(&conn, &goal.group_id)?
+            .ok_or_else(|| format!("长期目标绑定的群组不存在: {}", goal.group_id))?;
+        let all_emps = db::list_employees(&conn, true)?;
+        let member_set: HashSet<&str> = group.member_ids.iter().map(String::as_str).collect();
+        let members: Vec<DigitalEmployee> = all_emps
+            .into_iter()
+            .filter(|e| member_set.is_empty() || member_set.contains(e.id.as_str()))
+            .collect();
+        if members.is_empty() {
+            return Err("目标所属群组暂无已启用的数字员工".to_string());
+        }
+        let owner = members
+            .iter()
+            .find(|e| e.id == goal.owner_employee_id)
+            .cloned()
+            .unwrap_or_else(|| members[0].clone());
+
+        let content = format!(
+            "📝 **长期目标计划修订请求：{title}**（ID: `{gid}`）\n\n@{handle} 用户对当前里程碑计划提出了修改意见，请据此调整规划并重新提交审批：\n\n> {fb}\n\n请调用 `upsert_goal_milestones` 更新里程碑清单并将 `planning_phase` 设为 `awaiting_approval`，同时在回复末尾用 `[[GOAL_STATE]]...[[/GOAL_STATE]]` 刷新进展摘要。",
+            title = goal.title,
+            gid = goal.id,
+            handle = owner.handle,
+            fb = if trimmed_feedback.is_empty() {
+                "请细化里程碑拆分与验收标准"
+            } else {
+                trimmed_feedback
+            },
+        );
+        let kickoff = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            group_id: group.id.clone(),
+            sender_type: "system".to_string(),
+            sender_id: "goal_plan_revision".to_string(),
+            content,
+            mentions: vec![owner.id.clone()],
+            reply_to_id: None,
+            linked_task_ids: Vec::new(),
+            tool_calls_log: Vec::new(),
+            attachments: Vec::new(),
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db::insert_chat_message(&conn, &kickoff)?;
         (
             group,
             vec![owner],
@@ -1948,6 +2297,20 @@ pub(crate) fn friendly_mcp_tool_call(tool_name: &str, args: &Value) -> (String, 
             )
         }
         "update_project_memory" => ("更新项目长期记忆（MEMORY.md）".to_string(), None),
+        "get_goal_board" => ("读取长期目标结构化看板".to_string(), None),
+        "upsert_goal_milestones" => {
+            let count = args
+                .get("milestones")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let detail = if count > 0 {
+                Some(format!("共 {count} 个里程碑"))
+            } else {
+                None
+            };
+            ("更新长期目标里程碑".to_string(), detail)
+        }
         "get_app_appearance" => ("读取当前应用外观主题设置".to_string(), None),
         "update_app_appearance" => {
             let skin = args
@@ -2601,6 +2964,25 @@ pub(crate) fn summarize_tool_call_output(
             "update_project_memory" => {
                 return "已更新项目长期记忆".to_string();
             }
+            "get_goal_board" => {
+                let ms_total = v
+                    .pointer("/milestoneSummary/total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let ms_done = v
+                    .pointer("/milestoneSummary/completed")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let task_total = v
+                    .pointer("/taskSummary/total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                return format!("里程碑 {ms_done}/{ms_total} · 绑定任务 {task_total} 条");
+            }
+            "upsert_goal_milestones" => {
+                let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                return format!("已更新 {total} 个目标里程碑");
+            }
             "get_app_appearance" => {
                 let skin = v.get("skinName").and_then(Value::as_str).unwrap_or("");
                 let has_wp = v
@@ -3015,6 +3397,7 @@ async fn run_cloud_llm_reply(
     trigger_msg: &ChatMessage,
     reply_id: &str,
     a2a_hop: usize,
+    active_goal_id: Option<&str>,
     relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
     // 必须在任何异步调用前登记占位，防止在 try_embed_query 等窗口期点中止时查不到记录
@@ -3309,6 +3692,36 @@ async fn run_cloud_llm_reply(
                         .or_insert_with(|| json!(ctx.group.id));
                     obj.entry("source_message_id".to_string())
                         .or_insert_with(|| json!(reply_id));
+                    if let Some(gid) = active_goal_id {
+                        let missing_goal = obj
+                            .get("goal_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .is_empty();
+                        if missing_goal {
+                            obj.insert("goal_id".to_string(), json!(gid));
+                        }
+                        let missing_ms = obj
+                            .get("milestone_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .is_empty();
+                        if missing_ms {
+                            if let Ok(conn) = ctx.db.lock() {
+                                if let Ok(ms_list) = db::list_goal_milestones(&conn, gid) {
+                                    if let Some(active_ms) = ms_list
+                                        .iter()
+                                        .find(|m| m.status == "in_progress")
+                                        .or_else(|| ms_list.iter().find(|m| m.status == "pending"))
+                                    {
+                                        obj.insert("milestone_id".to_string(), json!(active_ms.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else if matches!(
                 tc.name.as_str(),
@@ -3692,6 +4105,17 @@ async fn run_cloud_llm_reply(
                     "unavailable"
                 },
             );
+            if let Some(gid) = active_goal_id {
+                if total_tokens > 0 {
+                    let _ = db::consume_goal_token_budget(
+                        &conn,
+                        gid,
+                        total_tokens,
+                        &db::today_date_string(),
+                    );
+                    let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+                }
+            }
         }
     }
 
@@ -3779,6 +4203,7 @@ async fn execute_chat_cli_attempt(
     mcp_url: &str,
     log_path: &Path,
     attempt_tag: &str,
+    active_goal_id: Option<&str>,
 ) -> ChatCliAttemptOutcome {
     let is_cancelled =
         || runner::is_aborted(&ctx.running, running_key) || relay_cancel.is_cancelled();
@@ -3988,6 +4413,18 @@ async fn execute_chat_cli_attempt(
             1,
             final_usage_source,
         );
+        let total_cli_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        if let Some(gid) = active_goal_id {
+            if total_cli_tokens > 0 {
+                let _ = db::consume_goal_token_budget(
+                    &conn,
+                    gid,
+                    total_cli_tokens,
+                    &db::today_date_string(),
+                );
+                let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+            }
+        }
     }
 
     ChatCliAttemptOutcome {
@@ -4008,6 +4445,7 @@ async fn run_cli_agent_reply(
     trigger_msg: &ChatMessage,
     reply_id: &str,
     a2a_hop: usize,
+    active_goal_id: Option<&str>,
     relay_cancel: &Arc<RelayCancel>,
 ) -> Result<(String, Vec<String>, Vec<ChatToolCallLog>, String), String> {
     // 提前占位，避免在 try_embed_query 等异步准备窗口内无法被 abort_chat_message 命中
@@ -4188,6 +4626,7 @@ async fn run_cli_agent_reply(
         &mcp_url,
         &log_path,
         "主引擎",
+        active_goal_id,
     )
     .await;
 
@@ -4280,6 +4719,7 @@ async fn run_cli_agent_reply(
                             &mcp_url,
                             &log_path,
                             &format!("模型自愈:{candidate}"),
+                            active_goal_id,
                         )
                         .await;
                         if retry.aborted {
@@ -4380,6 +4820,7 @@ async fn run_cli_agent_reply(
                     &mcp_url,
                     &log_path,
                     &format!("自动降级:{fb_key}"),
+                    active_goal_id,
                 )
                 .await;
                 if fb_attempt.aborted {

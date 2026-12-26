@@ -33,10 +33,11 @@ const MIGRATIONS: &[Migration] = &[
     (22, migrate_goals),
     (23, migrate_task_rework_guardrail),
     (24, migrate_fact_governance),
+    (25, migrate_goal_milestones_and_events),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 24;
+pub const LATEST_VERSION: i64 = 25;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -864,6 +865,72 @@ fn migrate_fact_governance(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建事实治理与冲突工单表失败: {e}"))
 }
 
+/// v25：长期目标强绑定（tasks.goal_id / milestone_id）、里程碑（goal_milestones）、事件驱动唤醒表（goal_events）与目标规划态/Token 预算字段
+fn migrate_goal_milestones_and_events(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "tasks", "goal_id", "TEXT")?;
+    add_column_if_missing(conn, "tasks", "milestone_id", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "goals",
+        "planning_phase",
+        "TEXT NOT NULL DEFAULT 'executing'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goals",
+        "daily_token_budget",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goals",
+        "tokens_used_today",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(conn, "goals", "last_event_wakeup_at", "DATETIME")?;
+
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_tasks_goal_status
+            ON tasks(goal_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tasks_milestone
+            ON tasks(milestone_id, status);
+
+        CREATE TABLE IF NOT EXISTS goal_milestones (
+            id TEXT PRIMARY KEY,
+            goal_id TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 1,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            acceptance_criteria TEXT NOT NULL DEFAULT '',
+            verify_cmd TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','in_progress','verifying','completed','blocked')),
+            blocked_reason TEXT,
+            completed_at DATETIME,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_goal_milestones_goal
+            ON goal_milestones(goal_id, seq ASC);
+
+        CREATE TABLE IF NOT EXISTS goal_events (
+            id TEXT PRIMARY KEY,
+            goal_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            source_task_id TEXT,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            handled INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            handled_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_goal_events_pending
+            ON goal_events(goal_id, handled, created_at ASC);
+        "#,
+    )
+    .map_err(|e| format!("创建长期目标里程碑与事件表失败: {e}"))
+}
+
 #[cfg(test)]
 mod fts_migration_tests {
     use super::*;
@@ -1090,5 +1157,61 @@ mod fts_migration_tests {
             .expect("历史任务应保留");
         assert_eq!(task.rework_count, 0);
         assert_eq!(task.max_reworks, db::DEFAULT_MAX_REWORKS);
+    }
+
+    #[test]
+    fn migrates_v24_to_v25_goal_milestones_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v24.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..24] {
+                func(&conn).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO goals (id, title, status, group_id, owner_employee_id, schedule_kind, schedule_value, created_at, updated_at)
+                 VALUES ('g-v24', '历史长期目标', 'active', 'grp-1', 'emp-1', 'daily', '09:30', '2026-12-24 09:00:00', '2026-12-24 09:00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, title, description, status, auto_run, context_doc_ids, progress, created_at, updated_at)
+                 VALUES ('t-v24', 'v24 历史任务', '', 'todo', 0, '[]', 0, '2026-12-24 09:00:00', '2026-12-24 09:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v24 升级到 v25 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+        // 验证幂等重跑
+        run_migrations(&conn).unwrap();
+
+        let goal = db::get_goal(&conn, "g-v24")
+            .unwrap()
+            .expect("历史目标应保留");
+        assert_eq!(goal.planning_phase, "executing");
+        assert_eq!(goal.daily_token_budget, 0);
+        assert_eq!(goal.tokens_used_today, 0);
+        assert!(goal.last_event_wakeup_at.is_none());
+
+        let task = db::get_task(&conn, "t-v24")
+            .unwrap()
+            .expect("历史任务应保留");
+        assert!(task.goal_id.is_none());
+        assert!(task.milestone_id.is_none());
+
+        for table in ["goal_milestones", "goal_events"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "表 {table} 应已创建");
+        }
     }
 }

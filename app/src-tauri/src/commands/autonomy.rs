@@ -998,7 +998,9 @@ fn build_daily_digest_goals(
                     })
             });
         let needs_human = g.status != "completed"
-            && (group_flagged || crate::chat_orchestrator::needs_human_attention(&g.current_state));
+            && (g.planning_phase == "awaiting_approval"
+                || group_flagged
+                || crate::chat_orchestrator::needs_human_attention(&g.current_state));
         if needs_human {
             goals_needing_human += 1;
         }
@@ -1249,6 +1251,8 @@ mod tests {
                 max_hops: Some(3),
                 daily_turn_budget: Some(10),
                 current_state: Some("常规推进中".to_string()),
+                planning_phase: None,
+                daily_token_budget: None,
             },
         )
         .unwrap();
@@ -1267,6 +1271,8 @@ mod tests {
                 max_hops: Some(2),
                 daily_turn_budget: Some(5),
                 current_state: Some("[[NEED_HUMAN]] 请确认发布窗口".to_string()),
+                planning_phase: None,
+                daily_token_budget: None,
             },
         )
         .unwrap();

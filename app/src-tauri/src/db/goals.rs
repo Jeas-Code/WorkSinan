@@ -32,6 +32,22 @@ pub struct Goal {
     pub next_heartbeat_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 规划阶段：planning / awaiting_approval / executing / verifying / completed
+    #[serde(default = "default_planning_phase")]
+    pub planning_phase: String,
+    /// 每日 Token 预算上限（0 表示不限制）
+    #[serde(default)]
+    pub daily_token_budget: i64,
+    /// 今日已消耗 Token 数
+    #[serde(default)]
+    pub tokens_used_today: i64,
+    /// 最近一次事件驱动唤醒时间
+    #[serde(default)]
+    pub last_event_wakeup_at: Option<String>,
+}
+
+fn default_planning_phase() -> String {
+    "executing".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,9 +74,69 @@ pub struct GoalInput {
     pub daily_turn_budget: Option<i64>,
     #[serde(default)]
     pub current_state: Option<String>,
+    #[serde(default)]
+    pub planning_phase: Option<String>,
+    #[serde(default)]
+    pub daily_token_budget: Option<i64>,
 }
 
-const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,'')";
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalMilestone {
+    pub id: String,
+    pub goal_id: String,
+    pub seq: i64,
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: String,
+    pub verify_cmd: Option<String>,
+    /// pending / in_progress / verifying / completed / blocked
+    pub status: String,
+    pub blocked_reason: Option<String>,
+    pub completed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalMilestoneInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<i64>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub acceptance_criteria: String,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalEvent {
+    pub id: String,
+    pub goal_id: String,
+    pub event_type: String,
+    pub source_task_id: Option<String>,
+    pub payload_json: String,
+    pub handled: bool,
+    pub created_at: String,
+    pub handled_at: Option<String>,
+}
+
+const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(planning_phase,'executing'), COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), last_event_wakeup_at";
+
+const MILESTONE_COLUMNS: &str = "id, goal_id, seq, title, COALESCE(description,''), COALESCE(acceptance_criteria,''), verify_cmd, status, blocked_reason, completed_at, COALESCE(created_at,''), COALESCE(updated_at,'')";
+
+const EVENT_COLUMNS: &str =
+    "id, goal_id, event_type, source_task_id, COALESCE(payload_json,'{}'), handled, COALESCE(created_at,''), handled_at";
 
 fn goal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -83,6 +159,40 @@ fn goal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         next_heartbeat_at: row.get(16)?,
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
+        planning_phase: row.get(19)?,
+        daily_token_budget: row.get(20)?,
+        tokens_used_today: row.get(21)?,
+        last_event_wakeup_at: row.get(22)?,
+    })
+}
+
+fn milestone_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalMilestone> {
+    Ok(GoalMilestone {
+        id: row.get(0)?,
+        goal_id: row.get(1)?,
+        seq: row.get(2)?,
+        title: row.get(3)?,
+        description: row.get(4)?,
+        acceptance_criteria: row.get(5)?,
+        verify_cmd: row.get(6)?,
+        status: row.get(7)?,
+        blocked_reason: row.get(8)?,
+        completed_at: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalEvent> {
+    Ok(GoalEvent {
+        id: row.get(0)?,
+        goal_id: row.get(1)?,
+        event_type: row.get(2)?,
+        source_task_id: row.get(3)?,
+        payload_json: row.get(4)?,
+        handled: row.get::<_, i64>(5)? != 0,
+        created_at: row.get(6)?,
+        handled_at: row.get(7)?,
     })
 }
 
@@ -92,6 +202,28 @@ fn normalize_status(raw: Option<&str>) -> Result<String, String> {
         "active" | "paused" | "completed" | "archived" => Ok(val.to_string()),
         other => Err(format!(
             "不支持的目标状态 {other}，可选 active / paused / completed / archived"
+        )),
+    }
+}
+
+fn normalize_planning_phase(raw: Option<&str>) -> Result<String, String> {
+    let val = raw.unwrap_or("executing").trim();
+    match val {
+        "planning" | "awaiting_approval" | "executing" | "verifying" | "completed" => {
+            Ok(val.to_string())
+        }
+        other => Err(format!(
+            "不支持的目标规划阶段 {other}，可选 planning / awaiting_approval / executing / verifying / completed"
+        )),
+    }
+}
+
+fn normalize_milestone_status(raw: Option<&str>) -> Result<String, String> {
+    let val = raw.unwrap_or("pending").trim();
+    match val {
+        "pending" | "in_progress" | "verifying" | "completed" | "blocked" => Ok(val.to_string()),
+        other => Err(format!(
+            "不支持的里程碑状态 {other}，可选 pending / in_progress / verifying / completed / blocked"
         )),
     }
 }
@@ -129,6 +261,7 @@ pub fn list_goals(conn: &Connection, group_id: Option<&str>) -> Result<Vec<Goal>
     for g in &mut goals {
         if g.turns_date != today {
             g.turns_used_today = 0;
+            g.tokens_used_today = 0;
         }
     }
     Ok(goals)
@@ -143,6 +276,7 @@ pub fn get_goal(conn: &Connection, id: &str) -> Result<Option<Goal>, String> {
     if let Some(ref mut g) = goal {
         if g.turns_date != today_date_string() {
             g.turns_used_today = 0;
+            g.tokens_used_today = 0;
         }
     }
     Ok(goal)
@@ -162,6 +296,7 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
         return Err("请为长期目标指定一位负责数字员工（Owner）".to_string());
     }
     let status = normalize_status(input.status.as_deref())?;
+    let planning_phase = normalize_planning_phase(input.planning_phase.as_deref())?;
     let schedule_kind = input
         .schedule_kind
         .as_deref()
@@ -215,11 +350,15 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
         next_heartbeat_at,
         created_at: now.clone(),
         updated_at: now,
+        planning_phase,
+        daily_token_budget: input.daily_token_budget.unwrap_or(0).max(0),
+        tokens_used_today: 0,
+        last_event_wakeup_at: None,
     };
 
     conn.execute(
-        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             goal.id,
             goal.title,
@@ -240,6 +379,10 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
             goal.next_heartbeat_at,
             goal.created_at,
             goal.updated_at,
+            goal.planning_phase,
+            goal.daily_token_budget,
+            goal.tokens_used_today,
+            goal.last_event_wakeup_at,
         ],
     )
     .map_err(|e| format!("创建长期目标失败: {e}"))?;
@@ -262,6 +405,12 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
         return Err("请为长期目标指定一位负责数字员工（Owner）".to_string());
     }
     let status = normalize_status(input.status.as_deref().or(Some(&existing.status)))?;
+    let planning_phase = normalize_planning_phase(
+        input
+            .planning_phase
+            .as_deref()
+            .or(Some(&existing.planning_phase)),
+    )?;
     let schedule_kind = input
         .schedule_kind
         .as_deref()
@@ -288,6 +437,10 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
         .daily_turn_budget
         .unwrap_or(existing.daily_turn_budget)
         .clamp(1, 50);
+    let daily_token_budget = input
+        .daily_token_budget
+        .unwrap_or(existing.daily_token_budget)
+        .max(0);
     let current_state = input
         .current_state
         .as_deref()
@@ -303,7 +456,7 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
     let now = now_string();
 
     conn.execute(
-        "UPDATE goals SET title=?1, description=?2, success_criteria=?3, status=?4, group_id=?5, owner_employee_id=?6, work_dir=?7, schedule_kind=?8, schedule_value=?9, max_hops=?10, daily_turn_budget=?11, current_state=?12, next_heartbeat_at=?13, updated_at=?14 WHERE id=?15",
+        "UPDATE goals SET title=?1, description=?2, success_criteria=?3, status=?4, group_id=?5, owner_employee_id=?6, work_dir=?7, schedule_kind=?8, schedule_value=?9, max_hops=?10, daily_turn_budget=?11, current_state=?12, next_heartbeat_at=?13, updated_at=?14, planning_phase=?15, daily_token_budget=?16 WHERE id=?17",
         params![
             title,
             input.description.trim(),
@@ -319,6 +472,8 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
             current_state,
             next_heartbeat_at,
             now,
+            planning_phase,
+            daily_token_budget,
             id,
         ],
     )
@@ -328,6 +483,15 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
 }
 
 pub fn delete_goal(conn: &Connection, id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE tasks SET goal_id=NULL, milestone_id=NULL WHERE goal_id=?1",
+        params![id],
+    )
+    .map_err(|e| format!("解除任务目标关联失败: {e}"))?;
+    conn.execute("DELETE FROM goal_milestones WHERE goal_id=?1", params![id])
+        .map_err(|e| format!("删除目标里程碑失败: {e}"))?;
+    conn.execute("DELETE FROM goal_events WHERE goal_id=?1", params![id])
+        .map_err(|e| format!("删除目标事件失败: {e}"))?;
     conn.execute("DELETE FROM goals WHERE id=?1", params![id])
         .map_err(|e| format!("删除长期目标失败: {e}"))?;
     Ok(())
@@ -360,12 +524,35 @@ pub fn mark_goal_heartbeat(
     Ok(())
 }
 
+pub fn mark_goal_event_wakeup(conn: &Connection, id: &str, wakeup_at: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE goals SET last_event_wakeup_at=?1, updated_at=?1 WHERE id=?2",
+        params![wakeup_at, id],
+    )
+    .map_err(|e| format!("更新长期目标事件唤醒时间失败: {e}"))?;
+    Ok(())
+}
+
 pub fn update_goal_state(conn: &Connection, id: &str, current_state: &str) -> Result<(), String> {
     conn.execute(
         "UPDATE goals SET current_state=?1, updated_at=?2 WHERE id=?3",
         params![current_state.trim(), now_string(), id],
     )
     .map_err(|e| format!("更新长期目标活状态失败: {e}"))?;
+    Ok(())
+}
+
+pub fn update_goal_planning_phase(
+    conn: &Connection,
+    id: &str,
+    planning_phase: &str,
+) -> Result<(), String> {
+    let phase = normalize_planning_phase(Some(planning_phase))?;
+    conn.execute(
+        "UPDATE goals SET planning_phase=?1, updated_at=?2 WHERE id=?3",
+        params![phase, now_string(), id],
+    )
+    .map_err(|e| format!("更新长期目标规划阶段失败: {e}"))?;
     Ok(())
 }
 
@@ -382,16 +569,415 @@ pub fn consume_goal_turn_budget(conn: &Connection, id: &str, today: &str) -> Res
     let Some((budget, used, date)) = row else {
         return Ok(false);
     };
-    let effective_used = if date == today { used } else { 0 };
+    let same_day = date == today;
+    let effective_used = if same_day { used } else { 0 };
     if effective_used >= budget.max(1) {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE goals SET turns_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
-        params![effective_used + 1, today, now_string(), id],
-    )
-    .map_err(|e| format!("更新目标每日协作预算失败: {e}"))?;
+    if same_day {
+        conn.execute(
+            "UPDATE goals SET turns_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
+            params![effective_used + 1, today, now_string(), id],
+        )
+        .map_err(|e| format!("更新目标每日协作预算失败: {e}"))?;
+    } else {
+        conn.execute(
+            "UPDATE goals SET turns_used_today=?1, tokens_used_today=0, turns_date=?2, updated_at=?3 WHERE id=?4",
+            params![effective_used + 1, today, now_string(), id],
+        )
+        .map_err(|e| format!("重置并更新目标每日协作预算失败: {e}"))?;
+    }
     Ok(true)
+}
+
+/// 累计当日 Token 消耗；返回更新后的今日总消耗，若 `daily_token_budget > 0` 且超限则一并告知。
+pub fn consume_goal_token_budget(
+    conn: &Connection,
+    id: &str,
+    tokens_delta: i64,
+    today: &str,
+) -> Result<(i64, bool), String> {
+    let row: Option<(i64, i64, String)> = conn
+        .query_row(
+            "SELECT COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), COALESCE(turns_date,'') FROM goals WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((budget, used, date)) = row else {
+        return Ok((0, false));
+    };
+    let same_day = date == today;
+    let base = if same_day { used } else { 0 };
+    let next_used = base.saturating_add(tokens_delta.max(0));
+    if same_day {
+        conn.execute(
+            "UPDATE goals SET tokens_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
+            params![next_used, today, now_string(), id],
+        )
+        .map_err(|e| format!("更新目标 Token 消耗失败: {e}"))?;
+    } else {
+        conn.execute(
+            "UPDATE goals SET turns_used_today=0, tokens_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
+            params![next_used, today, now_string(), id],
+        )
+        .map_err(|e| format!("重置并更新目标 Token 消耗失败: {e}"))?;
+    }
+    let exceeded = budget > 0 && next_used >= budget;
+    Ok((next_used, exceeded))
+}
+
+// -------------------------------------------------------------------- goal_milestones
+
+pub fn list_goal_milestones(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Vec<GoalMilestone>, String> {
+    let gid = goal_id.trim();
+    if gid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {MILESTONE_COLUMNS} FROM goal_milestones WHERE goal_id = ?1 ORDER BY seq ASC, created_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![gid], milestone_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn get_goal_milestone(conn: &Connection, id: &str) -> Result<Option<GoalMilestone>, String> {
+    let sql = format!("SELECT {MILESTONE_COLUMNS} FROM goal_milestones WHERE id = ?1");
+    conn.query_row(&sql, params![id], milestone_from_row)
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+/// 批量创建或更新目标里程碑（按 `id` 匹配更新，无 `id` 时按新里程碑插入；序号默认按数组位置从 1 递增）。
+pub fn upsert_goal_milestones(
+    conn: &Connection,
+    goal_id: &str,
+    items: &[GoalMilestoneInput],
+) -> Result<Vec<GoalMilestone>, String> {
+    let gid = goal_id.trim();
+    if gid.is_empty() {
+        return Err("缺少 goal_id".to_string());
+    }
+    if get_goal(conn, gid)?.is_none() {
+        return Err(format!("长期目标不存在: {gid}"));
+    }
+    let now = now_string();
+    for (idx, item) in items.iter().enumerate() {
+        let title = item.title.trim();
+        if title.is_empty() {
+            return Err(format!("第 {} 个里程碑标题不能为空", idx + 1));
+        }
+        let seq = item.seq.unwrap_or((idx + 1) as i64).max(1);
+        let status = normalize_milestone_status(item.status.as_deref())?;
+        let verify_cmd = item
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let blocked_reason = item
+            .blocked_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let existing = match item.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mid) => get_goal_milestone(conn, mid)?,
+            None => None,
+        };
+
+        if let Some(prev) = existing {
+            if prev.goal_id != gid {
+                return Err(format!("里程碑 {} 不属于目标 {gid}", prev.id));
+            }
+            let completed_at = if status == "completed" {
+                prev.completed_at.or_else(|| Some(now.clone()))
+            } else {
+                None
+            };
+            conn.execute(
+                "UPDATE goal_milestones SET seq=?1, title=?2, description=?3, acceptance_criteria=?4, verify_cmd=?5, status=?6, blocked_reason=?7, completed_at=?8, updated_at=?9 WHERE id=?10",
+                params![
+                    seq,
+                    title,
+                    item.description.trim(),
+                    item.acceptance_criteria.trim(),
+                    verify_cmd,
+                    status,
+                    blocked_reason,
+                    completed_at,
+                    now,
+                    prev.id,
+                ],
+            )
+            .map_err(|e| format!("更新目标里程碑失败: {e}"))?;
+        } else {
+            let mid = item
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let completed_at = if status == "completed" {
+                Some(now.clone())
+            } else {
+                None
+            };
+            conn.execute(
+                "INSERT INTO goal_milestones (id, goal_id, seq, title, description, acceptance_criteria, verify_cmd, status, blocked_reason, completed_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    mid,
+                    gid,
+                    seq,
+                    title,
+                    item.description.trim(),
+                    item.acceptance_criteria.trim(),
+                    verify_cmd,
+                    status,
+                    blocked_reason,
+                    completed_at,
+                    now,
+                    now,
+                ],
+            )
+            .map_err(|e| format!("创建目标里程碑失败: {e}"))?;
+        }
+    }
+    list_goal_milestones(conn, gid)
+}
+
+pub fn update_goal_milestone_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    blocked_reason: Option<&str>,
+) -> Result<GoalMilestone, String> {
+    let normalized = normalize_milestone_status(Some(status))?;
+    let existing =
+        get_goal_milestone(conn, id)?.ok_or_else(|| format!("目标里程碑不存在: {id}"))?;
+    let now = now_string();
+    let completed_at = if normalized == "completed" {
+        existing.completed_at.or_else(|| Some(now.clone()))
+    } else {
+        None
+    };
+    let reason = blocked_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    conn.execute(
+        "UPDATE goal_milestones SET status=?1, blocked_reason=?2, completed_at=?3, updated_at=?4 WHERE id=?5",
+        params![normalized, reason, completed_at, now, id],
+    )
+    .map_err(|e| format!("更新目标里程碑状态失败: {e}"))?;
+    get_goal_milestone(conn, id)?.ok_or_else(|| "读取更新后的目标里程碑失败".to_string())
+}
+
+pub fn delete_goal_milestone(conn: &Connection, id: &str) -> Result<(), String> {
+    let mid = id.trim();
+    if mid.is_empty() {
+        return Err("缺少 milestone_id".to_string());
+    }
+    conn.execute(
+        "UPDATE tasks SET milestone_id = NULL WHERE milestone_id = ?1",
+        params![mid],
+    )
+    .map_err(|e| format!("解除任务里程碑关联失败: {e}"))?;
+    conn.execute("DELETE FROM goal_milestones WHERE id = ?1", params![mid])
+        .map_err(|e| format!("删除目标里程碑失败: {e}"))?;
+    Ok(())
+}
+
+// -------------------------------------------------------------------- goal_events
+
+pub fn record_goal_event(
+    conn: &Connection,
+    goal_id: &str,
+    event_type: &str,
+    source_task_id: Option<&str>,
+    payload_json: &str,
+) -> Result<GoalEvent, String> {
+    let gid = goal_id.trim();
+    if gid.is_empty() {
+        return Err("缺少 goal_id".to_string());
+    }
+    let et = event_type.trim();
+    if et.is_empty() {
+        return Err("缺少 event_type".to_string());
+    }
+    let now = now_string();
+    let ev = GoalEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        goal_id: gid.to_string(),
+        event_type: et.to_string(),
+        source_task_id: source_task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        payload_json: if payload_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            payload_json.to_string()
+        },
+        handled: false,
+        created_at: now,
+        handled_at: None,
+    };
+    conn.execute(
+        "INSERT INTO goal_events (id, goal_id, event_type, source_task_id, payload_json, handled, created_at, handled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, NULL)",
+        params![
+            ev.id,
+            ev.goal_id,
+            ev.event_type,
+            ev.source_task_id,
+            ev.payload_json,
+            ev.created_at,
+        ],
+    )
+    .map_err(|e| format!("记录目标事件失败: {e}"))?;
+    Ok(ev)
+}
+
+pub fn list_unhandled_goal_events(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<GoalEvent>, String> {
+    let cap = limit.clamp(1, 200);
+    match goal_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(gid) => {
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 AND handled = 0 ORDER BY created_at ASC LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![gid, cap], event_from_row)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE handled = 0 ORDER BY created_at ASC LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cap], event_from_row)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+pub fn mark_goal_events_handled(conn: &Connection, event_ids: &[String]) -> Result<usize, String> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = now_string();
+    let mut updated = 0usize;
+    for id in event_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        updated += conn
+            .execute(
+                "UPDATE goal_events SET handled = 1, handled_at = ?1 WHERE id = ?2 AND handled = 0",
+                params![now, trimmed],
+            )
+            .map_err(|e| format!("标记目标事件已处理失败: {e}"))?;
+    }
+    Ok(updated)
+}
+
+/// 按时间倒序读取指定长期目标的近期事件流（含已处理与未处理，供前端看板审计展示）
+pub fn list_recent_goal_events(
+    conn: &Connection,
+    goal_id: &str,
+    limit: i64,
+) -> Result<Vec<GoalEvent>, String> {
+    let gid = goal_id.trim();
+    if gid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = limit.clamp(1, 200);
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 ORDER BY created_at DESC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![gid, cap], event_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// 查询所有存在未处理事件（handled = 0）且处于 active 状态的长期目标
+pub fn list_goals_with_pending_events(conn: &Connection) -> Result<Vec<Goal>, String> {
+    let today = today_date_string();
+    let sql = format!(
+        "SELECT {GOAL_COLUMNS} FROM goals WHERE status = 'active' AND id IN (SELECT DISTINCT goal_id FROM goal_events WHERE handled = 0) ORDER BY updated_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], goal_from_row)
+        .map_err(|e| e.to_string())?;
+    let mut goals = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for g in &mut goals {
+        if g.turns_date != today {
+            g.turns_used_today = 0;
+            g.tokens_used_today = 0;
+        }
+    }
+    Ok(goals)
+}
+
+/// 判断长期目标当日 Token 预算是否已耗尽（daily_token_budget == 0 表示不限制）
+pub fn is_goal_token_budget_exceeded(goal: &Goal, today: &str) -> bool {
+    goal.daily_token_budget > 0
+        && goal.turns_date == today
+        && goal.tokens_used_today >= goal.daily_token_budget
+}
+
+/// 判断事件驱动唤醒是否仍处于冷却窗口内（防多任务同时完成时的唤醒风暴）
+pub fn is_goal_event_wakeup_cooling_down(
+    last_event_wakeup_at: Option<&str>,
+    now_str: &str,
+    cooldown_secs: i64,
+) -> bool {
+    if cooldown_secs <= 0 {
+        return false;
+    }
+    let Some(last) = last_event_wakeup_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Ok(last_dt) = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S") else {
+        return false;
+    };
+    let Ok(now_dt) = chrono::NaiveDateTime::parse_from_str(now_str.trim(), "%Y-%m-%d %H:%M:%S")
+    else {
+        return false;
+    };
+    let elapsed = (now_dt - last_dt).num_seconds();
+    elapsed >= 0 && elapsed < cooldown_secs
 }
 
 #[cfg(test)]
@@ -419,6 +1005,8 @@ mod tests {
                 max_hops: Some(3),
                 daily_turn_budget: Some(2),
                 current_state: Some("阶段一：准备建表".to_string()),
+                planning_phase: Some("planning".to_string()),
+                daily_token_budget: Some(50_000),
             },
         )
         .expect("创建长期目标应成功");
@@ -426,6 +1014,8 @@ mod tests {
         assert_eq!(created.status, "active");
         assert_eq!(created.max_hops, 3);
         assert_eq!(created.daily_turn_budget, 2);
+        assert_eq!(created.planning_phase, "planning");
+        assert_eq!(created.daily_token_budget, 50_000);
         assert!(created.next_heartbeat_at.is_some());
 
         // 强制把 next_heartbeat_at 拨到过去，验证到期检出
@@ -452,12 +1042,164 @@ mod tests {
             "跨天后预算应自动重置"
         );
 
-        // 验证活状态更新
+        // 验证 Token 预算累计与超限判定
+        let (used1, exceeded1) =
+            consume_goal_token_budget(&conn, &created.id, 30_000, "2026-12-25").unwrap();
+        assert_eq!(used1, 30_000);
+        assert!(!exceeded1);
+        let (used2, exceeded2) =
+            consume_goal_token_budget(&conn, &created.id, 25_000, "2026-12-25").unwrap();
+        assert_eq!(used2, 55_000);
+        assert!(exceeded2);
+
+        // 验证活状态与规划阶段更新
         update_goal_state(&conn, &created.id, "阶段二：已完成建表，等待联调").unwrap();
+        update_goal_planning_phase(&conn, &created.id, "executing").unwrap();
         let loaded = get_goal(&conn, &created.id).unwrap().unwrap();
         assert_eq!(loaded.current_state, "阶段二：已完成建表，等待联调");
+        assert_eq!(loaded.planning_phase, "executing");
 
         delete_goal(&conn, &created.id).unwrap();
         assert!(get_goal(&conn, &created.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn goal_milestones_tasks_and_events_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("goal_milestones.db")).unwrap();
+
+        let goal = insert_goal(
+            &conn,
+            &GoalInput {
+                title: "重构账务对账引擎".to_string(),
+                description: "拆分里程碑并强绑定子任务".to_string(),
+                success_criteria: "全部里程碑验收通过".to_string(),
+                status: Some("active".to_string()),
+                group_id: "grp-1".to_string(),
+                owner_employee_id: "emp-jase".to_string(),
+                work_dir: Some("/tmp/erp".to_string()),
+                schedule_kind: Some("daily".to_string()),
+                schedule_value: Some("09:00".to_string()),
+                max_hops: Some(3),
+                daily_turn_budget: Some(10),
+                current_state: None,
+                planning_phase: Some("executing".to_string()),
+                daily_token_budget: None,
+            },
+        )
+        .unwrap();
+
+        let milestones = upsert_goal_milestones(
+            &conn,
+            &goal.id,
+            &[
+                GoalMilestoneInput {
+                    id: None,
+                    seq: Some(1),
+                    title: "设计数据表与迁移".to_string(),
+                    description: "完成 schema v25".to_string(),
+                    acceptance_criteria: "迁移测试全绿".to_string(),
+                    verify_cmd: Some("cargo test migrations".to_string()),
+                    status: Some("in_progress".to_string()),
+                    blocked_reason: None,
+                },
+                GoalMilestoneInput {
+                    id: None,
+                    seq: Some(2),
+                    title: "补齐 MCP 看板工具".to_string(),
+                    description: "实现 get_goal_board".to_string(),
+                    acceptance_criteria: "MCP 单测全绿".to_string(),
+                    verify_cmd: None,
+                    status: None,
+                    blocked_reason: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(milestones.len(), 2);
+        assert_eq!(milestones[0].seq, 1);
+        assert_eq!(milestones[0].status, "in_progress");
+        assert_eq!(milestones[1].status, "pending");
+
+        // 更新已有里程碑
+        let m1_id = milestones[0].id.clone();
+        let updated_m1 = update_goal_milestone_status(&conn, &m1_id, "completed", None).unwrap();
+        assert_eq!(updated_m1.status, "completed");
+        assert!(updated_m1.completed_at.is_some());
+
+        // 任务强绑定 goal_id / milestone_id
+        let mut t = db::Task::new(
+            "实现迁移脚本".to_string(),
+            "写入 v25".to_string(),
+            None,
+            true,
+            Vec::new(),
+        );
+        t.goal_id = Some(goal.id.clone());
+        t.milestone_id = Some(m1_id.clone());
+        db::insert_task(&conn, &t).unwrap();
+
+        let linked = db::list_tasks_by_goal(&conn, &goal.id, 20).unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].goal_id.as_deref(), Some(goal.id.as_str()));
+        assert_eq!(linked[0].milestone_id.as_deref(), Some(m1_id.as_str()));
+
+        // 事件记录与消费
+        let ev = record_goal_event(
+            &conn,
+            &goal.id,
+            "task_done",
+            Some(&t.id),
+            r#"{"status":"done"}"#,
+        )
+        .unwrap();
+        let pending = list_unhandled_goal_events(&conn, Some(&goal.id), 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, ev.id);
+
+        let marked = mark_goal_events_handled(&conn, std::slice::from_ref(&ev.id)).unwrap();
+        assert_eq!(marked, 1);
+        assert!(list_unhandled_goal_events(&conn, Some(&goal.id), 10)
+            .unwrap()
+            .is_empty());
+
+        // 验证任务终态变更自动写入 goal_events 并被 list_goals_with_pending_events 检出
+        db::apply_review(&conn, &t.id, true, "自动验收通过").unwrap();
+        let pending_goals = list_goals_with_pending_events(&conn).unwrap();
+        assert_eq!(pending_goals.len(), 1);
+        assert_eq!(pending_goals[0].id, goal.id);
+        let auto_events = list_unhandled_goal_events(&conn, Some(&goal.id), 10).unwrap();
+        assert_eq!(auto_events.len(), 1);
+        assert_eq!(auto_events[0].event_type, "task_done");
+        assert_eq!(
+            auto_events[0].source_task_id.as_deref(),
+            Some(t.id.as_str())
+        );
+
+        // 验证冷却窗口与 Token 预算判定
+        assert!(is_goal_event_wakeup_cooling_down(
+            Some("2026-12-25 10:00:00"),
+            "2026-12-25 10:00:45",
+            60
+        ));
+        assert!(!is_goal_event_wakeup_cooling_down(
+            Some("2026-12-25 10:00:00"),
+            "2026-12-25 10:01:05",
+            60
+        ));
+
+        // 验证近期事件审计读取与单里程碑删除
+        let recent_ev = list_recent_goal_events(&conn, &goal.id, 10).unwrap();
+        assert_eq!(recent_ev.len(), 2);
+        let m2_id = milestones[1].id.clone();
+        delete_goal_milestone(&conn, &m2_id).unwrap();
+        assert_eq!(list_goal_milestones(&conn, &goal.id).unwrap().len(), 1);
+
+        // 删除目标应清理里程碑与事件，并解除任务关联
+        delete_goal(&conn, &goal.id).unwrap();
+        assert!(list_goal_milestones(&conn, &goal.id).unwrap().is_empty());
+        let orphan_task = db::get_task(&conn, &t.id).unwrap().unwrap();
+        assert!(orphan_task.goal_id.is_none());
+        assert!(orphan_task.milestone_id.is_none());
     }
 }

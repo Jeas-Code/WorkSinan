@@ -10,7 +10,7 @@ pub const DEFAULT_MAX_REWORKS: i64 = 2;
 /// 审查员自动打回返工的硬上限，避免无限循环
 pub const MAX_REWORKS_CAP: i64 = 5;
 
-const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id, COALESCE(rework_count,0), COALESCE(max_reworks,2)";
+const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id, COALESCE(rework_count,0), COALESCE(max_reworks,2), goal_id, milestone_id";
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let ctx: String = row.get(6)?;
@@ -47,6 +47,8 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         employee_id: row.get(24)?,
         source_group_id: row.get(25)?,
         source_message_id: row.get(26)?,
+        goal_id: row.get(29)?,
+        milestone_id: row.get(30)?,
     })
 }
 
@@ -114,8 +116,8 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id, rework_count, max_reworks)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id, rework_count, max_reworks, goal_id, milestone_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
         params![
             task.id,
             task.title,
@@ -143,7 +145,9 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.source_group_id,
             task.source_message_id,
             task.rework_count.max(0),
-            task.max_reworks.clamp(0, MAX_REWORKS_CAP)
+            task.max_reworks.clamp(0, MAX_REWORKS_CAP),
+            task.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            task.milestone_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         ],
     )
     .map_err(|e| format!("创建任务失败: {e}"))?;
@@ -156,7 +160,7 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17 WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17, goal_id=?18, milestone_id=?19 WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -174,11 +178,35 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
             if task.auto_approve { 1 } else { 0 },
             task.max_retries.clamp(0, 5),
             task.employee_id,
-            task.max_reworks.clamp(0, MAX_REWORKS_CAP)
+            task.max_reworks.clamp(0, MAX_REWORKS_CAP),
+            task.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            task.milestone_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         ],
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
     Ok(())
+}
+
+/// 按长期目标 ID 查询直接关联的子任务列表（优先返回进行中/待办/待审核，其次最近更新）
+pub fn list_tasks_by_goal(
+    conn: &Connection,
+    goal_id: &str,
+    limit: i64,
+) -> Result<Vec<Task>, String> {
+    let gid = goal_id.trim();
+    if gid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = limit.clamp(1, 200);
+    let sql = format!(
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE goal_id = ?1 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting_review' THEN 1 WHEN 'todo' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, priority DESC, updated_at DESC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![gid, cap], task_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// 失败或验收未通过时递增重试计数，并把原因写入 review_note，状态退回 todo 等候自动重跑
@@ -199,6 +227,36 @@ pub fn increment_task_retry(conn: &Connection, id: &str, reason: &str) -> Result
     Ok(count)
 }
 
+/// 若任务绑定了长期目标（`goal_id`），在关键生命周期变更时自动向 `goal_events` 写入一条事件供事件驱动引擎消费。
+fn emit_goal_event_for_task(conn: &Connection, task_id: &str, event_type: &str, detail: &str) {
+    let Ok(Some((goal_id, milestone_id, title))) = conn
+        .query_row(
+            "SELECT goal_id, milestone_id, title FROM tasks WHERE id = ?1",
+            params![task_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+    else {
+        return;
+    };
+    let Some(gid) = goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "title": title,
+        "milestoneId": milestone_id,
+        "detail": detail.chars().take(240).collect::<String>(),
+    })
+    .to_string();
+    let _ = super::goals::record_goal_event(conn, gid, event_type, Some(task_id), &payload);
+}
+
 /// AI 发起澄清请求：保存问题并将任务置为 waiting_review 等待人工回复
 pub fn set_task_clarification_question(
     conn: &Connection,
@@ -212,6 +270,7 @@ pub fn set_task_clarification_question(
         params![question.trim(), note, now, id],
     )
     .map_err(|e| format!("写入澄清问题失败: {e}"))?;
+    emit_goal_event_for_task(conn, id, "task_clarification", question.trim());
     Ok(())
 }
 
@@ -259,6 +318,9 @@ pub fn apply_review(conn: &Connection, id: &str, approved: bool, note: &str) -> 
         )
     }
     .map_err(|e| format!("审核任务失败: {e}"))?;
+    if approved {
+        emit_goal_event_for_task(conn, id, "task_done", note);
+    }
     Ok(())
 }
 
@@ -311,6 +373,7 @@ pub fn escalate_task_rework_limit(conn: &Connection, id: &str, note: &str) -> Re
         params![note, now, id],
     )
     .map_err(|e| format!("写入返工上限升级说明失败: {e}"))?;
+    emit_goal_event_for_task(conn, id, "task_escalated", note);
     Ok(())
 }
 
@@ -351,6 +414,15 @@ pub fn set_task_status(
         ),
     }
     .map_err(|e| format!("更新任务状态失败: {e}"))?;
+    let event_type = match status {
+        "done" => Some("task_done"),
+        "failed" => Some("task_failed"),
+        "waiting_review" => Some("task_waiting_review"),
+        _ => None,
+    };
+    if let Some(et) = event_type {
+        emit_goal_event_for_task(conn, id, et, status);
+    }
     Ok(())
 }
 

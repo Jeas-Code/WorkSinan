@@ -337,6 +337,14 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
             Ok(value) => tool_text(value.to_string()),
             Err(e) => tool_error(e),
         },
+        "get_goal_board" => match get_goal_board_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
+        "upsert_goal_milestones" => match upsert_goal_milestones_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
         other if super::client::parse_external_tool_name(other).is_some() => {
             super::client::global_external_registry()
                 .call_qualified_tool(other, arguments)
@@ -768,6 +776,18 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let goal_id = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let milestone_id = arguments
+        .get("milestone_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     let mut task = db::Task::new(
         title.clone(),
@@ -787,6 +807,8 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
     task.employee_id = employee_id;
     task.source_group_id = source_group_id;
     task.source_message_id = source_message_id;
+    task.goal_id = goal_id;
+    task.milestone_id = milestone_id;
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     db::insert_task(&conn, &task)?;
@@ -802,7 +824,9 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
         "priority": task.priority,
         "dependsOn": task.depends_on,
         "autoRun": task.auto_run,
-        "maxReworks": task.max_reworks
+        "maxReworks": task.max_reworks,
+        "goalId": task.goal_id,
+        "milestoneId": task.milestone_id
     }))
 }
 
@@ -2163,6 +2187,209 @@ fn resolve_conflict_ticket_impl(
     }))
 }
 
+fn get_goal_board_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let goal_id_arg = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let group_id_arg = arguments
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let task_limit = arguments
+        .get("task_limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(50)
+        .clamp(1, 200);
+
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let goal = if let Some(gid) = goal_id_arg {
+        db::get_goal(&conn, gid)?.ok_or_else(|| format!("未找到长期目标: {gid}"))?
+    } else if let Some(grp) = group_id_arg {
+        let active: Vec<db::Goal> = db::list_goals(&conn, Some(grp))?
+            .into_iter()
+            .filter(|g| g.status == "active")
+            .collect();
+        active
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("群组 {grp} 下没有活跃的长期目标"))?
+    } else {
+        let active: Vec<db::Goal> = db::list_goals(&conn, None)?
+            .into_iter()
+            .filter(|g| g.status == "active")
+            .collect();
+        if active.len() == 1 {
+            active.into_iter().next().unwrap()
+        } else {
+            return Err("请提供 goal_id 或 group_id 参数以定位目标看板".to_string());
+        }
+    };
+
+    let milestones = db::list_goal_milestones(&conn, &goal.id)?;
+    let tasks = db::list_tasks_by_goal(&conn, &goal.id, task_limit)?;
+    let pending_events = db::list_unhandled_goal_events(&conn, Some(&goal.id), 20)?;
+
+    let mut todo_cnt = 0usize;
+    let mut running_cnt = 0usize;
+    let mut waiting_review_cnt = 0usize;
+    let mut done_cnt = 0usize;
+    let mut failed_cnt = 0usize;
+    for t in &tasks {
+        match t.status.as_str() {
+            "todo" => todo_cnt += 1,
+            "running" => running_cnt += 1,
+            "waiting_review" => waiting_review_cnt += 1,
+            "done" => done_cnt += 1,
+            "failed" => failed_cnt += 1,
+            _ => {}
+        }
+    }
+    let completed_milestones = milestones
+        .iter()
+        .filter(|m| m.status == "completed")
+        .count();
+
+    let compact_tasks: Vec<Value> = tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "title": t.title,
+                "status": t.status,
+                "priority": t.priority,
+                "milestoneId": t.milestone_id,
+                "dependsOn": t.depends_on,
+                "verifyCmd": t.verify_cmd,
+                "progress": t.progress,
+                "reviewNote": t.review_note,
+                "updatedAt": t.updated_at
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "goal": goal,
+        "milestones": milestones,
+        "milestoneSummary": {
+            "total": milestones.len(),
+            "completed": completed_milestones
+        },
+        "tasks": compact_tasks,
+        "taskSummary": {
+            "total": tasks.len(),
+            "todo": todo_cnt,
+            "running": running_cnt,
+            "waitingReview": waiting_review_cnt,
+            "done": done_cnt,
+            "failed": failed_cnt
+        },
+        "pendingEvents": pending_events
+    }))
+}
+
+fn upsert_goal_milestones_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let goal_id = arguments
+        .get("goal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if goal_id.is_empty() {
+        return Err("缺少 goal_id 参数".to_string());
+    }
+    let raw_items = arguments
+        .get("milestones")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "缺少 milestones 数组参数".to_string())?;
+    if raw_items.is_empty() {
+        return Err("milestones 不能为空数组".to_string());
+    }
+
+    let mut inputs = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if title.is_empty() {
+            return Err(format!("第 {} 个里程碑缺少 title", idx + 1));
+        }
+        inputs.push(db::GoalMilestoneInput {
+            id: item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            seq: item.get("seq").and_then(|v| v.as_i64()),
+            title,
+            description: item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            acceptance_criteria: item
+                .get("acceptance_criteria")
+                .or_else(|| item.get("acceptanceCriteria"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            verify_cmd: item
+                .get("verify_cmd")
+                .or_else(|| item.get("verifyCmd"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            status: item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            blocked_reason: item
+                .get("blocked_reason")
+                .or_else(|| item.get("blockedReason"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        });
+    }
+
+    let planning_phase = arguments
+        .get("planning_phase")
+        .or_else(|| arguments.get("planningPhase"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (goal, milestones) = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let ms = db::upsert_goal_milestones(&conn, goal_id, &inputs)?;
+        if let Some(phase) = planning_phase {
+            db::update_goal_planning_phase(&conn, goal_id, phase)?;
+        }
+        let g =
+            db::get_goal(&conn, goal_id)?.ok_or_else(|| format!("未找到长期目标: {goal_id}"))?;
+        (g, ms)
+    };
+
+    state.sink.notify(
+        "长期目标里程碑已更新",
+        &format!("目标「{}」现有 {} 个里程碑", goal.title, milestones.len()),
+    );
+    Ok(json!({
+        "goal": goal,
+        "milestones": milestones,
+        "total": milestones.len()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3454,5 +3681,87 @@ mod tests {
         let facts = list_canonical_facts_impl(&state, &json!({ "query": "tolerance" })).unwrap();
         assert_eq!(facts["total"], 1);
         assert_eq!(facts["openConflictTickets"], 0);
+    }
+
+    #[test]
+    fn goal_board_and_milestones_mcp_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+
+        let goal = {
+            let conn = state.db.lock().unwrap();
+            db::insert_goal(
+                &conn,
+                &db::GoalInput {
+                    title: "上线目标驱动闭环".to_string(),
+                    description: "端到端验证里程碑与子任务强绑定".to_string(),
+                    success_criteria: "全部里程碑完成且测试通过".to_string(),
+                    status: Some("active".to_string()),
+                    group_id: "grp-goal".to_string(),
+                    owner_employee_id: "emp-jase".to_string(),
+                    work_dir: None,
+                    schedule_kind: Some("daily".to_string()),
+                    schedule_value: Some("09:30".to_string()),
+                    max_hops: Some(3),
+                    daily_turn_budget: Some(8),
+                    current_state: None,
+                    planning_phase: Some("planning".to_string()),
+                    daily_token_budget: Some(100_000),
+                },
+            )
+            .unwrap()
+        };
+
+        let upserted = upsert_goal_milestones_impl(
+            &state,
+            &json!({
+                "goal_id": goal.id,
+                "planning_phase": "executing",
+                "milestones": [
+                    {
+                        "seq": 1,
+                        "title": "完成数据库迁移",
+                        "acceptance_criteria": "v25 单测通过",
+                        "verify_cmd": "cargo test migrations",
+                        "status": "in_progress"
+                    },
+                    {
+                        "seq": 2,
+                        "title": "补齐 MCP 看板工具",
+                        "acceptance_criteria": "get_goal_board 返回完整状态"
+                    }
+                ]
+            }),
+        )
+        .expect("批量写入里程碑应成功");
+        assert_eq!(upserted["total"], 2);
+        assert_eq!(upserted["goal"]["planningPhase"], "executing");
+        let m1_id = upserted["milestones"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let created_task = create_subtask_impl(
+            &state,
+            &json!({
+                "title": "编写 v25 迁移单测",
+                "goal_id": goal.id,
+                "milestone_id": m1_id,
+                "auto_run": true
+            }),
+        )
+        .expect("创建绑定目标的子任务应成功");
+        assert_eq!(created_task["goalId"], goal.id);
+        assert_eq!(created_task["milestoneId"], m1_id);
+
+        let board = get_goal_board_impl(&state, &json!({ "goal_id": goal.id }))
+            .expect("查询目标看板应成功");
+        assert_eq!(board["milestoneSummary"]["total"], 2);
+        assert_eq!(board["milestoneSummary"]["completed"], 0);
+        assert_eq!(board["taskSummary"]["total"], 1);
+        assert_eq!(board["taskSummary"]["todo"], 1);
+        assert_eq!(board["tasks"][0]["milestoneId"], m1_id);
     }
 }

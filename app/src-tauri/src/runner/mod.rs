@@ -570,6 +570,7 @@ pub async fn dispatch(
         retry_count: task.retry_count,
         timeout_seconds,
         employee_id: task.employee_id.clone(),
+        goal_id: task.goal_id.clone(),
         source_group_id: task.source_group_id.clone(),
         source_message_id: task.source_message_id.clone(),
         log_path: log_path.clone(),
@@ -602,6 +603,7 @@ struct CliMonitorCtx {
     retry_count: i64,
     timeout_seconds: u64,
     employee_id: Option<String>,
+    goal_id: Option<String>,
     source_group_id: Option<String>,
     source_message_id: Option<String>,
     log_path: PathBuf,
@@ -716,6 +718,81 @@ async fn run_verify_command(
     }
 }
 
+/// 执行长期目标里程碑的独立验收门禁命令（带超时保护与整组进程回收）
+pub async fn run_milestone_verify_command(
+    run_dir: &Path,
+    cmd_line: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let mut cmd = shell_command(cmd_line);
+    cmd.current_dir(run_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动里程碑验收命令失败: {e}"))?;
+    let verify_pid = child.id().unwrap_or(0);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamLine>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move { read_stream(stdout, false, tx).await });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move { read_stream(stderr, true, tx).await });
+    }
+    drop(tx);
+
+    let mut recent: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(24);
+    let effective_timeout = timeout_secs.max(5);
+    let timeout = tokio::time::sleep(Duration::from_secs(effective_timeout));
+    tokio::pin!(timeout);
+    let mut timed_out = false;
+
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                let Some(item) = item else { break };
+                let trimmed = item.line.trim();
+                if !trimmed.is_empty() {
+                    if recent.len() >= 20 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(item.line);
+                }
+            }
+            _ = &mut timeout => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    if timed_out {
+        let _ = stop_child_process(&mut child, verify_pid).await;
+        return Err(format!(
+            "里程碑验收命令 `{cmd_line}` 执行超过 {effective_timeout} 秒，已超时中止"
+        ));
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("等待里程碑验收命令退出失败: {e}"))?;
+    let excerpt = recent.into_iter().collect::<Vec<_>>().join("\n");
+    if status.success() {
+        Ok(excerpt)
+    } else {
+        let code = status.code().unwrap_or(-1);
+        Err(format!(
+            "里程碑验收命令 `{cmd_line}` 失败（退出码 {code}）：\n{excerpt}"
+        ))
+    }
+}
+
 async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     let CliMonitorCtx {
         task_id,
@@ -733,6 +810,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         retry_count,
         timeout_seconds,
         employee_id,
+        goal_id,
         source_group_id,
         source_message_id,
         log_path,
@@ -945,6 +1023,17 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
             1,
             final_usage_source,
         );
+        let total_cli_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        if let Some(ref gid) = goal_id {
+            if total_cli_tokens > 0 {
+                let _ = db::consume_goal_token_budget(
+                    &conn,
+                    gid,
+                    total_cli_tokens,
+                    &db::today_date_string(),
+                );
+            }
+        }
         if will_retry_attempt.is_none() {
             if status == "done" && auto_approve {
                 let _ = db::apply_review(&conn, &task_id, true, "自动验收通过");

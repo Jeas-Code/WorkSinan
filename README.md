@@ -45,7 +45,7 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 - **云端大模型直跑与桌面应用自动化**：配置云端 OpenAI 兼容模型后，任务工作台与主动巡检可直接选择 `cloud_llm` 后台直跑模式（复用数字员工权限边界、进程内 MCP 工具调用与多模态图片附件，直接生成 `RESULT.md`，并精确记录每轮输入/输出 Token 至额度流水）；在「系统设置」可为每个桌面 AI 应用独立配置唤起后自动粘贴（`auto_paste`，默认延迟 1800ms）、自动发送（`auto_submit`）与 MCP 精简领取口令（`mcp_short_prompt`）。
 - **图片与扫描件 OCR 识字**：导入图片/扫描件 PDF 时若本机已安装 `tesseract`（及可选 `pdftoppm`）会自动离线提取中英文文字进入 FTS5 索引；知识库与会议编辑器也支持一键「OCR 识字」（本地优先，云端视觉模型兜底）。
 - **外部 IM 双向触达、内网穿透与双机同步**：支持配置飞书 / 企业微信 / 钉钉 / 自定义 Webhook 群机器人，在任务发起澄清、待审核或失败时自动推送通知（飞书配置公网回调后自动升级为带审批按钮的交互卡片），并通过 `/webhook/im/feishu`、`/webhook/im/dingtalk`、`/webhook/im/wecom` 及 `POST /webhook/task/reply` 接收手机端远程审批、回复澄清与文本指令；内置本机 `cloudflared`（一键启停 Cloudflare Quick Tunnel）与 `tailscale` 探测辅助打通公网回调；「系统设置」同时内置 Windows / macOS 双机同步（Git 工作区一键同步与纯 Rust ZIP 快照导入导出）。开启公网回调后，同端口 MCP 请求必须携带 Webhook Token，避免临时公网地址成为未鉴权的任务执行入口。
-- **本地 MCP Server、原生联网检索与外部 MCP Hub**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **27 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、L1/L2 业务事实治理与冲突工单（`submit_fact_candidate` / `list_canonical_facts` / `list_conflict_tickets` / `resolve_conflict_ticket`）、原生联网检索与网页抓取（`web_search` / `fetch_webpage`，内置 SSRF 拦截）、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、审查员权限控制打回返工与最大返工护栏、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换，并支持挂载外部 `http` / `stdio` MCP Server（自动以 `ext__<server>__<tool>` 命名空间聚合）；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
+- **本地 MCP Server、原生联网检索与外部 MCP Hub**：在 `127.0.0.1:18765` 提供 Streamable HTTP MCP，提供 **29 个工具**覆盖知识库浏览/FTS5 检索/精读/沉淀/批量导入、长期目标结构化看板与里程碑管理（`get_goal_board` / `upsert_goal_milestones`）、L1/L2 业务事实治理与冲突工单（`submit_fact_candidate` / `list_canonical_facts` / `list_conflict_tickets` / `resolve_conflict_ticket`）、原生联网检索与网页抓取（`web_search` / `fetch_webpage`，内置 SSRF 拦截）、任务全局查询/待办领取/进度/完成/失败、子任务拆解、立即派发与产物回收、审查结论回写、审查员权限控制打回返工与最大返工护栏、项目记忆追加、人机澄清提问、参谋建议回写以及本机应用外观/主题与壁纸热切换，并支持挂载外部 `http` / `stdio` MCP Server（自动以 `ext__<server>__<tool>` 命名空间聚合）；同端口提供 `POST /webhook/task` 自动建单、`POST /webhook/task/reply` 远程澄清/审批接口及 `/webhook/im/{feishu,dingtalk,wecom}` 双向回调接口（支持签名校验、Bearer 令牌或 `X-WorkSinan-Token` 鉴权）；附带 stdio 桥接器，兼容仅支持 stdio 的客户端。设置页可一键重启服务、生成 Webhook Token、复制 JSON / CLI 接入命令，并自动探测 Claude Desktop（含 Claude-3p）与 Antigravity 的配置文件后把 `worksinan` 条目合并进 `mcpServers`（写入前备份为 `*.json.bak`）。跨域请求仅接受本机回环来源，其他 Origin 直接拒绝。
 - **回收站**：删除的知识库 / 会议文档与任务产物会先移入 `trash/` 并记下原始路径；设置页可逐项恢复（原位置已有同名文件时不覆盖）或一键清空，误删可挽回。
 - **多主题外观、悬浮快记直连 AI 与桌面体验**：内置 **11 套主题皮肤**（海洋、枫叶、雨林、星空、沙漠、樱雾、赛博夜景、白皑雪山、竞速赛车、SpaceX、极简），每套均带专属矢量氛围背景点缀并支持独立搭配浅色 / 深色 / 跟随系统模式；支持上传本地图片（JPG / PNG / WebP / GIF，上限 20MB，存本机 IndexedDB）作为自定义壁纸，并可自由调节主界面、菜单栏、卡片毛玻璃不透明度及背景模糊度与遮罩浓度；侧边栏底部提供**快捷换肤弹窗**，随时实时切换；也可让 AI 通过本机 MCP 的 `get_app_appearance` / `update_app_appearance` 直接查询与热切换皮肤、明暗模式、清除自定义背景图或调整毛玻璃参数，正在运行的界面即时生效无需重启。支持全局快捷键（默认 `CommandOrControl+Shift+Space`，可在设置页自定义）或托盘菜单随时唤起独立透明置顶的**悬浮快记与直连 AI 快捷对话窗口**（对话自动持久化至 SQLite，支持在悬浮窗历史抽屉或主窗口「聊天群组 → AI 私聊记录」按 AI 工具/数字员工、会话内容与创建日期检索并随时续聊；支持按需开启「知识库 & MCP」直连本地知识库、会议纪要与项目 MCP 工具（Claude Code CLI 会自动挂载本机 MCP 配置，无需手工改客户端配置文件；CLI 直跑默认 360 秒超时、上限 600 秒，空闲 120 秒无输出即中止，超时会保留已输出的部分内容与完整日志路径），也可一键转为正式任务）。同时具备单实例运行（重复启动只聚焦已有窗口）、系统托盘、原生通知、剪贴板复制、记忆窗口大小与位置、以及「系统设置」内可配置更新源与公钥的在线检查/安装更新能力；关闭窗口只是隐藏到托盘，调度器与 MCP 服务继续运行，需从托盘菜单「退出 WorkSinan」才真正退出；可在设置页开启开机自启（macOS 走 LaunchAgent，Windows 写注册表）。
 
@@ -253,7 +253,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **24**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）、v23 任务审查返工护栏字段（`tasks.rework_count`、`tasks.max_reworks`，默认 2、上限 5，用于审查员自动打回返工计数与超限升级人工复核）、v24 L1/L2 业务事实治理与冲突工单三表（`fact_candidates`、`canonical_facts`、`conflict_tickets`，支持 Rust 侧确定性 `source_quote` 原文核验、自动晋升与幂等冲突去重）。
+当前 schema 版本为 **25**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）、v23 任务审查返工护栏字段（`tasks.rework_count`、`tasks.max_reworks`，默认 2、上限 5，用于审查员自动打回返工计数与超限升级人工复核）、v24 L1/L2 业务事实治理与冲突工单三表（`fact_candidates`、`canonical_facts`、`conflict_tickets`，支持 Rust 侧确定性 `source_quote` 原文核验、自动晋升与幂等冲突去重）、v25 长期目标强绑定与里程碑事件表（`tasks.goal_id`、`tasks.milestone_id`、`goals.planning_phase`、`goals.daily_token_budget`、`goals.tokens_used_today`、`goals.last_event_wakeup_at`、`goal_milestones`、`goal_events`）。
 
 ## MCP 与 Webhook 集成
 
@@ -264,7 +264,7 @@ WorkSinan/
 - Webhook 远程澄清/审批：`POST /webhook/task/reply`
 - 健康检查：`http://127.0.0.1:18765/health`
 
-提供的工具（共 27 个）：
+提供的工具（共 29 个）：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -276,7 +276,7 @@ WorkSinan/
 | `report_progress` | 携带 `claim_token` 上报 5–95% 执行进度与过程说明 |
 | `complete_task` | 携带 `claim_token` 回传摘要并标记完成；摘要与产物至少有一项非空 |
 | `fail_task` | 携带 `claim_token` 上报失败原因并结束执行记录 |
-| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`，以及群聊来源与指派字段 `employee_id`、`source_group_id`、`source_message_id`） |
+| `create_subtask` | 在工作台拆解并创建新任务或下游依赖任务（支持设置 `priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`auto_run`、`work_dir`、`tags`、`goal_id`、`milestone_id`，以及群聊来源与指派字段 `employee_id`、`source_group_id`、`source_message_id`） |
 | `dispatch_task` | 立即把指定任务派发给本地 CLI 模式 AI 工具执行（无需等待后台巡检周期），支持指定 `tool_key` 或基于同目录/同标签/全局历史通过率与耗时自动推荐最优可用 CLI 工具，受并发上限、同工作目录并发互斥与前置依赖链约束 |
 | `get_task_result` | 查询任意任务的最新状态、进度、审核备注、澄清问答、执行历史、最近运行日志、产物清单及 `RESULT.md` 交付内容，也可按 `artifact_path` 读取指定文本产物 |
 | `request_clarification` | 遇需求歧义或高风险决策时携带 `claim_token` 挂起任务、释放并发位并向用户提问；用户回复后任务自动恢复 |
@@ -295,6 +295,8 @@ WorkSinan/
 | `list_canonical_facts` | 查询已核验晋升的 L1 规范业务事实列表（`canonical_facts`），支持按 `work_dir`、`query`、`status`、`limit` 过滤 |
 | `list_conflict_tickets` | 查询业务事实冲突工单（`conflict_tickets`），默认返回 `open` 待裁决工单并按严重度排序 |
 | `resolve_conflict_ticket` | 裁决待处理的事实冲突工单（`accept_new` 采纳新值并递增 L1 版本号 / `keep_old` 保留旧值 / `dismiss` 忽略） |
+| `get_goal_board` | 查询长期目标的结构化看板（规划阶段 `planning_phase`、里程碑进度、强绑定子任务汇总与待处理事件） |
+| `upsert_goal_milestones` | 为长期目标批量创建或更新阶段里程碑（`goal_milestones`），支持设置验收标准、`verify_cmd` 与同步更新规划阶段 |
 
 此外，可在 `config/tools.yaml` 的 `external_mcp_servers` 中挂载外部 `http`（Streamable HTTP）或 `stdio`（本地子进程）MCP Server；连接后外部工具会自动以 `ext__<server_id>__<tool_name>` 命名空间聚合暴露给云端数字员工、悬浮助手与本地 `/mcp` 端点，并支持 `ext__<server_id>__*` 前缀通配授权。针对高频视频生产场景，仓库已提供按需挂载的多模态媒体工具链包 [`packages/worksinan-media-mcp`](packages/worksinan-media-mcp/README.md)（零外部 npm 依赖，封装 OpenAI 兼容 TTS / 生图 / 视频生成 API 适配器、`ffmpeg` 合成与 VLM 抽帧质检，并附带可供任务 `verify_cmd` 直接调用的视频抽帧验收门禁 `verify-video.js`）。
 
@@ -371,9 +373,9 @@ app/src/
     └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / goals / watch_folders / facts
-├── db/                            # SQLite 模块：migrations(v24) / tasks / documents(FTS5) / facts / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
+├── db/                            # SQLite 模块：migrations(v25) / tasks / documents(FTS5) / facts / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
-├── mcp/                           # 本地 MCP Server & Hub（Axum）：protocol 协议握手、27 个 tools（含原生 web_search/fetch_webpage、事实治理与冲突工单及审查打回返工 reject_and_requeue_task）、client 外部 http/stdio MCP 挂载与 Webhook/IM 双向回调
+├── mcp/                           # 本地 MCP Server & Hub（Axum）：protocol 协议握手、29 个 tools（含原生 web_search/fetch_webpage、长期目标看板/里程碑、事实治理与冲突工单及审查打回返工 reject_and_requeue_task）、client 外部 http/stdio MCP 挂载与 Webhook/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
 ├── advisor.rs                     # 司南参谋：规则扫描、云端复盘与洞察/记忆写入
 ├── appearance.rs                  # 应用外观配置：11 套主题皮肤目录、参数校验与 config/appearance.json 持久化

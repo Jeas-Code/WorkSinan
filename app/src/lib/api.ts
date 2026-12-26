@@ -38,7 +38,10 @@ import type {
   GitSyncResult,
   GitSyncStatus,
   Goal,
+  GoalBoardDetail,
   GoalInput,
+  GoalMilestone,
+  GoalMilestoneInput,
   ImPushConfig,
   ImportResult,
   McpClient,
@@ -611,11 +614,31 @@ export const api = {
     invoke<Goal[]>("list_goals", {
       groupId: groupId ?? null,
     }),
+  getGoalBoardDetail: (id: string) =>
+    invoke<GoalBoardDetail>("get_goal_board_detail", { id }),
   createGoal: (input: GoalInput) => invoke<Goal>("create_goal", { input }),
   updateGoal: (id: string, input: GoalInput) =>
     invoke<Goal>("update_goal", { id, input }),
   updateGoalState: (id: string, currentState: string) =>
     invoke<Goal>("update_goal_state", { id, currentState }),
+  updateGoalPlanningPhase: (id: string, planningPhase: string) =>
+    invoke<Goal>("update_goal_planning_phase", { id, planningPhase }),
+  upsertGoalMilestones: (
+    goalId: string,
+    milestones: GoalMilestoneInput[],
+    planningPhase?: string | null,
+  ) =>
+    invoke<GoalMilestone[]>("upsert_goal_milestones", {
+      goalId,
+      milestones,
+      planningPhase: planningPhase ?? null,
+    }),
+  deleteGoalMilestone: (goalId: string, milestoneId: string) =>
+    invoke<boolean>("delete_goal_milestone", { goalId, milestoneId }),
+  approveGoalPlan: (id: string, startNow = true) =>
+    invoke<Goal>("approve_goal_plan", { id, startNow }),
+  requestGoalPlanRevision: (id: string, feedback: string) =>
+    invoke<Goal>("request_goal_plan_revision", { id, feedback }),
   deleteGoal: (id: string) => invoke<boolean>("delete_goal", { id }),
   runGoalHeartbeatNow: (id: string) =>
     invoke<ChatMessage>("run_goal_heartbeat_now", { id }),

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod advisor;
 pub mod appearance;
 pub mod attachments;
@@ -780,9 +782,15 @@ pub fn run() {
             commands::chat::save_chat_to_knowledge,
             commands::chat::save_chat_to_project_memory,
             commands::goals::list_goals,
+            commands::goals::get_goal_board_detail,
             commands::goals::create_goal,
             commands::goals::update_goal,
             commands::goals::update_goal_state,
+            commands::goals::update_goal_planning_phase,
+            commands::goals::upsert_goal_milestones,
+            commands::goals::delete_goal_milestone,
+            commands::goals::approve_goal_plan,
+            commands::goals::request_goal_plan_revision,
             commands::goals::delete_goal,
             commands::goals::run_goal_heartbeat_now,
             commands::watch_folders::list_watch_folders,

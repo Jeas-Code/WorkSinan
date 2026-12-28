@@ -1275,15 +1275,26 @@ fn implicit_chat_goal(goals: &[db::Goal]) -> Option<String> {
     (only.total_token_budget.is_none() && active.next().is_none()).then(|| only.id.clone())
 }
 
+fn check_goal_relay(goal: &db::Goal, today: &str) -> Result<(), String> {
+    if goal.status != "active" || goal.planning_phase == "completed" {
+        return Err("目标已暂停或结束".into());
+    }
+    if goal.planning_phase == "awaiting_approval" {
+        return Err("长期目标正在等待用户审批执行计划".into());
+    }
+    if goal.turn_limit_reached(today) {
+        return Err("今日自主协作轮次预算已用完".into());
+    }
+    if db::is_goal_token_budget_exceeded(goal, today) {
+        return Err(goal.budget_notice().into());
+    }
+    Ok(())
+}
+
 fn admit_goal_relay(conn: &Connection, gid: &str) -> Result<(), String> {
     let today = db::today_date_string();
     let g = crate::goal_engine::policy::active(conn, gid)?;
-    if g.planning_phase == "awaiting_approval" {
-        return Err("长期目标正在等待用户审批执行计划".into());
-    }
-    if db::is_goal_token_budget_exceeded(&g, &today) {
-        return Err(g.budget_notice().into());
-    }
+    check_goal_relay(&g, &today)?;
     if !db::consume_goal_turn_budget(conn, gid, &today)? {
         return Err("今日自主协作轮次已用完，暂停后续接力".into());
     }
@@ -1624,15 +1635,8 @@ pub fn trigger_goal_heartbeat(
             db::mark_goal_heartbeat(&conn, &goal.id, &now, &next_at)?;
         }
 
-        if goal.status != "active" || goal.planning_phase == "awaiting_approval" {
-            return Err("长期目标正在等待用户审批执行计划".to_string());
-        }
-        if !manual && goal.turn_limit_reached(&today) {
-            return Err("今日自主协作轮次预算已用完".to_string());
-        }
-        if db::is_goal_token_budget_exceeded(&goal, &today) {
-            return Err(goal.budget_notice().into());
-        }
+        // Check before posting a kickoff or resetting a manual heartbeat.
+        check_goal_relay(&goal, &today)?;
 
         let group = db::get_chat_group(&conn, &goal.group_id)?
             .ok_or_else(|| format!("长期目标绑定的群组不存在: {}", goal.group_id))?;
@@ -5104,6 +5108,25 @@ mod tests {
             Some(g.id.clone())
         );
         assert_eq!(implicit_chat_goal(&[g.clone(), g]), None);
+    }
+
+    #[test]
+    fn standup_checks_legacy_turns_before_posting() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("turns.db")).unwrap();
+        let input = serde_json::from_value(json!({
+            "title":"旧目标","groupId":"g","ownerEmployeeId":"owner","dailyTurnBudget":1
+        }))
+        .unwrap();
+        let g = db::insert_goal(&conn, &input).unwrap();
+        admit_goal_relay(&conn, &g.id).unwrap();
+        let mut used = db::get_goal(&conn, &g.id).unwrap().unwrap();
+        assert!(check_goal_relay(&used, &used.turns_date)
+            .unwrap_err()
+            .contains("轮次"));
+        assert!(check_goal_relay(&used, "next-day").is_ok());
+        used.total_token_budget = Some(100);
+        assert!(check_goal_relay(&used, &used.turns_date).is_ok());
     }
 
     fn seeded_employees() -> (tempfile::TempDir, Connection, Vec<DigitalEmployee>) {

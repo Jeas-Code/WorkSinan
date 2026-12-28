@@ -39,13 +39,136 @@ pub struct GoalFinalReportDto {
     pub open_conflict_count: usize,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalListItem {
+    #[serde(flatten)]
+    goal: Goal,
+    milestone_count: i64,
+    completed_milestones: i64,
+    task_count: i64,
+    done_tasks: i64,
+}
+
 #[tauri::command]
 pub fn list_goals(
     state: State<'_, AppState>,
     group_id: Option<String>,
-) -> Result<Vec<Goal>, String> {
+) -> Result<Vec<GoalListItem>, String> {
     let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-    db::list_goals(&conn, group_id.as_deref())
+    goal_list_items(&conn, group_id.as_deref())
+}
+
+fn goal_list_items(
+    conn: &rusqlite::Connection,
+    group: Option<&str>,
+) -> Result<Vec<GoalListItem>, String> {
+    // 只读取索引计数，避免为每张卡片加载看板、报告和任务正文。
+    let mut counts = conn
+        .prepare(
+            "SELECT COUNT(*), COUNT(CASE WHEN status='completed' THEN 1 END),
+         (SELECT COUNT(*) FROM tasks WHERE goal_id=?1),
+         (SELECT COUNT(*) FROM tasks WHERE goal_id=?1 AND status='done')
+         FROM goal_milestones WHERE goal_id=?1",
+        )
+        .map_err(|e| e.to_string())?;
+    db::list_goals(conn, group)?
+        .into_iter()
+        .map(|goal| {
+            let id = goal.id.clone();
+            counts
+                .query_row([id], |r| {
+                    Ok(GoalListItem {
+                        goal,
+                        milestone_count: r.get(0)?,
+                        completed_milestones: r.get(1)?,
+                        task_count: r.get(2)?,
+                        done_tasks: r.get(3)?,
+                    })
+                })
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliveryTask {
+    id: String,
+    title: String,
+    milestone_id: Option<String>,
+    output_dir: String,
+    listing: crate::runner::ArtifactListing,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalDeliveries {
+    milestones: Vec<GoalMilestone>,
+    tasks: Vec<DeliveryTask>,
+    report_dir: Option<String>,
+    report: Option<String>,
+}
+
+#[tauri::command]
+pub async fn get_goal_deliveries(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GoalDeliveries, String> {
+    let root = super::task_root(&state)?;
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (goal, milestones, tasks) = {
+            let conn = db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+            let goal = db::get_goal(&conn, &id)?.ok_or("目标不存在")?;
+            (
+                goal,
+                db::list_goal_milestones(&conn, &id)?,
+                db::all_goal_tasks(&conn, &id)?,
+            )
+        };
+        // 文件枚举不占数据库锁。路径只来自任务目录和约定的报告目录，不执行看板中的路径。
+        collect_deliveries(&root, &goal, milestones, tasks)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn collect_deliveries(
+    root: &Path,
+    goal: &Goal,
+    milestones: Vec<GoalMilestone>,
+    tasks: Vec<Task>,
+) -> Result<GoalDeliveries, String> {
+    let mut outputs = Vec::new();
+    for task in tasks {
+        let task = super::resolve_task_output(task);
+        let listing = crate::runner::list_artifacts(root, &task)?;
+        if listing.items.is_empty() && !listing.truncated {
+            continue;
+        }
+        let dir = crate::runner::artifact_dir(root, &task);
+        outputs.push(DeliveryTask {
+            id: task.id,
+            title: task.title,
+            milestone_id: task.milestone_id,
+            output_dir: dir.to_string_lossy().into_owned(),
+            listing,
+        });
+    }
+    let report_dir = goal
+        .final_report_path
+        .as_ref()
+        .map(|_| root.join("outputs").join("goals").join(&goal.id));
+    let report = report_dir
+        .as_ref()
+        .and_then(|dir| crate::runner::read_artifact_in_dir(dir, "FINAL_REPORT.md").ok());
+    Ok(GoalDeliveries {
+        milestones,
+        tasks: outputs,
+        report_dir: report_dir.map(|p| p.to_string_lossy().into_owned()),
+        report,
+    })
 }
 
 #[tauri::command]
@@ -854,4 +977,62 @@ pub fn resolve_goal_decision(
     }
     let _ = app.emit("goals-changed", json!({"goalId":id}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_index_includes_older_work_orders_and_keeps_report_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = db::init(&root.join("test.db")).unwrap();
+        let input = serde_json::from_value(json!({
+            "title": "测试交付", "groupId": "g", "ownerEmployeeId": "e"
+        }))
+        .unwrap();
+        let mut goal = db::insert_goal(&conn, &input).unwrap();
+        conn.execute(
+            "INSERT INTO goal_milestones(id, goal_id, title, status, created_at, updated_at)
+             VALUES ('m', ?1, '阶段一', 'completed', ?2, ?2), ('n', ?1, '阶段二', 'pending', ?2, ?2)",
+            [&goal.id, &goal.created_at],
+        ).unwrap();
+        for i in 0..101 {
+            let mut task = Task::new(format!("任务{i}"), String::new(), None, false, vec![]);
+            task.goal_id = Some(goal.id.clone());
+            if i == 0 {
+                task.status = "done".into();
+                let out = crate::runner::output_dir_for(root, &task.id);
+                std::fs::create_dir_all(&out).unwrap();
+                std::fs::write(out.join("指南.md"), "定稿").unwrap();
+                std::fs::write(out.join("run.log"), "log").unwrap();
+            }
+            db::insert_task(&conn, &task).unwrap();
+        }
+        let item = &goal_list_items(&conn, Some("g")).unwrap()[0];
+        let card = serde_json::to_value(item).unwrap();
+        assert_eq!(card["id"], goal.id);
+        assert_eq!(card["milestoneCount"], 2);
+        assert_eq!(card["completedMilestones"], 1);
+        assert_eq!(card["taskCount"], 101);
+        assert_eq!(card["doneTasks"], 1);
+
+        let report_dir = root.join("outputs/goals").join(&goal.id);
+        std::fs::create_dir_all(&report_dir).unwrap();
+        let report = report_dir.join("FINAL_REPORT.md");
+        std::fs::write(&report, "汇总").unwrap();
+        goal.final_report_path = Some(report.to_string_lossy().into_owned());
+        let data = collect_deliveries(
+            root,
+            &goal,
+            db::list_goal_milestones(&conn, &goal.id).unwrap(),
+            db::all_goal_tasks(&conn, &goal.id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data.report.as_deref(), Some("汇总"));
+        assert_eq!(data.tasks.len(), 1);
+        assert_eq!(data.tasks[0].listing.items.len(), 1);
+        assert_eq!(data.tasks[0].listing.items[0].name, "指南.md");
+    }
 }

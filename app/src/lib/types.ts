@@ -853,6 +853,9 @@ export interface DigestQuotaAlert {
 }
 
 export interface DigestGoalItem {
+  planningPhase?: string;
+  tokensUsedToday?: number;
+  dailyTokenBudget?: number;
   id: string;
   title: string;
   status: string;
@@ -1392,6 +1395,10 @@ export type GoalPlanningPhase =
   | "completed";
 
 export interface Goal {
+  milestoneCount?: number;
+  completedMilestones?: number;
+  taskCount?: number;
+  doneTasks?: number;
   id: string;
   title: string;
   description: string;
@@ -1511,6 +1518,19 @@ export interface GoalFinalReport {
   goalId: string;
   reportPath: string;
   content: string;
+}
+
+export interface GoalDeliveries {
+  milestones: GoalMilestone[];
+  tasks: {
+    id: string;
+    title: string;
+    milestoneId: string | null;
+    outputDir: string;
+    listing: ArtifactListing;
+  }[];
+  reportDir: string | null;
+  report: string | null;
 }
 
 export interface GoalBoardDetail {

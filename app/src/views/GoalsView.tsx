@@ -1,3 +1,6 @@
+import { GoalDeliveriesButton, GoalStateText } from "./goals/GoalDeliveriesButton";
+import { canHoldStandup, standupHint } from "./goals/goalPolicy";
+import { GoalProgress } from "./goals/GoalProgress";
 import NewGoalModal, { BudgetEstimate } from "./goals/NewGoalModal";
 import { summarizeGoalStats } from "./goals/goalStats";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -297,8 +300,9 @@ export default function GoalsView({
     refreshExpandedBoards();
   });
   useTauriEvent("tasks-changed", () => {
+    void api.listGoals(null).then(setGoals).catch(err => notify(errText(err), "error"));
     refreshExpandedBoards();
-  });
+  }, { debounceMs: 300 });
   useTauriEvent("chat-groups-changed", () => {
     void loadAll();
   });
@@ -924,24 +928,14 @@ export default function GoalsView({
             {filteredGoals.map((goal) => {
               const group = groupMap.get(goal.groupId);
               const owner = employeeMap.get(goal.ownerEmployeeId);
-              const pct = Math.min(
-                100,
-                Math.round((goal.turnsUsedToday / Math.max(1, goal.dailyTurnBudget)) * 100),
-              );
-              const total = goal.totalTokenBudget != null;
-              const tokenBudget = goal.totalTokenBudget ?? goal.dailyTokenBudget ?? 0;
-              const tokensUsed = (total ? goal.totalTokensUsed : goal.tokensUsedToday) ?? 0;
-              const tokenPct =
-                tokenBudget > 0 ? Math.min(100, Math.round((tokensUsed / tokenBudget) * 100)) : 0;
-              const tokenExceeded = tokenBudget > 0 && tokensUsed >= tokenBudget;
-
+              const showStandup = canHoldStandup(goal);
               const statusMeta =
                 goal.status === "active"
                   ? { label: "进行中", cls: "bg-emerald-50 text-emerald-700 ring-emerald-200/70" }
                   : goal.status === "paused"
                     ? { label: "已暂停", cls: "bg-amber-50 text-amber-700 ring-amber-200/70" }
                     : { label: "已完成", cls: "bg-slate-100 text-slate-600 ring-slate-200/70" };
-              const phaseMeta = planningPhaseMeta(goal.planningPhase);
+              const phaseMeta = planningPhaseMeta(goal.status === "completed" ? "completed" : goal.planningPhase);
               const isEditingState = editingStateId === goal.id;
               const isExpanded = Boolean(expandedIds[goal.id]);
               const detail = boardDetails[goal.id];
@@ -958,18 +952,18 @@ export default function GoalsView({
                   )}
                 >
                   <div>
-                    <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <h2 className="text-sm font-bold text-slate-900">{goal.title}</h2>
-                          <span
+                          {goal.status !== "completed" && <span
                             className={cn(
                               "rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1",
                               statusMeta.cls,
                             )}
                           >
                             {statusMeta.label}
-                          </span>
+                          </span>}
                           <span
                             className={cn(
                               "rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1",
@@ -991,12 +985,13 @@ export default function GoalsView({
                           <span>
                             牵头人：{owner ? `${owner.name} (@${owner.handle})` : "未指定"}
                           </span>
-                          <span className="inline-flex items-center gap-1">
+                          {goal.status === "active" && <span className="inline-flex items-center gap-1">
                             <Clock size={11} />
                             {formatSchedule(goal.scheduleKind, goal.scheduleValue)}
-                          </span>
+                          </span>}
                         </div>
                       </div>
+                      <GoalDeliveriesButton goal={goal} className="shrink-0 bg-indigo-600 px-3 py-2 text-xs text-white shadow-sm hover:bg-indigo-700" />
                     </div>
 
                     {/* 计划待审批横幅 */}
@@ -1150,73 +1145,7 @@ export default function GoalsView({
                       </p>
                     ) : null}
 
-                    <div className="mt-3 space-y-2 rounded-xl bg-slate-50 px-3 py-2.5">
-                      <div>
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-slate-600">
-                            {total ? "累计协作轮次" : "今日自主协作轮次"}{" "}
-                            <span className="font-semibold text-indigo-600">
-                              {total ? goal.totalTurnsUsed : `${goal.turnsUsedToday} / ${goal.dailyTurnBudget}`}
-                            </span>
-                          </span>
-                          <span className="text-slate-400">单轮最多 {goal.maxHops} 跳接力</span>
-                        </div>
-                        {!total && <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-200">
-                          <div
-                            className={cn(
-                              "h-full rounded-full transition-all",
-                              pct >= 100
-                                ? "bg-rose-500"
-                                : pct >= 75
-                                  ? "bg-amber-500"
-                                  : "bg-indigo-500",
-                            )}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>}
-                      </div>
-
-                      {tokenBudget > 0 || tokensUsed > 0 ? (
-                        <div className="border-t border-slate-200/70 pt-2">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-slate-600">
-                              {total ? "已用 / 目标总预算（Token）" : "今日 Token 消耗"}{" "}
-                              <span
-                                className={cn(
-                                  "font-semibold",
-                                  tokenExceeded ? "text-rose-600" : "text-slate-800",
-                                )}
-                              >
-                                {formatTokens(tokensUsed)}
-                                {tokenBudget > 0 ? ` / ${formatTokens(tokenBudget)}` : "（不限额）"}
-                              </span>
-                            </span>
-                            {tokenExceeded ? (
-                              <span className="rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
-                                {total ? "总预算已用完，请调整并重新审批" : "今日预算已用完"}
-                              </span>
-                            ) : tokenBudget > 0 ? (
-                              <span className="text-slate-400">{total && `剩余 ${formatTokens(tokenBudget - tokensUsed)} · `}{tokenPct}%</span>
-                            ) : null}
-                          </div>
-                          {tokenBudget > 0 ? (
-                            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-200">
-                              <div
-                                className={cn(
-                                  "h-full rounded-full transition-all",
-                                  tokenPct >= 100
-                                    ? "bg-rose-500"
-                                    : tokenPct >= 80
-                                      ? "bg-amber-500"
-                                      : "bg-emerald-500",
-                                )}
-                                style={{ width: `${tokenPct}%` }}
-                              />
-                            </div>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
+                    <GoalProgress goal={goal} />
 
                     {/* 活状态看板（支持行内编辑） */}
                     <div className="mt-3">
@@ -1264,8 +1193,8 @@ export default function GoalsView({
                         </div>
                       ) : (
                         <div className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs leading-5 text-slate-700">
-                          {goal.currentState ||
-                            "尚未记录进展，点击下方「立即站会」让牵头人建立首版基线。"}
+                          {goal.currentState ? <GoalStateText goal={goal} /> :
+                            (showStandup ? "尚未记录进展，点击下方「立即站会」让牵头人核对进展。" : "暂无进展记录。")}
                         </div>
                       )}
                     </div>
@@ -1316,7 +1245,7 @@ export default function GoalsView({
                                 </div>
                                 {detail.milestones.length === 0 ? (
                                   <p className="rounded-lg bg-white px-2.5 py-2 text-[11px] text-slate-400">
-                                    暂未拆解里程碑，可手动添加或点击「立即站会」让牵头人自动拆解。
+                                    {showStandup ? "暂未拆解里程碑，可手动添加或点击「立即站会」让牵头人自动拆解。" : "暂无里程碑。"}
                                   </p>
                                 ) : (
                                   <div className="space-y-1.5">
@@ -1389,13 +1318,11 @@ export default function GoalsView({
                                                     冻结基线：
                                                   </span>
                                                   {(ms.baselineArtifacts ?? []).map((b, idx) => (
-                                                    <span
-                                                      key={`${b.path}-${idx}`}
-                                                      title={b.summary || b.path}
-                                                      className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 ring-1 ring-emerald-200/70"
-                                                    >
-                                                      {b.title || b.path}
-                                                    </span>
+                                                    <GoalDeliveriesButton
+                                                      key={`${b.path}-${idx}`} goal={goal} path={b.path}
+                                                      label={b.title || b.path}
+                                                      className="break-all bg-emerald-50 px-1.5 py-0.5 text-[10px] text-emerald-700 underline ring-1 ring-emerald-200/70 hover:bg-emerald-100"
+                                                    />
                                                   ))}
                                                 </div>
                                               ) : null}
@@ -1581,19 +1508,22 @@ export default function GoalsView({
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void handleRunNow(goal)}
-                        disabled={runningGoalId === goal.id}
-                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
-                      >
-                        {runningGoalId === goal.id ? (
-                          <Loader2 size={11} className="animate-spin" />
-                        ) : (
-                          <Play size={11} />
-                        )}
-                        立即站会
-                      </button>
+                      {showStandup && (
+                        <button
+                          title={standupHint}
+                          type="button"
+                          onClick={() => void handleRunNow(goal)}
+                          disabled={runningGoalId === goal.id}
+                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
+                        >
+                          {runningGoalId === goal.id ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Play size={11} />
+                          )}
+                          立即站会
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenGroup(goal.groupId)}

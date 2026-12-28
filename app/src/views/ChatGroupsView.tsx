@@ -1,3 +1,5 @@
+import { GoalDeliveriesButton } from "./goals/GoalDeliveriesButton";
+import { canHoldStandup, standupHint } from "./goals/goalPolicy";
 import NewGoalModal from "./goals/NewGoalModal";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -1937,7 +1939,7 @@ export default function ChatGroupsView({
                           </span>
                         </div>
                         <p className="mt-1 text-[10px] text-slate-500">
-                          牵头人：{owner ? `${owner.name} (@${owner.handle})` : "未指定"} · {scheduleLabel}
+                          牵头人：{owner ? `${owner.name} (@${owner.handle})` : "未指定"}{goal.status === "active" && ` · ${scheduleLabel}`}
                         </p>
                         <p className="mt-0.5 text-[10px] text-slate-500">
                           {goal.totalTokenBudget != null
@@ -1949,28 +1951,34 @@ export default function ChatGroupsView({
                             {goal.currentState}
                           </p>
                         ) : null}
-                        <div className="mt-2 flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => void handleRunGoalNow(goal)}
-                            disabled={runningGoalId === goal.id}
-                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
-                          >
-                            {runningGoalId === goal.id ? (
-                              <Loader2 size={10} className="animate-spin" />
-                            ) : (
-                              <Play size={10} />
-                            )}
-                            立即站会
-                          </button>
-                          <button
-                            type="button"
-                            title={goal.status === "active" ? "暂停自动巡检" : "恢复自动巡检"}
-                            onClick={() => void handleToggleGoalStatus(goal)}
-                            className="rounded-lg border border-slate-200 bg-white p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
-                          >
-                            {goal.status === "active" ? <Pause size={11} /> : <Play size={11} />}
-                          </button>
+                        <div className="mt-2 flex flex-wrap items-center gap-1">
+                          <GoalDeliveriesButton goal={goal} className="flex-1 whitespace-nowrap bg-indigo-600 px-2 py-1 text-[10px] text-white hover:bg-indigo-700" />
+                          {canHoldStandup(goal) && (
+                            <button
+                              title={standupHint}
+                              type="button"
+                              onClick={() => void handleRunGoalNow(goal)}
+                              disabled={runningGoalId === goal.id}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
+                            >
+                              {runningGoalId === goal.id ? (
+                                <Loader2 size={10} className="animate-spin" />
+                              ) : (
+                                <Play size={10} />
+                              )}
+                              立即站会
+                            </button>
+                          )}
+                          {(goal.status === "active" || goal.status === "paused") && (
+                            <button
+                              type="button"
+                              title={goal.status === "active" ? "暂停自动巡检" : "恢复自动巡检"}
+                              onClick={() => void handleToggleGoalStatus(goal)}
+                              className="rounded-lg border border-slate-200 bg-white p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                            >
+                              {goal.status === "active" ? <Pause size={11} /> : <Play size={11} />}
+                            </button>
+                          )}
                           <button
                             type="button"
                             title="编辑目标"

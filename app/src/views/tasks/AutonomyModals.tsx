@@ -1,3 +1,5 @@
+import { GoalDeliveriesButton } from "../goals/GoalDeliveriesButton";
+import { canHoldStandup, standupHint } from "../goals/goalPolicy";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -496,19 +498,25 @@ export function DailyDigestBanner({
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={runningGoalId === goal.id}
-                            onClick={() => void handleRunGoalHeartbeat(goal.id, goal.title)}
-                            className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                          >
-                            {runningGoalId === goal.id ? (
-                              <Loader2 size={10} className="animate-spin" />
-                            ) : (
-                              <Play size={10} />
-                            )}
-                            站会
-                          </button>
+                          {goal.status === "completed" && (
+                            <GoalDeliveriesButton goal={goal} className="bg-indigo-600 px-2 py-1 text-[10px] text-white hover:bg-indigo-700" />
+                          )}
+                          {canHoldStandup(goal) && (
+                            <button
+                              title={standupHint}
+                              type="button"
+                              disabled={runningGoalId === goal.id}
+                              onClick={() => void handleRunGoalHeartbeat(goal.id, goal.title)}
+                              className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              {runningGoalId === goal.id ? (
+                                <Loader2 size={10} className="animate-spin" />
+                              ) : (
+                                <Play size={10} />
+                              )}
+                              站会
+                            </button>
+                          )}
                           {onOpenGroup ? (
                             <button
                               type="button"

@@ -40,6 +40,7 @@ import type {
   GitSyncStatus,
   Goal,
   GoalBoardDetail,
+  GoalDeliveries,
   GoalFinalReport,
   GoalInput,
   GoalSuggestion,
@@ -626,6 +627,7 @@ export const api = {
     invoke<Goal[]>("list_goals", {
       groupId: groupId ?? null,
     }),
+  getGoalDeliveries: (id: string) => invoke<GoalDeliveries>("get_goal_deliveries", { id }),
   getGoalBoardDetail: (id: string) =>
     invoke<GoalBoardDetail>("get_goal_board_detail", { id }),
   suggestGoalPlan: (input: GoalInput) => invoke<GoalSuggestion>("suggest_goal_plan", { input }),

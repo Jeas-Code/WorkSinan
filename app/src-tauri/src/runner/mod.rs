@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::config::{ConfigBundle, ToolDef};
 use crate::db::{self, Task};
 
+pub(crate) use artifacts::read_artifact_in_dir;
 pub use artifacts::{artifact_dir, list_artifacts, read_artifact, ArtifactInfo, ArtifactListing};
 pub use context::{
     output_dir_for, prepare_context, prepare_context_with_limit, prepare_context_with_options,

@@ -787,6 +787,7 @@ pub fn run() {
             commands::goals::delete_goal_objective,
             commands::goals::resolve_goal_decision,
             commands::goals::list_goals,
+            commands::goals::get_goal_deliveries,
             commands::goals::get_goal_board_detail,
             commands::goals::suggest_goal_plan,
             commands::goals::create_goal,

@@ -84,14 +84,16 @@ fn dir_has_visible_file(dir: &Path, depth: usize) -> bool {
         if name.starts_with('.') || is_hidden_artifact(&name) {
             continue;
         }
-        let path = entry.path();
-        if path.is_dir() {
-            if dir_has_visible_file(&path, depth + 1) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if dir_has_visible_file(&entry.path(), depth + 1) {
                 return true;
             }
             continue;
         }
-        if entry.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        if kind.is_file() && entry.metadata().is_ok_and(|m| m.len() > 0) {
             return true;
         }
     }
@@ -133,7 +135,12 @@ fn collect_artifacts(
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        // Inspect the entry itself. Following directory links could enumerate
+        // filenames outside this task before the preview path check runs.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
             if depth >= ARTIFACT_MAX_DEPTH {
                 // 到了层数上限就不再下钻；只有里面确实还有可见文件时才标记「列表不全」，
                 // 空目录不该让界面误报截断
@@ -145,7 +152,7 @@ fn collect_artifacts(
             collect_artifacts(&path, base, depth + 1, items, truncated);
             continue;
         }
-        if !path.is_file() || is_hidden_artifact(&name) {
+        if !kind.is_file() || is_hidden_artifact(&name) {
             continue;
         }
         let meta = entry.metadata().ok();
@@ -215,6 +222,10 @@ fn image_mime(rel_path: &str) -> &'static str {
 
 /// 读取产物：文本返回原文，图片返回 data URL；二进制或超大文件返回明确错误
 pub fn read_artifact(workspace_root: &Path, task: &Task, rel_path: &str) -> Result<String, String> {
+    read_artifact_in_dir(&artifact_dir(workspace_root, task), rel_path)
+}
+
+pub(crate) fn read_artifact_in_dir(dir: &Path, rel_path: &str) -> Result<String, String> {
     let rel = rel_path.trim().replace('\\', "/");
     if rel.is_empty()
         || rel.starts_with('/')
@@ -224,7 +235,6 @@ pub fn read_artifact(workspace_root: &Path, task: &Task, rel_path: &str) -> Resu
     {
         return Err("非法产物路径".to_string());
     }
-    let dir = artifact_dir(workspace_root, task);
     let path = dir.join(&rel);
     let canon_dir = dir
         .canonicalize()
@@ -335,6 +345,24 @@ mod tests {
             .collect();
         assert_eq!(rel_paths, vec!["RESULT.md", "a.md", "sub/b.md"]);
         assert!(!listing.truncated, "目录很浅时不应误报截断");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_listing_does_not_follow_links_out_of_the_task() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        let other = root.path().join("other");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("notes.md"), "other").unwrap();
+        symlink(&other, out.join("linked-directory")).unwrap();
+        symlink(other.join("notes.md"), out.join("linked-file.md")).unwrap();
+        let listing = list_artifacts(root.path(), &sample_task(out.clone())).unwrap();
+        assert!(listing.items.is_empty());
+        assert!(!listing.truncated);
+        assert!(!super::has_deliverable_artifact(&out));
     }
 
     #[test]

@@ -156,19 +156,98 @@ fn ensure_quick_capture_window(app: &AppHandle) -> Result<tauri::WebviewWindow, 
     .map_err(|e| format!("创建悬浮快记窗口失败: {e}"))
 }
 
-pub(crate) fn toggle_quick_capture_window(app: &AppHandle) -> Result<bool, String> {
+// Windows 的 WebView2 创建需要主线程继续处理消息，命令和原生事件都不能在回调内同步等待。
+async fn toggle_quick_capture_window(app: AppHandle) -> Result<bool, String> {
+    static TOGGLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = TOGGLE.lock().await;
+    tauri::async_runtime::spawn_blocking(move || toggle_quick_capture_inner(&app))
+        .await
+        .map_err(|e| format!("悬浮助手窗口任务失败: {e}"))?
+}
+
+fn request_quick_capture(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = toggle_quick_capture_window(app).await {
+            logging::append_app_log(
+                &config::load_client_workspace(),
+                &format!("[quick-capture] {e}"),
+            );
+        }
+    });
+}
+
+fn toggle_quick_capture_inner(app: &AppHandle) -> Result<bool, String> {
     let win = ensure_quick_capture_window(app)?;
-    let visible = win.is_visible().unwrap_or(false);
+    let visible = win
+        .is_visible()
+        .map_err(|e| format!("读取悬浮助手窗口状态失败: {e}"))?;
     if visible {
-        let _ = win.hide();
+        win.hide().map_err(|e| format!("隐藏悬浮助手失败: {e}"))?;
         Ok(false)
     } else {
         let _ = win.center();
-        let _ = win.show();
-        let _ = win.set_focus();
+        win.show().map_err(|e| format!("显示悬浮助手失败: {e}"))?;
+        win.set_focus()
+            .map_err(|e| format!("聚焦悬浮助手失败: {e}"))?;
         let _ = app.emit("quick-capture-opened", json!({}));
         Ok(true)
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需要 Windows 桌面、WebView2 和已构建的前端"]
+fn quick_capture_window_smoke() {
+    let mut context = tauri::generate_context!();
+    context
+        .config_mut()
+        .identifier
+        .push_str(".quick-capture-test");
+    context.config_mut().app.windows.clear();
+    let app = tauri::Builder::default()
+        .any_thread()
+        .build(context)
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_return(move |app, event| {
+        if !matches!(event, tauri::RunEvent::Ready) {
+            return;
+        }
+        let app = app.clone();
+        let tx = tx.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = async {
+                for expected in [true, false, true] {
+                    let shown = commands::system::toggle_quick_capture(app.clone()).await?;
+                    let win = app
+                        .get_webview_window("quick-capture")
+                        .ok_or("窗口未创建")?;
+                    if shown != expected || win.is_visible().map_err(|e| e.to_string())? != expected
+                    {
+                        return Err("悬浮助手可见性错误".to_string());
+                    }
+                    // WebView2 显示窗口后才会异步完成首次导航。
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let url = win.url().map_err(|e| e.to_string())?;
+                        if url.query() == Some("window=quick-capture") {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!("悬浮助手页面路由错误: {url}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            tx.send(result).unwrap();
+            app.exit(0);
+        });
+    });
+    rx.recv().unwrap().unwrap();
 }
 
 pub(crate) fn hide_quick_capture_window(app: &AppHandle) -> Result<(), String> {
@@ -197,7 +276,7 @@ pub(crate) fn apply_quick_capture_shortcut(
     manager
         .on_shortcut(shortcut, |app_handle, _shortcut, event| {
             if event.state() == ShortcutState::Pressed {
-                let _ = toggle_quick_capture_window(app_handle);
+                request_quick_capture(app_handle);
             }
         })
         .map_err(|e| format!("注册全局快捷键失败（可能与其他应用冲突）: {e}"))?;
@@ -229,7 +308,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quick-capture" => {
-                let _ = toggle_quick_capture_window(app);
+                request_quick_capture(app);
             }
             "show" => {
                 if let Some(window) = app.get_webview_window("main") {

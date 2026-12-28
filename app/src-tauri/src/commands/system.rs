@@ -791,8 +791,8 @@ pub fn save_quick_capture_config(
 }
 
 #[tauri::command]
-pub fn toggle_quick_capture(app: AppHandle) -> Result<bool, String> {
-    crate::toggle_quick_capture_window(&app)
+pub async fn toggle_quick_capture(app: AppHandle) -> Result<bool, String> {
+    crate::toggle_quick_capture_window(app).await
 }
 
 #[tauri::command]

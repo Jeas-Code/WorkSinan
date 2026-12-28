@@ -616,6 +616,10 @@ export const api = {
 
   configureGoalObjective: (id: string, rule: ObjectiveRule) =>
     invoke<string>("configure_goal_objective", { id, rule }),
+  updateGoalObjective: (id: string, objectiveId: string, rule: ObjectiveRule) =>
+    invoke<void>("update_goal_objective", { id, objectiveId, rule }),
+  deleteGoalObjective: (id: string, objectiveId: string) =>
+    invoke<void>("delete_goal_objective", { id, objectiveId }),
   resolveGoalDecision: (id: string, decisionId: string, answer: string) =>
     invoke<void>("resolve_goal_decision", { id, decisionId, answer }),
   listGoals: (groupId?: string | null) =>

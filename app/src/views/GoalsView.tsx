@@ -1,4 +1,5 @@
 import NewGoalModal, { BudgetEstimate } from "./goals/NewGoalModal";
+import { summarizeGoalStats } from "./goals/goalStats";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
@@ -351,32 +352,7 @@ export default function GoalsView({
     });
   }, [goals, statusFilter, keyword, groupMap, employeeMap]);
 
-  const stats = useMemo(() => {
-    const visible = goals.filter((g) => g.status !== "archived");
-    const active = visible.filter((g) => g.status === "active");
-    const paused = visible.filter((g) => g.status === "paused").length;
-    const completed = visible.filter((g) => g.status === "completed").length;
-    const awaitingApproval = visible.filter(
-      (g) => g.status !== "completed" && g.planningPhase === "awaiting_approval",
-    ).length;
-    const turnsUsed = active.reduce((acc, g) => acc + g.turnsUsedToday, 0);
-    const tokensUsed = active.reduce((acc, g) => acc + (g.tokensUsedToday ?? 0), 0);
-    const nextHeartbeat =
-      active
-        .map((g) => g.nextHeartbeatAt)
-        .filter((v): v is string => Boolean(v))
-        .sort()[0] ?? null;
-    return {
-      total: visible.length,
-      activeCount: active.length,
-      paused,
-      completed,
-      awaitingApproval,
-      turnsUsed,
-      tokensUsed,
-      nextHeartbeat,
-    };
-  }, [goals]);
+  const stats = useMemo(() => summarizeGoalStats(goals), [goals]);
 
   const toggleExpandBoard = (goalId: string) => {
     setExpandedIds((prev) => {
@@ -811,14 +787,51 @@ export default function GoalsView({
             </p>
           </div>
           <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-4 py-3">
-            <p className="text-[11px] font-medium text-slate-500">今日自主协作与 Token</p>
-            <p className="mt-1 text-xl font-bold text-slate-800">
-              {stats.turnsUsed}
-              <span className="text-xs font-normal text-slate-400"> 轮</span>
-            </p>
-            <p className="mt-0.5 text-[10px] text-slate-400">
-              今日累计 Token：{formatTokens(stats.tokensUsed)}
-            </p>
+            {stats.budgetedCount > 0 ? (
+              <>
+                <p className="text-[11px] font-medium text-slate-500">进行中全程预算</p>
+                <div className="mt-1 flex flex-wrap items-baseline gap-2">
+                  <p className="text-xl font-bold tabular-nums text-slate-800">
+                    {formatTokens(stats.totalUsedTokens)}
+                    <span className="text-xs font-normal text-slate-400">
+                      {" "}/ {formatTokens(stats.totalBudgetTokens)}
+                    </span>
+                  </p>
+                  {stats.overBudgetCount > 0 ? (
+                    <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-700">
+                      {stats.overBudgetCount} 超预算
+                    </span>
+                  ) : stats.totalBudgetRatio != null ? (
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        stats.totalBudgetRatio >= 80
+                          ? "bg-amber-100 text-amber-700"
+                          : "bg-indigo-100 text-indigo-700"
+                      }`}
+                    >
+                      {stats.totalBudgetRatio}%
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-[10px] text-slate-400">
+                  累计协作 {stats.totalTurnsUsed} 轮
+                  {stats.legacyCount > 0
+                    ? ` · 旧目标今日 ${stats.dailyTurnsUsed} 轮 / ${formatTokens(stats.dailyTokensUsed)}`
+                    : " · 跨日累计"}
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-[11px] font-medium text-slate-500">今日自主协作与 Token</p>
+                <p className="mt-1 text-xl font-bold text-slate-800">
+                  {stats.dailyTurnsUsed}
+                  <span className="text-xs font-normal text-slate-400"> 轮</span>
+                </p>
+                <p className="mt-0.5 text-[10px] text-slate-400">
+                  今日累计 Token：{formatTokens(stats.dailyTokensUsed)}
+                </p>
+              </>
+            )}
           </div>
           <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-4 py-3">
             <p className="text-[11px] font-medium text-slate-500">下次自动站会</p>

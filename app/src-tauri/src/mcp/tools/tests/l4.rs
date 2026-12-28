@@ -502,3 +502,62 @@ fn l4_reschedule_only_untouched_steps_and_keep_approval() {
         "原始标准"
     );
 }
+
+#[test]
+fn l4_objective_update_and_delete_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, g, oid) = fixture(tmp.path(), "delivery");
+    let c = state.db.lock().unwrap();
+    let (_, orig) = evidence::rules(&c, &g.id).unwrap().pop().unwrap();
+
+    // Executing goal rejects both update and delete.
+    assert!(evidence::update(&c, &g.id, &oid, &orig).is_err());
+    assert!(evidence::remove(&c, &g.id, &oid).is_err());
+
+    // Return to awaiting_approval: update & delete work when no evidence exists, and shift draft_version.
+    db::update_goal_planning_phase(&c, &g.id, "awaiting_approval").unwrap();
+    let fresh_goal = db::get_goal(&c, &g.id).unwrap().unwrap();
+    let v1 = policy::draft_version(&c, &fresh_goal).unwrap();
+    let mut edited = orig.clone();
+    edited.title = "更新后的交付口径".into();
+    edited.filename = "report_v2.md".into();
+    evidence::update(&c, &g.id, &oid, &edited).unwrap();
+    let v2 = policy::draft_version(&c, &fresh_goal).unwrap();
+    assert_ne!(v1, v2);
+    assert_eq!(
+        evidence::rules(&c, &g.id).unwrap()[0].1.filename,
+        "report_v2.md"
+    );
+
+    // Add a second objective and confirm duplicate filename is rejected on update, then delete it cleanly.
+    let mut second = edited.clone();
+    second.title = "补充交付".into();
+    second.filename = "appendix.md".into();
+    let oid2 = evidence::configure(&c, &g.id, &second).unwrap();
+    second.filename = "report_v2.md".into();
+    assert!(evidence::update(&c, &g.id, &oid2, &second).is_err());
+    evidence::remove(&c, &g.id, &oid2).unwrap();
+    assert_eq!(evidence::rules(&c, &g.id).unwrap().len(), 1);
+
+    // Approve, submit evidence, return to awaiting_approval: delete is blocked and identity fields are locked.
+    policy::approve(&c, &fresh_goal).unwrap();
+    db::update_goal_planning_phase(&c, &g.id, "executing").unwrap();
+    let active_goal = db::get_goal(&c, &g.id).unwrap().unwrap();
+    assert_eq!(planner::reconcile(&c, &active_goal).unwrap(), 1);
+    let t = db::all_goal_tasks(&c, &g.id).unwrap().pop().unwrap();
+    save(&c, tmp.path(), &t, "report_v2.md", "已交付内容");
+    evidence::submit(&c, tmp.path(), &request(&t, &oid, "ev-1"), false).unwrap();
+
+    db::update_goal_planning_phase(&c, &g.id, "awaiting_approval").unwrap();
+    assert!(evidence::remove(&c, &g.id, &oid).is_err());
+    let mut bad_edit = edited.clone();
+    bad_edit.filename = "renamed.md".into();
+    assert!(evidence::update(&c, &g.id, &oid, &bad_edit).is_err());
+    let mut safe_edit = edited.clone();
+    safe_edit.title = "补充口径说明".into();
+    evidence::update(&c, &g.id, &oid, &safe_edit).unwrap();
+    assert_eq!(
+        evidence::rules(&c, &g.id).unwrap()[0].1.title,
+        "补充口径说明"
+    );
+}

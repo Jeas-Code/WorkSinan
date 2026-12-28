@@ -783,6 +783,8 @@ pub fn run() {
             commands::chat::save_chat_to_knowledge,
             commands::chat::save_chat_to_project_memory,
             commands::goals::configure_goal_objective,
+            commands::goals::update_goal_objective,
+            commands::goals::delete_goal_objective,
             commands::goals::resolve_goal_decision,
             commands::goals::list_goals,
             commands::goals::get_goal_board_detail,

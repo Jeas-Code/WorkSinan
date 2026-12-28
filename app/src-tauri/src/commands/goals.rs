@@ -810,6 +810,37 @@ pub fn configure_goal_objective(
 }
 
 #[tauri::command]
+pub fn update_goal_objective(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    objective_id: String,
+    rule: crate::goal_engine::evidence::Rule,
+) -> Result<(), String> {
+    {
+        let c = state.db.lock().map_err(|_| "数据库不可用")?;
+        crate::goal_engine::evidence::update(&c, &id, &objective_id, &rule)?;
+    }
+    let _ = app.emit("goals-changed", json!({"goalId":id}));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_goal_objective(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    objective_id: String,
+) -> Result<(), String> {
+    {
+        let c = state.db.lock().map_err(|_| "数据库不可用")?;
+        crate::goal_engine::evidence::remove(&c, &id, &objective_id)?;
+    }
+    let _ = app.emit("goals-changed", json!({"goalId":id}));
+    Ok(())
+}
+
+#[tauri::command]
 pub fn resolve_goal_decision(
     app: AppHandle,
     state: State<'_, AppState>,

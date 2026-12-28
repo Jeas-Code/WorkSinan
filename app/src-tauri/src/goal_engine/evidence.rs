@@ -17,11 +17,12 @@ pub struct Rule {
     pub unit: Option<String>,
 }
 
-pub fn configure(c: &Connection, gid: &str, s: &Rule) -> Result<String, String> {
-    let g = policy::active(c, gid)?;
-    if !matches!(g.planning_phase.as_str(), "planning" | "awaiting_approval") {
-        return Err("请先退回计划，再修改验收约定".into());
-    }
+fn validate_rule(
+    c: &Connection,
+    gid: &str,
+    s: &Rule,
+    exclude_id: Option<&str>,
+) -> Result<(), String> {
     if !db::get_goal_milestone(c, &s.milestone_id)?.is_some_and(|m| m.goal_id == gid) {
         return Err("请选择本目标的里程碑".into());
     }
@@ -48,7 +49,10 @@ pub fn configure(c: &Connection, gid: &str, s: &Rule) -> Result<String, String> 
     {
         return Err("指标需要目标下限、单位和观察截止日".into());
     }
-    for (_, prior) in rules(c, gid)? {
+    for (id, prior) in rules(c, gid)? {
+        if exclude_id.is_some_and(|skip| skip == id) {
+            continue;
+        }
         if prior.milestone_id == s.milestone_id
             && (prior.filename == s.filename
                 || (prior.kind == "operation") != (s.kind == "operation"))
@@ -56,6 +60,34 @@ pub fn configure(c: &Connection, gid: &str, s: &Rule) -> Result<String, String> 
             return Err("同阶段文件名须唯一，每日运营请使用单独阶段".into());
         }
     }
+    Ok(())
+}
+
+fn has_objective_records(c: &Connection, oid: &str) -> Result<bool, String> {
+    let has_evidence: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_evidence WHERE objective_id=?1)",
+            [oid],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if has_evidence {
+        return Ok(true);
+    }
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_periods WHERE objective_id=?1)",
+        [oid],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
+pub fn configure(c: &Connection, gid: &str, s: &Rule) -> Result<String, String> {
+    let g = policy::active(c, gid)?;
+    if !matches!(g.planning_phase.as_str(), "planning" | "awaiting_approval") {
+        return Err("请先退回计划，再修改验收约定".into());
+    }
+    validate_rule(c, gid, s, None)?;
     let id = uuid::Uuid::new_v4().to_string();
     c.execute(
         "INSERT INTO goal_objectives VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -72,6 +104,62 @@ pub fn configure(c: &Connection, gid: &str, s: &Rule) -> Result<String, String> 
     )
     .map_err(sql)?;
     Ok(id)
+}
+
+pub fn update(c: &Connection, gid: &str, oid: &str, s: &Rule) -> Result<(), String> {
+    let g = policy::active(c, gid)?;
+    if !matches!(g.planning_phase.as_str(), "planning" | "awaiting_approval") {
+        return Err("请先退回计划，再修改验收约定".into());
+    }
+    let (_, existing) = rules(c, gid)?
+        .into_iter()
+        .find(|(id, _)| id == oid)
+        .ok_or("验收项不存在")?;
+    if has_objective_records(c, oid)?
+        && (existing.kind != s.kind
+            || existing.milestone_id != s.milestone_id
+            || existing.filename != s.filename)
+    {
+        return Err("该验收项已有提交证据或运营记录，不可变更类型、关联阶段或文件名".into());
+    }
+    validate_rule(c, gid, s, Some(oid))?;
+    let affected = c
+        .execute(
+            "UPDATE goal_objectives SET kind=?1, title=?2, rule=?3, start_day=?4, end_day=?5 WHERE id=?6 AND goal_id=?7",
+            params![
+                s.kind,
+                s.title,
+                json!(s).to_string(),
+                s.start_day.to_string(),
+                s.end_day.map(|d| d.to_string()),
+                oid,
+                gid
+            ],
+        )
+        .map_err(sql)?;
+    if affected != 1 {
+        return Err("验收项不存在".into());
+    }
+    Ok(())
+}
+
+pub fn remove(c: &Connection, gid: &str, oid: &str) -> Result<(), String> {
+    let g = policy::active(c, gid)?;
+    if !matches!(g.planning_phase.as_str(), "planning" | "awaiting_approval") {
+        return Err("请先退回计划，再修改验收约定".into());
+    }
+    if !rules(c, gid)?.iter().any(|(id, _)| id == oid) {
+        return Err("验收项不存在".into());
+    }
+    if has_objective_records(c, oid)? {
+        return Err("该验收项已有提交证据或运营记录，无法直接删除".into());
+    }
+    c.execute(
+        "DELETE FROM goal_objectives WHERE id=?1 AND goal_id=?2",
+        params![oid, gid],
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 pub fn rules(c: &Connection, gid: &str) -> Result<Vec<(String, Rule)>, String> {

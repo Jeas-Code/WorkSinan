@@ -38,5 +38,23 @@ describe("目标审批与证据参数", () => {
     expect(invoke).toHaveBeenLastCalledWith("resolve_goal_decision", {
       id: "g", decisionId: "q", answer: "继续",
     });
+    const rule = {
+      milestoneId: "m1",
+      kind: "delivery" as const,
+      title: "方案文档",
+      filename: "plan.md",
+      startDay: "2026-12-27",
+      endDay: null,
+      target: null,
+      unit: null,
+    };
+    await api.updateGoalObjective("g", "o1", rule);
+    expect(invoke).toHaveBeenLastCalledWith("update_goal_objective", {
+      id: "g", objectiveId: "o1", rule,
+    });
+    await api.deleteGoalObjective("g", "o1");
+    expect(invoke).toHaveBeenLastCalledWith("delete_goal_objective", {
+      id: "g", objectiveId: "o1",
+    });
   });
 });

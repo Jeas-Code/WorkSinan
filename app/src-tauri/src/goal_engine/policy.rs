@@ -28,6 +28,12 @@ pub fn approve(c: &Connection, g: &Goal) -> Result<i64, String> {
     if ms.is_empty() || ms.iter().any(|m| m.acceptance_criteria.trim().is_empty()) {
         return Err("请先列出里程碑及逐项验收标准".into());
     }
+    if let Some(limit) = g.total_token_budget {
+        if g.total_tokens_used >= limit {
+            return Err("总预算不高于已用量，请先调整预算".into());
+        }
+        super::recommend::validate_team(c, g, &ms, true)?;
+    }
     let version = revision(c, &g.id)? + 1;
     let scope = members(c, g)?;
     for m in &ms {
@@ -67,7 +73,7 @@ pub fn admission(c: &Connection, t: &Task) -> Result<(), String> {
         return Err("目标尚未获批执行或正在终验".into());
     }
     if db::is_goal_token_budget_exceeded(&g, &db::today_date_string()) {
-        return Err("今日目标额度已用尽".into());
+        return Err(g.budget_notice().into());
     }
     if let Some(mid) = &t.milestone_id {
         let ms = db::get_goal_milestone(c, mid)?.ok_or("阶段不存在")?;
@@ -162,6 +168,7 @@ pub fn draft_version(c: &Connection, g: &Goal) -> Result<String, String> {
         g.work_dir,
         g.daily_turn_budget,
         g.daily_token_budget,
+        g.total_token_budget,
         g.max_hops,
         g.schedule_kind,
         g.schedule_value,

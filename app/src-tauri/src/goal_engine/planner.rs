@@ -31,12 +31,7 @@ fn choose(
     let chars: Vec<char> = text.chars().collect();
     let pairs: HashSet<String> = chars.windows(2).map(|x| x.iter().collect()).collect();
     for e in db::list_employees(c, true)? {
-        if !members.contains(&e.id)
-            || exclude.contains(&e.id)
-            || e.profile.pending == Some(true)
-            || e.permission_level == "readonly"
-            || (e.runtime_mode != "cloud_llm" && e.tool_key.is_none())
-        {
+        if !members.contains(&e.id) || exclude.contains(&e.id) || !recommend::eligible(&e) {
             continue;
         }
         let skills = e
@@ -68,6 +63,23 @@ pub fn snapshot(c: &Connection, gid: &str, reason: &str) -> Result<(), String> {
         params![gid,reason,json!(ms).to_string(),db::now_string()]).map_err(sql)?;
     Ok(())
 }
+/// A budget change can send a partially completed plan back through approval.
+pub fn resume_approved(c: &Connection, id: &str, stages: &[GoalMilestone]) -> Result<(), String> {
+    if stages.iter().all(|m| m.status == "completed") {
+        return db::update_goal_planning_phase(c, id, "verifying");
+    }
+    db::update_goal_planning_phase(c, id, "executing")?;
+    if !stages
+        .iter()
+        .any(|m| matches!(m.status.as_str(), "in_progress" | "verifying" | "blocked"))
+    {
+        if let Some(next) = stages.iter().find(|m| m.status == "pending") {
+            db::update_goal_milestone_status(c, &next.id, "in_progress", None)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn staff(
     c: &Connection,
     g: &Goal,
@@ -75,29 +87,84 @@ pub fn staff(
 ) -> Result<(), String> {
     let members = policy::members(c, g)?;
     for m in inputs {
+        // Omitted fields keep the approved assignment on a status-only edit.
+        // An empty selection explicitly requests automatic matching or clearing.
+        let clear_reviewer = m.reviewer_employee_id.as_deref() == Some("");
+        if g.total_token_budget.is_some() {
+            if let Some(id) = &m.id {
+                if let Some(prev) = db::get_goal_milestone(c, id)? {
+                    if prev.goal_id != g.id {
+                        return Err("里程碑归属错误".into());
+                    }
+                    m.owner_employee_id = m.owner_employee_id.take().or(prev.owner_employee_id);
+                    m.reviewer_employee_id =
+                        m.reviewer_employee_id.take().or(prev.reviewer_employee_id);
+                    m.require_review.get_or_insert(prev.require_review);
+                }
+            }
+            m.owner_employee_id = m
+                .owner_employee_id
+                .take()
+                .filter(|id| !id.trim().is_empty());
+            m.reviewer_employee_id = m
+                .reviewer_employee_id
+                .take()
+                .filter(|id| !id.trim().is_empty());
+        }
         if m.owner_employee_id
             .as_ref()
             .is_some_and(|id| !members.contains(id))
         {
             return Err("阶段负责人不属于可用团队".into());
         }
+        if m.require_review.is_none() {
+            m.require_review = Some(true)
+        }
+        let auto_review = g.total_token_budget.is_some()
+            && m.require_review == Some(true)
+            && m.reviewer_employee_id.is_none();
+        let reviewers: Vec<_> = if auto_review {
+            db::list_employees(c, true)?
+                .into_iter()
+                .filter(|e| members.contains(&e.id) && recommend::reviewer(e))
+                .map(|e| e.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if m.owner_employee_id.is_none() {
+            let mut exclude: Vec<_> = m.reviewer_employee_id.iter().cloned().collect();
+            if reviewers.len() == 1 {
+                exclude.push(reviewers[0].clone());
+            }
             m.owner_employee_id = choose(
                 c,
                 g,
                 &format!("{} {} {}", m.title, m.description, m.acceptance_criteria),
-                &[],
+                &exclude,
             )?
-            .map(|e| e.id)
+            .map(|e| e.id);
+            if m.owner_employee_id.is_none() && reviewers.len() == 1 {
+                m.owner_employee_id = choose(c, g, &m.title, &[])?.map(|e| e.id);
+            }
+            if g.total_token_budget.is_some() && m.owner_employee_id.is_none() {
+                return Err("没有可用的阶段负责人".into());
+            }
         }
-        if m.require_review.is_none() {
-            m.require_review = Some(true)
+        if auto_review {
+            m.reviewer_employee_id = reviewers
+                .into_iter()
+                .find(|id| Some(id) != m.owner_employee_id.as_ref());
         }
         if m.reviewer_employee_id.is_some()
             && (m.owner_employee_id == m.reviewer_employee_id
                 || !members.contains(m.reviewer_employee_id.as_ref().unwrap()))
         {
             return Err("独立复核岗位与负责人冲突或不在组内".into());
+        }
+        if clear_reviewer && m.reviewer_employee_id.is_none() {
+            // db::upsert_goal_milestones distinguishes clearing from omission.
+            m.reviewer_employee_id = Some(String::new());
         }
     }
     Ok(())

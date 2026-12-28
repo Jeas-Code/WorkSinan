@@ -38,6 +38,13 @@ pub struct Goal {
     /// 每日 Token 预算上限（0 表示不限制）
     #[serde(default)]
     pub daily_token_budget: i64,
+    /// 新目标以全程预算为准，历史目标保留原日限额。
+    #[serde(default)]
+    pub total_token_budget: Option<i64>,
+    #[serde(default)]
+    pub total_tokens_used: i64,
+    #[serde(default)]
+    pub total_turns_used: i64,
     /// 今日已消耗 Token 数
     #[serde(default)]
     pub tokens_used_today: i64,
@@ -102,6 +109,8 @@ pub struct GoalInput {
     pub planning_phase: Option<String>,
     #[serde(default)]
     pub daily_token_budget: Option<i64>,
+    #[serde(default)]
+    pub total_token_budget: Option<i64>,
     #[serde(default)]
     pub stall_timeout_minutes: Option<i64>,
 }
@@ -180,7 +189,9 @@ pub struct GoalEvent {
     pub handled_at: Option<String>,
 }
 
-const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(planning_phase,'executing'), COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), last_event_wakeup_at, COALESCE(stall_timeout_minutes,30), last_stall_alert_at, final_report_path";
+const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(planning_phase,'executing'), COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), last_event_wakeup_at, COALESCE(stall_timeout_minutes,30), last_stall_alert_at, final_report_path, total_token_budget,
+    (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=goals.id AND kind='token'),
+    (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=goals.id AND kind='turn')";
 
 const MILESTONE_COLUMNS: &str = "id, goal_id, seq, title, COALESCE(description,''), COALESCE(acceptance_criteria,''), verify_cmd, status, blocked_reason, completed_at, COALESCE(created_at,''), COALESCE(updated_at,''), owner_employee_id, reviewer_employee_id, COALESCE(require_review,0), review_task_id, COALESCE(baseline_artifacts,'[]')";
 
@@ -215,6 +226,9 @@ fn goal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         stall_timeout_minutes: row.get(23)?,
         last_stall_alert_at: row.get(24)?,
         final_report_path: row.get(25)?,
+        total_token_budget: row.get(26)?,
+        total_tokens_used: row.get(27)?,
+        total_turns_used: row.get(28)?,
     })
 }
 
@@ -400,7 +414,11 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
         schedule_kind,
         schedule_value,
         max_hops: input.max_hops.unwrap_or(3).clamp(1, 8),
-        daily_turn_budget: input.daily_turn_budget.unwrap_or(8).clamp(1, 50),
+        daily_turn_budget: if input.total_token_budget.is_some() {
+            0
+        } else {
+            input.daily_turn_budget.unwrap_or(8).clamp(1, 50)
+        },
         turns_used_today: 0,
         turns_date: today_date_string(),
         current_state: input
@@ -414,7 +432,14 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
         created_at: now.clone(),
         updated_at: now,
         planning_phase,
-        daily_token_budget: input.daily_token_budget.unwrap_or(0).max(0),
+        daily_token_budget: if input.total_token_budget.is_some() {
+            0
+        } else {
+            input.daily_token_budget.unwrap_or(0).max(0)
+        },
+        total_token_budget: input.total_token_budget,
+        total_tokens_used: 0,
+        total_turns_used: 0,
         tokens_used_today: 0,
         last_event_wakeup_at: None,
         stall_timeout_minutes: input.stall_timeout_minutes.unwrap_or(30).clamp(0, 1440),
@@ -423,8 +448,8 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
     };
 
     conn.execute(
-        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at, stall_timeout_minutes, last_stall_alert_at, final_report_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at, stall_timeout_minutes, last_stall_alert_at, final_report_path, total_token_budget)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             goal.id,
             goal.title,
@@ -452,6 +477,7 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
             goal.stall_timeout_minutes,
             goal.last_stall_alert_at,
             goal.final_report_path,
+            goal.total_token_budget,
         ],
     )
     .map_err(|e| format!("创建长期目标失败: {e}"))?;
@@ -505,14 +531,21 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
     };
 
     let max_hops = input.max_hops.unwrap_or(existing.max_hops).clamp(1, 8);
-    let daily_turn_budget = input
-        .daily_turn_budget
-        .unwrap_or(existing.daily_turn_budget)
-        .clamp(1, 50);
-    let daily_token_budget = input
-        .daily_token_budget
-        .unwrap_or(existing.daily_token_budget)
-        .max(0);
+    let total_token_budget = input.total_token_budget.or(existing.total_token_budget);
+    let (daily_turn_budget, daily_token_budget) = if total_token_budget.is_some() {
+        (0, 0)
+    } else {
+        (
+            input
+                .daily_turn_budget
+                .unwrap_or(existing.daily_turn_budget)
+                .clamp(1, 50),
+            input
+                .daily_token_budget
+                .unwrap_or(existing.daily_token_budget)
+                .max(0),
+        )
+    };
     let stall_timeout_minutes = input
         .stall_timeout_minutes
         .unwrap_or(existing.stall_timeout_minutes)
@@ -532,7 +565,7 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
     let now = now_string();
 
     conn.execute(
-        "UPDATE goals SET title=?1, description=?2, success_criteria=?3, status=?4, group_id=?5, owner_employee_id=?6, work_dir=?7, schedule_kind=?8, schedule_value=?9, max_hops=?10, daily_turn_budget=?11, current_state=?12, next_heartbeat_at=?13, updated_at=?14, planning_phase=?15, daily_token_budget=?16, stall_timeout_minutes=?17 WHERE id=?18",
+        "UPDATE goals SET title=?1, description=?2, success_criteria=?3, status=?4, group_id=?5, owner_employee_id=?6, work_dir=?7, schedule_kind=?8, schedule_value=?9, max_hops=?10, daily_turn_budget=?11, current_state=?12, next_heartbeat_at=?13, updated_at=?14, planning_phase=?15, daily_token_budget=?16, stall_timeout_minutes=?17, total_token_budget=?18 WHERE id=?19",
         params![
             title,
             input.description.trim(),
@@ -551,6 +584,7 @@ pub fn update_goal(conn: &Connection, id: &str, input: &GoalInput) -> Result<Goa
             planning_phase,
             daily_token_budget,
             stall_timeout_minutes,
+            total_token_budget,
             id,
         ],
     )
@@ -645,50 +679,38 @@ pub fn update_goal_planning_phase(
     Ok(())
 }
 
-/// 消耗 1 次当日自主协作预算；若今日预算已满则返回 `Ok(false)`。
+/// Keep daily telemetry for both policies. Only legacy goals have a daily turn cap.
 pub fn consume_goal_turn_budget(conn: &Connection, id: &str, today: &str) -> Result<bool, String> {
     conn.execute("UPDATE goals SET turns_used_today=CASE WHEN turns_date=?1 THEN turns_used_today+1 ELSE 1 END,
-        tokens_used_today=CASE WHEN turns_date=?1 THEN tokens_used_today ELSE 0 END,turns_date=?1
-        WHERE id=?2 AND status='active' AND (turns_date<>?1 OR turns_used_today<daily_turn_budget)",params![today,id])
-        .map(|changed|changed==1).map_err(|e|e.to_string())
+        tokens_used_today=CASE WHEN turns_date=?1 THEN tokens_used_today ELSE 0 END,turns_date=?1,updated_at=?3
+        WHERE id=?2 AND status='active' AND CASE WHEN total_token_budget IS NOT NULL THEN
+        (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=?2 AND kind='token') < total_token_budget
+        ELSE turns_date<>?1 OR (turns_used_today<daily_turn_budget AND (daily_token_budget=0 OR tokens_used_today<daily_token_budget)) END",
+        params![today,id,now_string()]).map(|changed|changed==1).map_err(|e|e.to_string())
 }
 
-/// 累计当日 Token 消耗；返回更新后的今日总消耗，若 `daily_token_budget > 0` 且超限则一并告知。
+/// Record the full metered amount, even when an in-flight call crosses the threshold.
 pub fn consume_goal_token_budget(
     conn: &Connection,
     id: &str,
     tokens_delta: i64,
     today: &str,
 ) -> Result<(i64, bool), String> {
-    let row: Option<(i64, i64, String)> = conn
-        .query_row(
-            "SELECT COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), COALESCE(turns_date,'') FROM goals WHERE id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((budget, used, date)) = row else {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let n=tx.execute("UPDATE goals SET tokens_used_today=CASE WHEN turns_date=?1 THEN tokens_used_today ELSE 0 END+?2,
+        turns_used_today=CASE WHEN turns_date=?1 THEN turns_used_today ELSE 0 END,turns_date=?1,updated_at=?3 WHERE id=?4",
+        params![today,tokens_delta.max(0),now_string(),id]).map_err(|e|e.to_string())?;
+    if n == 0 {
         return Ok((0, false));
-    };
-    let same_day = date == today;
-    let base = if same_day { used } else { 0 };
-    let next_used = base.saturating_add(tokens_delta.max(0));
-    if same_day {
-        conn.execute(
-            "UPDATE goals SET tokens_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
-            params![next_used, today, now_string(), id],
-        )
-        .map_err(|e| format!("更新目标 Token 消耗失败: {e}"))?;
-    } else {
-        conn.execute(
-            "UPDATE goals SET turns_used_today=0, tokens_used_today=?1, turns_date=?2, updated_at=?3 WHERE id=?4",
-            params![next_used, today, now_string(), id],
-        )
-        .map_err(|e| format!("重置并更新目标 Token 消耗失败: {e}"))?;
     }
-    let exceeded = budget > 0 && next_used >= budget;
-    Ok((next_used, exceeded))
+    let result=tx.query_row("SELECT CASE WHEN total_token_budget IS NULL THEN tokens_used_today ELSE
+        (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=?1 AND kind='token') END,
+        COALESCE(total_token_budget,daily_token_budget) FROM goals WHERE id=?1",[id],|r|{
+            let used:i64=r.get(0)?; let limit:i64=r.get(1)?;
+            Ok((used,limit>0 && used>=limit))
+        }).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 // -------------------------------------------------------------------- goal_milestones
@@ -977,8 +999,14 @@ pub fn list_unhandled_goal_events(
     let cap = limit.clamp(1, 200);
     match goal_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(gid) => {
+            // Routine handoffs can be deferred while local work runs. Keep urgent
+            // events visible even when deferred entries fill the first page.
             let sql = format!(
-                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 AND handled = 0 AND (lease_until IS NULL OR lease_until<=datetime('now','localtime')) ORDER BY created_at ASC LIMIT ?2"
+                "SELECT {EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 AND handled = 0
+                 AND (lease_until IS NULL OR lease_until<=datetime('now','localtime'))
+                 ORDER BY CASE WHEN (SELECT total_token_budget FROM goals WHERE id=?1) IS NOT NULL
+                    AND event_type IN ('milestone_verified','task_done','milestone_review_requested')
+                    THEN 1 ELSE 0 END, created_at ASC, rowid ASC LIMIT ?2"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
@@ -1066,8 +1094,48 @@ pub fn list_goals_with_pending_events(conn: &Connection) -> Result<Vec<Goal>, St
     Ok(goals)
 }
 
-/// 判断长期目标当日 Token 预算是否已耗尽（daily_token_budget == 0 表示不限制）
+impl Goal {
+    pub fn turn_limit_reached(&self, today: &str) -> bool {
+        self.total_token_budget.is_none()
+            && self.turns_date == today
+            && self.turns_used_today >= self.daily_turn_budget
+    }
+    pub fn budget_notice(&self) -> &'static str {
+        if self.total_token_budget.is_some() {
+            "目标总预算已用完，请调整总预算并重新审批后继续"
+        } else {
+            "今日目标 Token 预算已用完，次日自动恢复"
+        }
+    }
+    pub fn budget_summary(&self) -> String {
+        if let Some(limit) = self.total_token_budget {
+            format!(
+                "累计协作 {} 轮，已用 {} / {} Token，剩余 {}",
+                self.total_turns_used,
+                self.total_tokens_used,
+                limit,
+                (limit - self.total_tokens_used).max(0)
+            )
+        } else {
+            format!(
+                "今日协作 {} / {} 轮，已用 {} Token，日预算 {}",
+                self.turns_used_today,
+                self.daily_turn_budget,
+                self.tokens_used_today,
+                if self.daily_token_budget > 0 {
+                    self.daily_token_budget.to_string()
+                } else {
+                    "不限".into()
+                }
+            )
+        }
+    }
+}
+
 pub fn is_goal_token_budget_exceeded(goal: &Goal, today: &str) -> bool {
+    if let Some(limit) = goal.total_token_budget {
+        return goal.total_tokens_used >= limit;
+    }
     goal.daily_token_budget > 0
         && goal.turns_date == today
         && goal.tokens_used_today >= goal.daily_token_budget
@@ -1250,6 +1318,7 @@ mod tests {
                 current_state: Some("阶段一：准备建表".to_string()),
                 planning_phase: Some("planning".to_string()),
                 daily_token_budget: Some(50_000),
+                total_token_budget: None,
                 stall_timeout_minutes: None,
             },
         )
@@ -1329,6 +1398,7 @@ mod tests {
                 current_state: None,
                 planning_phase: Some("executing".to_string()),
                 daily_token_budget: None,
+                total_token_budget: None,
                 stall_timeout_minutes: None,
             },
         )

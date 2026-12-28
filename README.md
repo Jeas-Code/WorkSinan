@@ -53,13 +53,19 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 
 ### 长期目标与跨岗位协作
 
-1. 在「长期目标」创建目标，选定群组、负责人、预算和巡检周期。新目标先规划。负责人可提交里程碑，补齐逐项验收标准后由用户批准。批准按钮会再次展示工作目录、命令、预算和复核要求，期间草案变化需要重新核对。
+1. 在「长期目标」或「聊天群组」新建目标。填写标题，补充数量、工作范围和验收标准，表单会生成可调整的总预算、负责人、阶段执行人和独立复核人。总览可自动匹配群组或手选，群聊只用当前群。创建时连同里程碑一起保存为待审批草案。批准前可编辑阶段和标准，批准窗口再次列出工作目录、命令、总预算、已用量和分工。期间草案变化需要重新核对。
 2. 展开目标，在「执行授权与验收」添加关联里程碑的验收项。同一阶段的文件名须唯一。成果交付填写约定文件名。业务指标填写观察期、单位及目标下限，使用期末 JSON 的分子除以分母。每日运营须与成果和指标分开设置阶段，按设备本地日期逐期建单，每个目标每次巡检最多补建 100 单。结束日留空表示持续运营，该阶段会保持开启。
 3. 审批记录保存当时的团队与阶段。巡检为获批进行中的空阶段生成工作单，优先使用指定负责人，否则按技能匹配、负荷和历史完成量选择。分配的任务接续已完成阶段的依赖，未领取任务原岗位停用时尝试改派。需要用户决定的事项可在目标详情回复。回复不能扩大授权。
 4. 要求复核的阶段由不同于执行人的启用审核岗位验收。独立审核不可用或建单失败会阻塞，不能直接放行。驳回后，在允许自动执行且未达到返工上限时重新入队。验收通过后进入下一阶段。目标只能经整体验收完成，未决冲突、缺件、旧版本、未达目标或持续运营中的事项会阻止结案。
 5. 任务归属在编辑时保留。修改要求、附件、目录、依赖或验收命令会重新进入审批。删除目标前应等在途任务结束，解除关联时停用自动执行。已有任务的阶段不能直接删除。暂停会阻止新的目标任务派发，已启动的外部操作需另行核对。
-6. 启用主动巡检后，目标任务完成、失败、进入待审或用户回复决策时可提前唤醒目标队列，不提前执行普通待办。额度不足或缺少可用员工时保留待处理事件。事件唤醒先保留 30 分钟，最后一轮回复成功保存后才确认。进度百分比和空站会不算实质进展。每日预算按本机日期重置，Token 依据工具回报结算，单次调用可能超过剩余额度。
+6. 启用主动巡检后，目标任务完成、失败、进入待审或用户回复决策时可提前唤醒目标队列，不提前执行普通待办。额度不足或缺少可用员工时保留待处理事件。事件唤醒先保留 30 分钟，最后一轮回复成功保存后才确认。进度百分比和空站会不算实质进展。新目标按全程 Token 预算累计，跨日不重置，也不设每日轮次上限。单轮接力上限为 1–8 跳，默认 3 跳。新目标只统计关联任务和目标发起的群聊接力，普通群聊不会自动扣减新目标的总预算。按工具回报结算，已包含在输入中的缓存也会计入。一次云端任务或回复可能包含多轮请求，结束后合并记账，在途用量可能超出预算。额度用尽后暂停启动新的目标任务和接力，调高总预算并重新批准即可继续，已经使用的额度保留。重新批准不会跳过正在复核或已阻塞的阶段。升级前的目标沿用原日预算和轮次上限，按本机日期重置。如需转换，从「长期目标 → 编辑目标 → 估算全程预算 → 改用建议总预算」切换，核对金额再保存。已记账的用量、原有分工和工作单保留，执行中的目标须重新审批。保存后不再切回日预算。
 7. 「长期目标」新建表单的停滞告警默认 120 分钟，启用范围为 5–1440 分钟。填 0 仅关闭告警，仍可自动派工和按日建单。里程碑的「验收中」和「已完成」由系统更新，不能在编辑器中直接指定。
+
+#### 如何估算预算与选择岗位
+
+- 本地规则读取标题、说明和验收标准，识别资料检索、多部分交付、专业判断、验证复核、跨团队协作五类工作。每命中一类加 1 分，每 250 个字符加 1 分（最多 4 分），另按识别到的最大批量增加分值（数量减一，最多 20 分，字数按千字折算）。0 分建议一个交付阶段，1 分增加前期梳理，2 分及以上再安排校核与定稿。研发类内容使用需求分析、实现和回归验证分工。
+- 单项轻量交付按执行、复核共 2 次估算。多阶段预计调用次数为 2 次协调、每阶段 3 次执行与检查、再加工作量分值。取本机最近 60 笔非零长期目标 Token 记录的中位数作为单次估值，限制在 2 万至 200 万之间。少于 3 笔时按 18 万估算。建议总预算为预计次数乘单次估值，再预留 20%，向上取整到万。可填写其他正整数或恢复建议值。估值只供规划，持续运营应按观察周期调整。工具自身的请求数、月度额度等独立限制仍生效。
+- 匹配时优先考虑主题、岗位、部门、标签、技能、简介和交付物，再参考在途负荷与历史完成量。仅使用群内启用、分工明确、非只读且已绑定执行工具或使用云端模式的员工。空成员列表沿用全员范围。优先保留独立审核岗，要求具备审查资格及验收工具权限。缺岗时可先存草案，需在批准前补齐要求复核的岗位。新目标批准后由调度器根据里程碑直接建单，审批本身不再同时触发站会和事件检查。全程预算下，已有自动工作单待执行或运行中时，常规完成和送审事件暂缓唤起额外的模型检查。失败、澄清及停滞告警等事件优先于常规交接进入待处理列表。
 
 **当前边界**　工作目录和工具的实际权限仍受本机 CLI 及云端配置影响。审批不能替代操作系统隔离。双节点调度权交接仅在本地隔离库中演练，未提供生产设备配对或远程传输服务。主机退出或关机期间本机不工作。尚未通过真实双机和 14 天验收。
 
@@ -71,8 +77,8 @@ WorkSinan（中文名「司南」）是一个基于 Tauri v2 的桌面应用。�
 | --- | --- |
 | 任务工作台 | 查看司南主动简报（含长期目标与每日站会进展）、新建待办或拉起 Playbook 流水线、指派数字员工、配置高级自治策略与项目记忆卡、关联文档与附件、回复 AI 澄清提问、查看进度与日志、审核产物 |
 | 任务看板 | 按时间、状态、AI 工具、数字员工、任务来源（工作台 / 群聊）、分类标签、工作目录与优先级多维统计任务量、执行时长、交付周期与效率排行 |
-| 长期目标 | 跨群管理计划审批、岗位分配、验收项、待决策事项、每日站会心跳排期、单轮 `@` 接力跳数与每日协作轮次预算护栏、活状态看板行内编辑及一键发起站会/直达群聊 |
-| 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、支持 AI 自主 `@` 同事多跳协同与静默巡检、在右侧栏管理本群长期目标、查看实时运行日志与关联任务卡片；非当前群收到数字员工新回复时展示微信风格红点与未读数量；用户消息支持右键复制 / 重新编辑 / 删除 |
+| 长期目标 | 跨群管理计划审批、岗位分配、验收项、待决策事项、周期站会、单轮 `@` 接力跳数、内容强度估算与累计总预算、活状态看板行内编辑及一键发起站会/直达群聊 |
+| 聊天群组 | 创建多数字员工协作群组、按顺序 `@` 多员工或 `@全体` 串行接力执行、支持 AI 自主 `@` 同事多跳协同与静默巡检、在右侧栏为本群新建目标、估算全程预算并确认岗位分工、查看实时运行日志与关联任务卡片；非当前群收到数字员工新回复时展示微信风格红点与未读数量；用户消息支持右键复制 / 重新编辑 / 删除 |
 | 数字员工 | 按主能力、部门、分工状态或权限筛选，编辑人设、岗位资料、技能 SOP、执行模式与权限，查看 MCP 白名单 |
 | 知识库 | 维护 Markdown 资料：FTS5 全文检索、标签筛选、历史版本、批量导入（含 PDF） |
 | 会议中心 | 记录会议纪要、把 `- [ ]` 待办转成任务（或自动提取）、批量导入已有纪要 |
@@ -267,7 +273,7 @@ WorkSinan/
 - 每个版本的迁移与版本号写入在同一事务中执行，失败会整体回滚到迁移前状态。
 - 迁移失败会写入 `logs/app.log` 并弹出原生错误对话框，提示可用备份文件恢复。
 
-当前 schema 版本为 **32**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）、v23 任务审查返工护栏字段（`tasks.rework_count`、`tasks.max_reworks`，默认 2、上限 5，用于审查员自动打回返工计数与超限升级人工复核）、v24 L1/L2 业务事实治理与冲突工单三表（`fact_candidates`、`canonical_facts`、`conflict_tickets`，支持 Rust 侧确定性 `source_quote` 原文核验、自动晋升与幂等冲突去重）、v25 长期目标强绑定与里程碑事件表（`tasks.goal_id`、`tasks.milestone_id`、`goals.planning_phase`、`goals.daily_token_budget`、`goals.tokens_used_today`、`goals.last_event_wakeup_at`、`goal_milestones`、`goal_events`）、v26 长期目标高质量交付闭环字段（`goal_milestones.{owner_employee_id, reviewer_employee_id, require_review, review_task_id, baseline_artifacts}`、`goals.{stall_timeout_minutes, last_stall_alert_at, final_report_path}` 及事实三表 `goal_id` 索引，支持阶段接力负责、两阶段脚本+语义验收、权威基线跨阶段冻结、停滞看门狗与最终交付报告一键汇编）。
+当前 schema 版本为 **33**：v1 基线、v2 审核/搜索/用量字段与 `queued` 状态清理、v3 文档历史版本表、v4 任务标签（`tasks.tags` JSON 数组 + `tags` 标签注册表）、v5 任务本地工作目录（`tasks.work_dir` 与索引）、v6 任务附件（`tasks.attachments` JSON 数组，附件本体存 `data/attachments/<task_id>/`）、v7 知识库与会议纪要 FTS5 全文检索表（`documents_fts`）并自动回填历史索引、v8 任务自治闭环字段（`priority`、`depends_on`、`verify_cmd`、`auto_approve`、`max_retries`、`retry_count` 与优先级索引）、v9 定时触发器表（`triggers`）与任务人机澄清字段（`clarification_question`、`clarification_answer`）、v10 触发器关联文档（`triggers.context_doc_ids`）、v11 自我进化三表（`memory_items`、`proactive_insights`、`reflection_runs`）、v12 文档向量缓存（`doc_embeddings`）与自定义 Playbook（`custom_playbooks`）、v13 数字员工表（`digital_employees`）、聊天群组表（`chat_groups`）、群聊消息表（`chat_messages`）及任务员工/群聊来源字段（`employee_id`、`source_group_id`、`source_message_id`）、v14 聊天群组历史上下文条数（`chat_groups.context_message_limit`）、v15 外部监控目录表（`watch_folders`）与去重同步记录表（`watch_folder_records`）、v16 群聊消息附件字段（`chat_messages.attachments`，文件落盘在 `data/attachments/chat-<msg_id>/`）、v17 定时触发器绑定 Playbook 流水线字段（`triggers.playbook_id`）、v18 定时触发器指派数字员工字段（`triggers.employee_id`）、v19 长文档分段切片语义向量表（`doc_embedding_chunks`）、v20 悬浮助手与 AI 私聊持久化会话表（`quick_chat_sessions`、`quick_chat_messages`）、v21 数字员工岗位资料（`digital_employees.profile`，JSON 对象，默认 `{}`，保留原员工身份、任务引用及权限）、v22 长期目标表（`goals`，支持目标级活状态看板、每日心跳巡检、单轮最大 `@` 接力跳数与每日协作轮次预算护栏）、v23 任务审查返工护栏字段（`tasks.rework_count`、`tasks.max_reworks`，默认 2、上限 5，用于审查员自动打回返工计数与超限升级人工复核）、v24 L1/L2 业务事实治理与冲突工单三表（`fact_candidates`、`canonical_facts`、`conflict_tickets`，支持 Rust 侧确定性 `source_quote` 原文核验、自动晋升与幂等冲突去重）、v25 长期目标强绑定与里程碑事件表（`tasks.goal_id`、`tasks.milestone_id`、`goals.planning_phase`、`goals.daily_token_budget`、`goals.tokens_used_today`、`goals.last_event_wakeup_at`、`goal_milestones`、`goal_events`）、v26 长期目标高质量交付闭环字段（`goal_milestones.{owner_employee_id, reviewer_employee_id, require_review, review_task_id, baseline_artifacts}`、`goals.{stall_timeout_minutes, last_stall_alert_at, final_report_path}` 及事实三表 `goal_id` 索引，支持阶段接力负责、两阶段脚本+语义验收、权威基线跨阶段冻结、停滞看门狗与最终交付报告一键汇编）。
 
 | 增量版本 | 内容 |
 |---|---|
@@ -277,6 +283,7 @@ WorkSinan/
 | v30 | 交付要求、证据版本、终验记录 |
 | v31 | 指标观测、按业务日建单、同名事实按目标隔离 |
 | v32 | 设备记录、调度权、移交批次与回执。默认没有配对设备 |
+| v33 | 新增 `goals.total_token_budget` 和 `goal_budget_totals` 索引。非空值为全程预算，用量汇总自 `goal_budget_entries`，旧记录保留 NULL 和原日限额 |
 
 若工作区版本高于当前客户端支持范围，程序拒绝写入。升级前单独保留原始副本，降级时使用匹配版本在隔离目录恢复。切勿让旧应用直接打开升级后的工作区。
 
@@ -320,7 +327,7 @@ WorkSinan/
 | `list_canonical_facts` | 查询已核验晋升的 L1 规范业务事实列表（`canonical_facts`），支持按 `work_dir`、`query`、`status`、`limit` 过滤 |
 | `list_conflict_tickets` | 查询业务事实冲突工单（`conflict_tickets`），默认返回 `open` 待裁决工单并按严重度排序 |
 | `resolve_conflict_ticket` | 裁决待处理的事实冲突工单（`accept_new` 采纳新值并递增 L1 版本号 / `keep_old` 保留旧值 / `dismiss` 忽略） |
-| `get_goal_board` | 查询长期目标的结构化看板（规划阶段 `planning_phase`、里程碑进度、强绑定子任务汇总、待处理事件及 oversight 中的验收项、证据和待决策事项） |
+| `get_goal_board` | 查询长期目标的结构化看板（目标字段 `totalTokenBudget`、`totalTokensUsed`、`totalTurnsUsed` 分别为全程预算、累计 Token 和累计协作轮次，历史目标预算字段为 null，规划阶段 `planning_phase`、里程碑进度、强绑定子任务汇总、待处理事件及 oversight 中的验收项、证据和待决策事项） |
 | `upsert_goal_milestones` | 为长期目标批量创建或更新阶段里程碑（`goal_milestones`），支持设置阶段负责人（`owner_employee_id`）、独立审核员（`reviewer_employee_id`）、是否开启语义复核（`require_review`，工具提交计划时默认开启）、验收标准、`verify_cmd` 与提交规划阶段（planning 或 awaiting_approval），不能自行批准或完成。执行中可用 `revision_reason` 说明依据并提交原阶段 `id`、原 `title`、`seq` 或 `owner_employee_id`，仅允许调整未建单的后续阶段，变更验收条件仍需重新审批 |
 | `resolve_milestone_review` | 当前指派的独立审核员使用 `milestone_id`、`review_task_id`、本次上下文的 `review_ticket`、`reviewer_employee_id` 或 `reviewer`、`decision`（approve / reject）、`summary` 提交裁决。可选 `baseline_paths` 须指向本阶段交付任务产物目录中的非空文件。复核凭据一次有效，通用客户端不可代领独立审核任务。审核任务结束却没有有效裁决时阻塞 |
 | `submit_goal_evidence` | 提交成果或运营证据。必填 `goal_id`、`objective_id`、`task_id`、`request_id`、`note`。读取任务产物目录中的约定文件，最大 50 MB。重复请求须与原内容一致 |
@@ -394,8 +401,10 @@ app/src/
 └── views/
     ├── ChatGroupsView.tsx         # 聊天群组：多数字员工 @ 接力编排、流式日志与任务卡片（内置「AI 私聊记录」模式切换）
     ├── PrivateChatsView.tsx       # AI 私聊记录：悬浮助手与 1v1 历史会话检索（按工具/员工、内容、创建日期）与续聊
+    ├── goals/NewGoalModal.tsx     # 两个创建入口共用的总预算估算与阶段分工草案
+    ├── goals/assignStages.ts     # 组合推荐人选与手动改派，排除执行人自审
     ├── goals/GoalOversightPanel.tsx  # 验收项、待决策和分配记录
-    ├── GoalsView.tsx              # 长期目标总览：跨群目标 KPI、活状态看板行内编辑、每日轮次预算与一键站会
+    ├── GoalsView.tsx              # 长期目标总览：跨群目标 KPI、活状态看板行内编辑、全程预算、旧目标日额度与一键站会
     ├── EmployeesView.tsx          # 数字员工管理：分类、岗位模板、交付要求、技能与权限
     ├── QuickCaptureApp.tsx        # 独立悬浮窗：全局快捷键唤起快记与持久化 AI 快捷对话（含历史抽屉与知识库/MCP 开关）
     ├── tasks/                     # 任务工作台、Playbook / 澄清 / 简报 / 参谋 / 统一审核收件箱（ReviewInboxModal）/ 导入导出弹窗、详情抽屉与表单字段
@@ -404,8 +413,8 @@ app/src/
     └── settings/                  # 外观与主题壁纸、悬浮快记快捷键、应用更新、外部监控目录、桌面应用自动化、外部 IM 推送与隧道、双机同步与快照、云端模型、主动工作引擎、定时触发器、回收站与 MCP/Webhook 接入
 app/src-tauri/src/
 ├── commands/                      # Tauri 命令层：tasks / docs / monitor / system / autonomy / analytics / advisor / employees / chat / goals / watch_folders / facts
-├── goal_engine/                   # 目标授权、选人交接、验收、调度权及版本化 SQL
-├── db/                            # SQLite 模块：migrations(v32) / tasks / documents(FTS5) / facts / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
+├── goal_engine/                   # 目标授权、预算与分工推荐（recommend.rs）、选人交接、验收、调度权及版本化 SQL
+├── db/                            # SQLite 模块：migrations(v33) / tasks / documents(FTS5) / facts / runs / quota / triggers / analytics / evolution / employees / chat / goals / quick_chat / watch_folders
 ├── import/                        # 批量导入：目录遍历与 csv / docx / xlsx / pdf / zip / ocr / dedup 解析转 Markdown 与去重
 ├── mcp/                           # 本地 MCP Server & Hub（Axum）：protocol 协议握手、34 个 tools（含原生 web_search/fetch_webpage、长期目标看板/里程碑、事实治理与冲突工单及审查打回返工 reject_and_requeue_task）、client 外部 http/stdio MCP 挂载与 Webhook/IM 双向回调
 ├── runner/                        # 任务执行引擎：context 上下文召回与预算、process、desktop、cloud、artifacts、usage
@@ -436,6 +445,7 @@ app/src-tauri/src/
 - 发布与包分发（`.github/workflows/release.yml` & `docs/RELEASE_CHECKLIST.md`）：推送 `v*.*.*` 标签后自动构建 macOS（Apple Silicon / Intel）与 Windows（NSIS / MSI）安装包并发布 GitHub Release，同时将 `packages/worksinan-mcp`（`@jeas-code/worksinan-mcp` Stdio-to-HTTP MCP 桥接与健康检查 CLI）发布至 GitHub Packages；发布门禁会复跑前端/Rust 检查、文档一致性、依赖安全审计与桥接器测试，正式发布缺少 Tauri 更新签名密钥时会主动失败；支持在设置页开启启动自动检查更新并一键验签升级。
 - CI（`.github/workflows/ci.yml`）在 **Windows 与 macOS 双平台**矩阵上执行：文档同步与硬事实一致性门禁（`scripts/check-docs-sync.mjs`）、前端依赖高危审计、ESLint、Vitest、前端构建、MCP 桥接器测试、`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 本地 Git 钩子与审查规范：执行一次 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（提交前自动 `cargo fmt` 并执行文档硬事实强校验）、`.githooks/commit-msg`（当提交类型为 `feat:` 或改动结构性入口文件但未同步更新文档时阻断提交，纯内部调整可在提交信息中注明 `[skip-docs]` 豁免）与 `.githooks/pre-push`（推送前复跑 `cargo fmt`、`cargo clippy`、`cargo test` 与文档一致性校验）；仓库根目录的 `AGENTS.md` 与 `.github/pull_request_template.md` 约定了面向人工与 AI 代理（含数字员工审查）的文档同步必检清单，也可随时通过 `cd app && npm run check:docs` 手动校验。
+- 长期目标专项回归包含 v32 升级至 v33 保留旧额度、跨日预算、历史用量估算、跨岗选人、缺少复核人、编辑时自动匹配与保留分工、草案原子保存、审批后派工、复核中重新审批、普通群聊用量隔离、排队接力的预算检查与积压交接事件下的失败提醒。
 - Rust 测试覆盖：数据库迁移（全新库 / 旧版 v0 含 `queued` / 迁移失败回滚 / v3–v24 增量迁移含 FTS5 回填、自治字段、定时触发器与 Playbook/员工绑定、自我进化、向量缓存与长文档分段切片、数字员工、群聊与群聊附件、长期目标、外部监控目录、任务审查返工护栏、L1/L2 业务事实治理与冲突工单）、FTS5 CJK 双字与中英混排 BM25 检索及增删改同步、FTS5 + 语义向量带过滤条件及长文档分段切片混合检索、数字员工技能 SOP 自进化探针与采纳落库、上下文预算截断与混合向量自动召回/历史同类成功案例（Few-Shot）召回/依赖结论/验收命令/澄清回复/项目记忆卡注入、同工作目录并发互斥校验、调度器自动规则体检与记忆治理冷却期、会议纪要双引擎结构化提炼（规则回退）、定时触发器（`daily` / `weekly` / `interval`）周期校验与到期检出、数字员工 CRUD 与 `@handle` 唯一性、群聊 `@` 顺序解析与 Function Calling 权限裁剪、外部监控目录路径隔离/SHA-256 去重/覆写留存快照、流量监控网卡/代理/TUN 路由判定与 CLI/桌面端/浏览器 Web 端 AI 匹配（含 macOS `netstat -n -v` / `lsof -F` 回退与 Windows `netstat -ano` 解析）、本地 API 转发网关（Anthropic/OpenAI/Gemini 模型提取、SSE 流式用量解析、原生 CLI 会话采集与 Web 端 Origin 白名单校验）、任务编辑保全字段、任务分页与关键词搜索（含 `%` `_` 转义）、任务标签与本地工作目录校验、任务附件与批量导入（csv / docx / xlsx / pptx / pdf / zip / 多媒体资源 / 虚拟环境跳过 / ZIP 条目解压上限 / 进度与中途取消 / 增量索引）、任务 JSON/CSV/Markdown 导入导出、桌面与 MCP 外部任务重启接管、CLI 有效交付产物校验与运行期参数兼容补齐、MCP `claim → progress → complete / fail` 闭环、审查员权限控制打回返工/最大返工护栏升级人工与全自动闭环及 Webhook 鉴权与公网隧道 MCP 鉴权校验、应用外观配置持久化与 MCP 热切换（皮肤目录、非法皮肤/明暗模式报错、切深色皮肤自动跟随、清除壁纸与恢复默认毛玻璃、事件推送）、悬浮快记 Claude CLI 自动挂载 MCP 配置与超时保留部分输出、配置字段级校验、文档路径越权防护、重命名引用同步、历史版本保留上限。
 - 前端 Vitest 覆盖 `utils` 的标签解析、frontmatter 剥离、错误文本与金额格式化，`lib/api`（外观同步 Tauri 命令参数键契约回归）、`lib/chatUnread`（群聊未读红点计数、去重与已读清零）、`lib/docCache`（文档列表/正文/资源 LRU 缓存、精准失效与旧版 `worksinan-asset://` 链接规范化）、`taskFilters`、`views/chatOrder`（并行群聊消息保序锚定）、`views/chatProgress`（群聊 JSONL 兜底解析与进度状态流转）、`views/monitor/trafficUtils`（字节格式化、代理/直连徽章与多维日志筛选）、`views/tasks/helpers`、`views/tasks/autonomyHelpers`、`views/board/helpers` 的状态过滤、分页去重、依赖阻塞三态、流水线批次拓扑聚合与看板统计，以及 `TaskCard`、`PipelineBatchCard` 组件渲染回归测试。
 - CSP 回归清单（发布前手动验证一次）：
@@ -462,7 +472,7 @@ app/src-tauri/src/
   18. 验证员工能力和部门交叉筛选、手工分类覆盖、交付物替代示例、同名技能列表提示、模板保留个人 SOP、普通编辑保留受限白名单、群成员筛选保留勾选及群聊按技能补全真实 handle。点击任务推荐后，检查执行工具是否随员工切换、工作目录和验收命令是否仅在空白时补齐，并确认任务未自动派发。
   19. 关闭 WorkBuddy 等桌面工具后进入「额度与工具监控」，点击「刷新探测」并等待至少两轮流量自动刷新。已安装的工具仍能被识别，关闭的工具保持关闭，Windows 下无终端弹出。
 
-  20. 长期目标创建后，验证审批对话框、三类验收项、证据版本、回复决策、审核退回与终验拒绝提示。暂停和继续后核对派工情况。不能从群聊或目标编辑器直接标记完成。
+  20. 分别从目标总览和群聊新建，检查轻量任务与含批量案例的财税指南估值不同。手动调整预算和负责人，核对群组范围、复核缺岗提示、审批后的首单与跨日累计。检查旧目标仍显示原日预算，主动切换后核对累计用量和重新审批。长期目标创建后，验证审批对话框、三类验收项、证据版本、回复决策、审核退回与终验拒绝提示。暂停和继续后核对派工情况。不能从群聊或目标编辑器直接标记完成。
 
 目标回归见 `app/src-tauri/src/mcp/tools/tests/l4.rs`。使用隔离工作区覆盖独立复核、返工与重复裁决、指标修订、逾期补查、关闭告警后继续建单、退回审批后停止派工、预算、归属、暂停和双库交接。正式验收另见 `docs/RELEASE_CHECKLIST.md`。
 
@@ -475,6 +485,8 @@ app/src-tauri/src/
 员工岗位资料保存在本机 SQLite 的 `digital_employees.profile`。目录搜索与任务选人推荐在本地进行，不增加网络请求。已填写的交付物与职责边界会随员工上下文提供给所选执行工具或云端模型，请勿填写密钥或不必要的客户信息。
 
 Antigravity 联动只读本机 `~/.gemini/antigravity/antigravity_state.pbtxt`，仅使用顶层 `last_selected_agent_model` 的 `MODEL_PLACEHOLDER_M` 加数字编号，不改写客户端或 CLI 配置。文件不可读、字段缺失或格式不匹配时沿用 CLI 默认设置。编号能否解析取决于本机 agy 版本。
+
+新建目标的预算和岗位推荐在本机完成，只读取表单、群组、员工资料、任务统计与目标用量流水，不会为推荐请求模型或读取客户文档。保存后目标、预算和阶段分工写入工作区 SQLite，批准后的任务仍按所选工具的配置执行。
 
 任务、文档、日志与产物都保存在本地工作区。应用日志超过 5MB 后自动轮转并保留最近三份历史文件，避免长期运行无限增长。Git 双机同步与离线「文档与脱敏配置快照」默认自动排除 `config/cloud_llm.json`、敏感密钥文件与 `work_assistant.db` 并对 `tools.yaml` 脱敏，同步前自动保存本地恢复点以便冲突时一键回退；外部 IM 原生回调（`/webhook/im/{feishu,dingtalk,wecom}`）默认强制鉴权并校验 ±300 秒时间戳窗口防重放，未配置密钥时禁止开启 Cloudflare 公网隧道，并支持在设置页一键撤销全部外部回调凭据。MCP Server 与 Webhook 接口仅监听环回地址，并强制将通配 / 局域网地址回退为 `127.0.0.1`；Webhook 默认关闭，开启后通过常量时间比对 `webhook_token` 鉴权；配置公网回调地址后，同端口 MCP 也强制使用该 Token 鉴权；带 `Origin` 头的跨域请求只接受 `127.0.0.1` / `localhost` / `[::1]`，其他来源一律 403，避免本机任意网页或公网隧道直接调用任务接口。外部监控目录以只读方式读取受支持的明文文档并强制禁止与工作区重叠，不修改源目录文件也不接触加密聊天库。流量监控的底层连接视图仅在本地读取操作系统连接表、网卡、代理配置与本机 DNS 缓存，不抓包；可选启用的本地 API 转发网关仅监听本机回环地址（默认 `127.0.0.1:18766`），直接透传客户端认证头、绝不落盘 API Key（配置文件 `config/traffic_gateway.json` 仅保存路由地址与端口），原生会话采集仅以只读方式解析本机 CLI 会话日志中的模型与 Token 字段，Web 端采集端点（`/ingest/web`）仅接受本机与白名单 AI 站点 Origin 的请求元数据（不含对话内容或 Cookie），所有实时请求日志仅保留在应用内存中并支持随时清空，不会上传任何外部服务。界面偏好与状态（主题皮肤、毛玻璃参数、任务分组方式、最近使用的工作目录、群聊未读红点记录）只写入本机 `localStorage`，其中外观配置（皮肤、明暗模式、毛玻璃与模糊参数）会额外镜像到本机 `config/appearance.json`（已加入 `.gitignore`，不含任何图片数据），仅供本机 MCP 工具 `get_app_appearance` / `update_app_appearance` 读取与热切换；自定义背景图片仅保存在本机 `IndexedDB`（失败时回退 `localStorage`），不上传外部服务；「一键写入 MCP 配置」只改本机客户端的配置文件，并先备份原文件。云端大模型是可选项：仅在设置页填写服务地址与密钥后，复盘、向量索引与 `cloud_llm` 模式数字员工对话才会把对应文本发往该地址；密钥写在 `config/cloud_llm.json`（Unix 上权限 0600），且该文件已被 git 忽略。
 

@@ -88,24 +88,24 @@ pub fn get_goal_board_detail(
 }
 
 #[tauri::command]
+pub fn suggest_goal_plan(
+    state: State<'_, AppState>,
+    input: GoalInput,
+) -> Result<crate::goal_engine::recommend::Suggestion, String> {
+    let conn = state.db.lock().map_err(|_| "数据库锁不可用")?;
+    crate::goal_engine::recommend::suggest(&conn, &input)
+}
+
+#[tauri::command]
 pub fn create_goal(
     app: AppHandle,
     state: State<'_, AppState>,
     input: GoalInput,
+    stages: Vec<GoalMilestoneInput>,
 ) -> Result<Goal, String> {
     let goal = {
         let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-        if !matches!(
-            input.planning_phase.as_deref(),
-            None | Some("planning" | "awaiting_approval")
-        ) {
-            return Err("新目标需先规划并批准".into());
-        }
-        let mut input = input;
-        input
-            .planning_phase
-            .get_or_insert_with(|| "planning".into());
-        db::insert_goal(&conn, &input)?
+        crate::goal_engine::recommend::create(&conn, input, stages)?
     };
     let _ = app.emit(
         "goals-changed",
@@ -137,6 +137,9 @@ pub fn update_goal(
                 || input.work_dir != current.work_dir
                 || input.description != current.description
                 || input.success_criteria != current.success_criteria
+                || input
+                    .total_token_budget
+                    .is_some_and(|v| Some(v) != current.total_token_budget)
                 || input
                     .daily_token_budget
                     .is_some_and(|v| v != current.daily_token_budget)
@@ -217,6 +220,10 @@ pub fn upsert_goal_milestones(
         if current.status == "completed" {
             return Err("已完成的目标不可修改".into());
         }
+        let mut milestones = milestones;
+        if current.total_token_budget.is_some() {
+            crate::goal_engine::planner::staff(&conn, &current, &mut milestones)?;
+        }
         let list = db::upsert_goal_milestones(&conn, &goal_id, &milestones)?;
         crate::goal_engine::planner::snapshot(&conn, &goal_id, "用户调整里程碑")?;
         if matches!(current.planning_phase.as_str(), "executing" | "verifying") {
@@ -286,17 +293,10 @@ pub fn approve_goal_plan(
             return Err("审批期间计划或授权范围已变化，请重新核对".into());
         }
         crate::goal_engine::policy::approve(&approval, &existing)?;
-        db::update_goal_planning_phase(&conn, &id, "executing")?;
-
         let milestones = db::list_goal_milestones(&conn, &id)?;
-        let has_in_progress = milestones.iter().any(|m| m.status == "in_progress");
-        if !has_in_progress {
-            if let Some(first_pending) = milestones.iter().find(|m| m.status == "pending") {
-                db::update_goal_milestone_status(&conn, &first_pending.id, "in_progress", None)?;
-            }
-        }
+        crate::goal_engine::planner::resume_approved(&approval, &id, &milestones)?;
 
-        db::record_goal_event(
+        let event = db::record_goal_event(
             &conn,
             &id,
             "plan_approved",
@@ -304,6 +304,12 @@ pub fn approve_goal_plan(
             &json!({ "title": existing.title, "milestoneCount": milestones.len() }).to_string(),
         )?;
 
+        // A structured plan already contains the first assignment. Keep its audit
+        // event, but don't buy another model turn to read the same plan back.
+        if existing.total_token_budget.is_some() {
+            db::mark_goal_events_handled(&conn, &[event.id])?;
+        }
+        let updated = db::get_goal(&conn, &id)?.ok_or_else(|| format!("未找到长期目标: {id}"))?;
         let now = db::now_string();
         let notice = ChatMessage {
             id: uuid::Uuid::new_v4().to_string(),
@@ -311,7 +317,8 @@ pub fn approve_goal_plan(
             sender_type: "system".to_string(),
             sender_id: "goal_plan_approved".to_string(),
             content: format!(
-                "✅ **已批准长期目标执行计划：{title}**（共 {count} 个里程碑，已切入 `executing` 阶段）",
+                "✅ **已批准长期目标执行计划：{title}**（共 {count} 个里程碑，已切入 `{phase}` 阶段）",
+                phase = updated.planning_phase,
                 title = existing.title,
                 count = milestones.len()
             ),
@@ -329,7 +336,6 @@ pub fn approve_goal_plan(
         } else {
             None
         };
-        let updated = db::get_goal(&conn, &id)?.ok_or_else(|| format!("未找到长期目标: {id}"))?;
         crate::goal_engine::planner::snapshot(&conn, &id, "用户批准执行计划")?;
         approval.commit().map_err(|e| e.to_string())?;
         (updated, saved_notice)
@@ -343,16 +349,18 @@ pub fn approve_goal_plan(
         json!({ "reason": "plan-approved", "goalId": goal.id }),
     );
 
-    if start_now.unwrap_or(true) && goal.status == "active" {
+    if start_now.unwrap_or(true) && goal.status == "active" && goal.planning_phase == "executing" {
         crate::goal_engine::WAKE.notify_one();
-        let _ = chat_orchestrator::trigger_goal_heartbeat(
-            &app,
-            &state.db,
-            &state.config,
-            &state.running,
-            &goal.id,
-            true,
-        );
+        if goal.total_token_budget.is_none() {
+            let _ = chat_orchestrator::trigger_goal_heartbeat(
+                &app,
+                &state.db,
+                &state.config,
+                &state.running,
+                &goal.id,
+                true,
+            );
+        }
     }
 
     Ok(goal)
@@ -520,17 +528,7 @@ pub fn compile_goal_final_report_inner(
         done_tasks,
         tasks.len()
     ));
-    md.push_str(&format!(
-        "- 今日协作轮次：{}/{} | 今日 Token 消耗：{}{}\n",
-        goal.turns_used_today,
-        goal.daily_turn_budget,
-        goal.tokens_used_today,
-        if goal.daily_token_budget > 0 {
-            format!("/{}", goal.daily_token_budget)
-        } else {
-            String::new()
-        }
-    ));
+    md.push_str(&format!("- {}\n", goal.budget_summary()));
     for a in
         crate::goal_engine::evidence::assessments(conn, goal_id, chrono::Local::now().date_naive())?
     {

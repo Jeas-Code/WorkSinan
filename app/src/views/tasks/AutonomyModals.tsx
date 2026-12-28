@@ -490,8 +490,9 @@ export function DailyDigestBanner({
                             ) : null}
                           </div>
                           <p className="mt-0.5 text-[10.5px] text-slate-500">
-                            {goal.groupName} · {goal.ownerName} · 今日 {goal.turnsUsedToday}/
-                            {goal.dailyTurnBudget} 轮
+                            {goal.groupName} · {goal.ownerName} · {goal.totalTokenBudget != null
+                              ? `全程 ${(goal.totalTokensUsed ?? 0).toLocaleString()}/${goal.totalTokenBudget.toLocaleString()} Token`
+                              : `今日 ${goal.turnsUsedToday}/${goal.dailyTurnBudget} 轮`}
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">

@@ -1129,6 +1129,7 @@ mod tests {
                 current_state: None,
                 planning_phase: Some("executing".to_string()),
                 daily_token_budget: None,
+                total_token_budget: None,
                 stall_timeout_minutes: None,
             },
         )
@@ -1318,6 +1319,7 @@ mod tests {
                 current_state: None,
                 planning_phase: Some("executing".to_string()),
                 daily_token_budget: None,
+                total_token_budget: None,
                 stall_timeout_minutes: None,
             },
         )
@@ -1413,6 +1415,7 @@ mod tests {
                 current_state: None,
                 planning_phase: Some("executing".to_string()),
                 daily_token_budget: None,
+                total_token_budget: None,
                 stall_timeout_minutes: Some(30),
             },
         )

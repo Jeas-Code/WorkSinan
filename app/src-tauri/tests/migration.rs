@@ -219,3 +219,29 @@ fn version_five_adds_task_work_dir_to_legacy_rows() {
         .unwrap();
     assert!(work_dir.is_none(), "老任务不应被分配默认工作目录");
 }
+
+#[test]
+fn v33_preserves_daily_goals_and_existing_meter_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/work_assistant.db");
+    {
+        let c = db::init(&path).unwrap();
+        c.execute_batch("DROP INDEX goal_budget_totals;
+            ALTER TABLE goals DROP COLUMN total_token_budget;
+            PRAGMA user_version=32;
+            INSERT INTO goals(id,title,group_id,owner_employee_id,daily_turn_budget,daily_token_budget,turns_date,created_at,updated_at)
+            VALUES('old','旧目标','g','o',3,1000,'2026-01-01','2026-01-01','2026-01-01');
+            UPDATE goals SET turns_used_today=3,tokens_used_today=1000 WHERE id='old';").unwrap();
+    }
+    let c = db::init(&path).unwrap();
+    let old = db::get_goal(&c, "old").unwrap().unwrap();
+    assert_eq!(old.total_token_budget, None);
+    assert_eq!((old.total_tokens_used, old.total_turns_used), (1000, 3));
+    assert_eq!((old.daily_turn_budget, old.daily_token_budget), (3, 1000));
+    assert!(!db::consume_goal_turn_budget(&c, "old", "2026-01-01").unwrap());
+    assert!(db::consume_goal_turn_budget(&c, "old", "2026-01-02").unwrap());
+    assert_eq!(
+        db::consume_goal_token_budget(&c, "old", 200, "2026-01-02").unwrap(),
+        (200, false)
+    );
+}

@@ -471,12 +471,11 @@ pub fn build_chat_context_md_for_hop(
                 out.push_str(&format!("- 验收标准：{}\n", g.success_criteria.trim()));
             }
             out.push_str(&format!(
-                "- 规划阶段：`{}` | 巡检频率：`{}` `{}` | 今日协作轮次：{}/{}\n",
+                "- 规划阶段：`{}` | 巡检频率：`{}` `{}` | {}\n",
                 g.planning_phase,
                 g.schedule_kind,
                 g.schedule_value,
-                g.turns_used_today,
-                g.daily_turn_budget
+                g.budget_summary()
             ));
             let milestones = db::list_goal_milestones(conn, &g.id).unwrap_or_default();
             if !milestones.is_empty() {
@@ -1268,6 +1267,29 @@ struct RelayTurn {
     trigger_msg: ChatMessage,
 }
 
+// Ordinary chat only inherits the historical daily-goal behavior. A new
+// goal's approved budget belongs to its explicit relays and bound tasks.
+fn implicit_chat_goal(goals: &[db::Goal]) -> Option<String> {
+    let mut active = goals.iter().filter(|g| g.status == "active");
+    let only = active.next()?;
+    (only.total_token_budget.is_none() && active.next().is_none()).then(|| only.id.clone())
+}
+
+fn admit_goal_relay(conn: &Connection, gid: &str) -> Result<(), String> {
+    let today = db::today_date_string();
+    let g = crate::goal_engine::policy::active(conn, gid)?;
+    if g.planning_phase == "awaiting_approval" {
+        return Err("长期目标正在等待用户审批执行计划".into());
+    }
+    if db::is_goal_token_budget_exceeded(&g, &today) {
+        return Err(g.budget_notice().into());
+    }
+    if !db::consume_goal_turn_budget(conn, gid, &today)? {
+        return Err("今日自主协作轮次已用完，暂停后续接力".into());
+    }
+    Ok(())
+}
+
 /// 异步启动群聊数字员工执行（可控并行 + 同目录写互斥 + 多员工串行接力 + A2A 自主 @ 协同 + 防死循环护栏）
 pub fn spawn_group_relay(ctx: RelayContext) {
     let relay_cancel = register_relay_cancel(&ctx.group.id, &ctx.user_message.id);
@@ -1285,19 +1307,15 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                     ctx.group.member_ids.iter().map(String::as_str).collect();
                 let members: Vec<DigitalEmployee> = all
                     .into_iter()
-                    .filter(|e| member_set.contains(e.id.as_str()))
+                    .filter(|e| {
+                        (policy.goal_id.is_some() && member_set.is_empty())
+                            || member_set.contains(e.id.as_str())
+                    })
                     .collect();
                 let single_active_goal = if policy.goal_id.is_none() {
-                    let active: Vec<db::Goal> = db::list_goals(&conn, Some(&ctx.group.id))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|g| g.status == "active")
-                        .collect();
-                    if active.len() == 1 {
-                        Some(active[0].id.clone())
-                    } else {
-                        None
-                    }
+                    db::list_goals(&conn, Some(&ctx.group.id))
+                        .ok()
+                        .and_then(|goals| implicit_chat_goal(&goals))
                 } else {
                     None
                 };
@@ -1322,43 +1340,6 @@ pub fn spawn_group_relay(ctx: RelayContext) {
         while let Some(turn) = queue.pop_front() {
             if relay_cancel.is_cancelled() {
                 break;
-            }
-
-            if let Some(ref gid) = policy.goal_id {
-                let today = db::today_date_string();
-                let token_exceeded = ctx
-                    .db
-                    .lock()
-                    .ok()
-                    .and_then(|conn| db::get_goal(&conn, gid).ok().flatten())
-                    .is_some_and(|g| db::is_goal_token_budget_exceeded(&g, &today));
-                if token_exceeded {
-                    emit_system_notice(
-                        &ctx,
-                        "今日长期目标 Token 预算已用完，已自动熔断暂停后续自主接力（可在右侧目标面板调高预算或明日继续）。"
-                            .to_string(),
-                        Vec::new(),
-                    );
-                    let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
-                    break;
-                }
-                let allowed = ctx
-                    .db
-                    .lock()
-                    .ok()
-                    .and_then(|conn| db::consume_goal_turn_budget(&conn, gid, &today).ok())
-                    .unwrap_or(false);
-                if !allowed {
-                    emit_system_notice(
-                        &ctx,
-                        "今日长期目标自主协作轮次预算已用完，已暂停后续接力（可在右侧目标面板调高预算或明日继续）。"
-                            .to_string(),
-                        Vec::new(),
-                    );
-                    let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
-                    break;
-                }
-                let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
             }
 
             let employee = &turn.employee;
@@ -1401,6 +1382,20 @@ pub fn spawn_group_relay(ctx: RelayContext) {
 
             if relay_cancel.is_cancelled() {
                 break;
+            }
+
+            // Approval and usage can change while this turn waits for the directory.
+            if let Some(ref gid) = policy.goal_id {
+                let admission = ctx
+                    .db
+                    .lock()
+                    .map_err(|_| "数据库不可用".to_string())
+                    .and_then(|conn| admit_goal_relay(&conn, gid));
+                let _ = ctx.app.emit("goals-changed", json!({ "goalId": gid }));
+                if let Err(reason) = admission {
+                    emit_system_notice(&ctx, reason, Vec::new());
+                    break;
+                }
             }
 
             let reply_id = uuid::Uuid::new_v4().to_string();
@@ -1632,11 +1627,11 @@ pub fn trigger_goal_heartbeat(
         if goal.status != "active" || goal.planning_phase == "awaiting_approval" {
             return Err("长期目标正在等待用户审批执行计划".to_string());
         }
-        if !manual && goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
+        if !manual && goal.turn_limit_reached(&today) {
             return Err("今日自主协作轮次预算已用完".to_string());
         }
-        if !manual && db::is_goal_token_budget_exceeded(&goal, &today) {
-            return Err("今日长期目标 Token 预算已用完".to_string());
+        if db::is_goal_token_budget_exceeded(&goal, &today) {
+            return Err(goal.budget_notice().into());
         }
 
         let group = db::get_chat_group(&conn, &goal.group_id)?
@@ -1767,7 +1762,7 @@ pub fn trigger_goal_heartbeat(
             group,
             vec![owner],
             kickoff,
-            goal.max_hops.clamp(0, 6) as usize,
+            goal.max_hops.clamp(0, 8) as usize,
         )
     };
 
@@ -1789,6 +1784,25 @@ pub fn trigger_goal_heartbeat(
     });
 
     Ok(kickoff_msg)
+}
+
+fn routine_handoff_pending(
+    conn: &Connection,
+    goal: &db::Goal,
+    events: &[db::GoalEvent],
+) -> Result<bool, String> {
+    if goal.total_token_budget.is_none()
+        || goal.planning_phase != "executing"
+        || !events.iter().all(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "milestone_verified" | "task_done" | "milestone_review_requested"
+            )
+        })
+    {
+        return Ok(false);
+    }
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE goal_id=?1 AND auto_run=1 AND status IN ('todo','running'))",[&goal.id],|r|r.get(0)).map_err(|e|e.to_string())
 }
 
 pub const GOAL_EVENT_WAKEUP_COOLDOWN_SECS: i64 = 60;
@@ -1815,6 +1829,11 @@ pub fn trigger_goal_event_wakeup(
         if pending_events.is_empty() {
             return Ok(None);
         }
+        // A normal handoff is already scheduled locally. Keep events for
+        // the next check without racing the queued task with a second model call.
+        if routine_handoff_pending(&conn, &goal, &pending_events)? {
+            return Ok(None);
+        }
         if db::is_goal_event_wakeup_cooling_down(
             goal.last_event_wakeup_at.as_deref(),
             &now,
@@ -1824,11 +1843,11 @@ pub fn trigger_goal_event_wakeup(
         }
 
         let event_ids: Vec<String> = pending_events.iter().map(|e| e.id.clone()).collect();
-        if goal.turns_date == today && goal.turns_used_today >= goal.daily_turn_budget {
+        if goal.turn_limit_reached(&today) {
             return Err("今日自主协作轮次预算已用完，跳过事件唤醒".to_string());
         }
         if db::is_goal_token_budget_exceeded(&goal, &today) {
-            return Err("今日长期目标 Token 预算已用完，跳过事件唤醒".to_string());
+            return Err(goal.budget_notice().into());
         }
 
         let group = db::get_chat_group(&conn, &goal.group_id)?
@@ -1960,7 +1979,7 @@ pub fn trigger_goal_event_wakeup(
             group,
             vec![owner],
             kickoff,
-            goal.max_hops.clamp(0, 6) as usize,
+            goal.max_hops.clamp(0, 8) as usize,
         )
     };
 
@@ -2047,7 +2066,7 @@ pub fn trigger_goal_plan_revision(
             group,
             vec![owner],
             kickoff,
-            goal.max_hops.clamp(0, 6) as usize,
+            goal.max_hops.clamp(0, 8) as usize,
         )
     };
 
@@ -5053,6 +5072,39 @@ pub fn abort_chat_message(
 mod tests {
     use super::*;
     use crate::db;
+
+    #[test]
+    fn ordinary_chat_and_queued_relays_respect_total_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("relay.db")).unwrap();
+        let input = serde_json::from_value(json!({
+            "title":"群聊预算","groupId":"g","ownerEmployeeId":"owner",
+            "planningPhase":"awaiting_approval","totalTokenBudget":100
+        }))
+        .unwrap();
+        let mut g = db::insert_goal(&conn, &input).unwrap();
+        assert_eq!(implicit_chat_goal(std::slice::from_ref(&g)), None);
+        assert!(admit_goal_relay(&conn, &g.id).unwrap_err().contains("审批"));
+        db::update_goal_planning_phase(&conn, &g.id, "executing").unwrap();
+        admit_goal_relay(&conn, &g.id).unwrap();
+        db::consume_goal_token_budget(&conn, &g.id, 100, &db::today_date_string()).unwrap();
+        assert!(admit_goal_relay(&conn, &g.id)
+            .unwrap_err()
+            .contains("总预算"));
+        assert_eq!(
+            db::get_goal(&conn, &g.id)
+                .unwrap()
+                .unwrap()
+                .total_turns_used,
+            1
+        );
+        g.total_token_budget = None;
+        assert_eq!(
+            implicit_chat_goal(std::slice::from_ref(&g)),
+            Some(g.id.clone())
+        );
+        assert_eq!(implicit_chat_goal(&[g.clone(), g]), None);
+    }
 
     fn seeded_employees() -> (tempfile::TempDir, Connection, Vec<DigitalEmployee>) {
         let dir = tempfile::tempdir().unwrap();

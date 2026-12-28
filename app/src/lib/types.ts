@@ -864,6 +864,9 @@ export interface DigestGoalItem {
   scheduleValue: string;
   turnsUsedToday: number;
   dailyTurnBudget: number;
+  totalTokenBudget?: number | null;
+  totalTokensUsed?: number;
+  totalTurnsUsed?: number;
   maxHops: number;
   currentState: string;
   lastHeartbeatAt?: string | null;
@@ -1401,6 +1404,9 @@ export interface Goal {
   scheduleValue: string;
   maxHops: number;
   dailyTurnBudget: number;
+  totalTokenBudget?: number | null;
+  totalTokensUsed?: number;
+  totalTurnsUsed?: number;
   turnsUsedToday: number;
   turnsDate: string;
   currentState: string;
@@ -1417,6 +1423,19 @@ export interface Goal {
   finalReportPath?: string | null;
 }
 
+export interface GoalSuggestion {
+  groupId: string;
+  ownerEmployeeId: string;
+  eligible: string[];
+  reviewers: string[];
+  stages: GoalMilestoneInput[];
+  signals: string[];
+  samples: number;
+  tokensPerCall: number;
+  calls: number;
+  totalTokenBudget: number;
+}
+
 export interface GoalInput {
   title: string;
   description?: string;
@@ -1429,6 +1448,7 @@ export interface GoalInput {
   scheduleValue?: string;
   maxHops?: number;
   dailyTurnBudget?: number;
+  totalTokenBudget?: number;
   currentState?: string;
   planningPhase?: GoalPlanningPhase | string;
   dailyTokenBudget?: number;

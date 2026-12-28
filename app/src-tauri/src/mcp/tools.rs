@@ -4201,6 +4201,7 @@ mod tests {
                     current_state: None,
                     planning_phase: Some("planning".to_string()),
                     daily_token_budget: Some(100_000),
+                    total_token_budget: None,
                     stall_timeout_minutes: None,
                 },
             )

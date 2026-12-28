@@ -42,6 +42,7 @@ import type {
   GoalBoardDetail,
   GoalFinalReport,
   GoalInput,
+  GoalSuggestion,
   GoalMilestone,
   GoalMilestoneInput,
   MilestoneBaselineArtifact,
@@ -623,7 +624,9 @@ export const api = {
     }),
   getGoalBoardDetail: (id: string) =>
     invoke<GoalBoardDetail>("get_goal_board_detail", { id }),
-  createGoal: (input: GoalInput) => invoke<Goal>("create_goal", { input }),
+  suggestGoalPlan: (input: GoalInput) => invoke<GoalSuggestion>("suggest_goal_plan", { input }),
+  createGoal: (input: GoalInput, stages: GoalMilestoneInput[]) =>
+    invoke<Goal>("create_goal", { input, stages }),
   updateGoal: (id: string, input: GoalInput) =>
     invoke<Goal>("update_goal", { id, input }),
   updateGoalState: (id: string, currentState: string) =>

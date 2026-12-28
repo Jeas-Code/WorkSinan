@@ -1,3 +1,4 @@
+import NewGoalModal from "./goals/NewGoalModal";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ClipboardEvent as ReactClipboardEvent,
@@ -250,6 +251,7 @@ export default function ChatGroupsView({
     scheduleValue: string;
     maxHops: number;
     dailyTurnBudget: number;
+    totalTokenBudget?: number;
     currentState: string;
   }>({
     title: "",
@@ -412,20 +414,7 @@ export default function ChatGroupsView({
   }, [activeGroupId, loadGoals]);
 
   const openCreateGoalModal = () => {
-    if (!activeGroup) return;
     setEditingGoal(null);
-    setGoalForm({
-      title: "",
-      description: "",
-      successCriteria: "",
-      ownerEmployeeId: activeMembers[0]?.id ?? "",
-      status: "active",
-      scheduleKind: "daily",
-      scheduleValue: "09:30",
-      maxHops: 3,
-      dailyTurnBudget: 8,
-      currentState: "",
-    });
     setGoalModalOpen(true);
   };
 
@@ -440,7 +429,8 @@ export default function ChatGroupsView({
       scheduleKind: (goal.scheduleKind as "daily" | "weekly" | "interval") || "daily",
       scheduleValue: goal.scheduleValue || "09:30",
       maxHops: goal.maxHops || 3,
-      dailyTurnBudget: goal.dailyTurnBudget || 8,
+      dailyTurnBudget: goal.dailyTurnBudget,
+      totalTokenBudget: goal.totalTokenBudget ?? undefined,
       currentState: goal.currentState || "",
     });
     setGoalModalOpen(true);
@@ -448,12 +438,17 @@ export default function ChatGroupsView({
 
   const handleSaveGoal = async () => {
     if (!activeGroup) return;
+    if (!editingGoal) return;
+    if (goalForm.totalTokenBudget != null && (!Number.isSafeInteger(goalForm.totalTokenBudget) || goalForm.totalTokenBudget <= 0)) {
+      notify("总预算须为正整数", "error");
+      return;
+    }
     const title = goalForm.title.trim();
     if (!title) {
       notify("请填写长期目标标题", "error");
       return;
     }
-    const ownerEmployeeId = goalForm.ownerEmployeeId || activeMembers[0]?.id || "";
+    const ownerEmployeeId = goalForm.ownerEmployeeId;
     if (!ownerEmployeeId) {
       notify("请先为目标指定一位负责人（Owner）", "error");
       return;
@@ -467,20 +462,16 @@ export default function ChatGroupsView({
         status: goalForm.status,
         groupId: activeGroup.id,
         ownerEmployeeId,
-        workDir: activeGroup.defaultWorkDir ?? null,
+        workDir: editingGoal.workDir ?? null,
         scheduleKind: goalForm.scheduleKind,
         scheduleValue: goalForm.scheduleValue.trim() || "09:30",
         maxHops: Math.max(1, Math.min(8, Number(goalForm.maxHops) || 3)),
-        dailyTurnBudget: Math.max(1, Math.min(50, Number(goalForm.dailyTurnBudget) || 8)),
+        totalTokenBudget: goalForm.totalTokenBudget,
+        dailyTurnBudget: goalForm.totalTokenBudget == null ? Math.max(1, Math.min(50, Number(goalForm.dailyTurnBudget) || 8)) : undefined,
         currentState: goalForm.currentState.trim(),
       };
-      if (editingGoal) {
-        await api.updateGoal(editingGoal.id, payload);
-        notify("长期目标已更新", "success");
-      } else {
-        await api.createGoal(payload);
-        notify("长期目标已创建，调度器将按设定频率自动发起站会", "success");
-      }
+      await api.updateGoal(editingGoal.id, payload);
+      notify("长期目标已更新", "success");
       setGoalModalOpen(false);
       await loadGoals(activeGroup.id);
     } catch (err) {
@@ -1949,7 +1940,9 @@ export default function ChatGroupsView({
                           牵头人：{owner ? `${owner.name} (@${owner.handle})` : "未指定"} · {scheduleLabel}
                         </p>
                         <p className="mt-0.5 text-[10px] text-slate-500">
-                          今日协作 <span className="font-semibold text-indigo-600">{goal.turnsUsedToday}/{goal.dailyTurnBudget}</span> 轮 · 单轮 ≤{goal.maxHops} 跳
+                          {goal.totalTokenBudget != null
+                            ? `累计 ${(goal.totalTokensUsed ?? 0).toLocaleString()} / ${goal.totalTokenBudget.toLocaleString()} Token`
+                            : `今日协作 ${goal.turnsUsedToday}/${goal.dailyTurnBudget} 轮`} · 单轮 ≤{goal.maxHops} 跳
                         </p>
                         {goal.currentState ? (
                           <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap rounded-lg bg-white px-2 py-1.5 text-[10px] leading-4 text-slate-600 ring-1 ring-slate-100">
@@ -2269,18 +2262,27 @@ export default function ChatGroupsView({
         )}
       </Modal>
 
-      {/* 新建 / 编辑长期目标弹窗 */}
+      {goalModalOpen && !editingGoal && (
+        <NewGoalModal groups={groups} employees={employees} fixedGroup={activeGroupId ?? undefined}
+          onClose={() => setGoalModalOpen(false)}
+          onCreated={() => {
+            setGoalModalOpen(false);
+            notify("已生成分工草案，请到长期目标核对并批准", "success");
+            void loadGoals(activeGroupId);
+          }}
+        />
+      )}
       <Modal
-        open={goalModalOpen}
+        open={goalModalOpen && !!editingGoal}
         onClose={() => setGoalModalOpen(false)}
-        title={editingGoal ? `编辑长期目标 · ${editingGoal.title}` : "新建长期目标（自主站会）"}
-        description="设定持续推进的团队目标与每日心跳频率，牵头数字员工将定期巡检并在群内主动 @ 同事协同"
+        title={`编辑长期目标 · ${editingGoal?.title}`}
+        description="修改目标范围或预算需重新审批。已计入的用量会保留。"
         width="max-w-xl"
         footer={
           <>
             <SecondaryButton onClick={() => setGoalModalOpen(false)}>取消</SecondaryButton>
             <PrimaryButton onClick={() => void handleSaveGoal()} disabled={savingGoal}>
-              {savingGoal ? "保存中…" : editingGoal ? "保存目标" : "创建目标"}
+              {savingGoal ? "保存中…" : "保存目标"}
             </PrimaryButton>
           </>
         }
@@ -2394,6 +2396,12 @@ export default function ChatGroupsView({
                 className={inputClass}
               />
             </Field>
+            {goalForm.totalTokenBudget != null ? (
+              <Field label="目标总预算（Token）" hint={`已用 ${(editingGoal?.totalTokensUsed ?? 0).toLocaleString()}`}>
+                <input type="number" min={1} className={inputClass} value={goalForm.totalTokenBudget || ""}
+                  onChange={e => setGoalForm(p => ({ ...p, totalTokenBudget: Number(e.target.value) }))} />
+              </Field>
+            ) : (<>
             <Field label="每日最大自主协作轮次" hint="防烧额度护栏（建议 6~15）">
               <input
                 type="number"
@@ -2406,6 +2414,7 @@ export default function ChatGroupsView({
                 className={inputClass}
               />
             </Field>
+            </>)}
           </div>
           <Field label="当前进展与阻塞看板（AI 每次站会可自动更新）">
             <textarea

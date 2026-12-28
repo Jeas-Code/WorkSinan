@@ -1,3 +1,4 @@
+import NewGoalModal, { BudgetEstimate } from "./goals/NewGoalModal";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
@@ -37,6 +38,7 @@ import type {
   GoalBoardDetail,
   GoalEvent,
   GoalInput,
+  GoalSuggestion,
   GoalMilestone,
   GoalMilestoneInput,
   GoalPlanningPhase,
@@ -185,6 +187,8 @@ export default function GoalsView({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
   const [savingGoal, setSavingGoal] = useState(false);
+  const [conversion, setConversion] = useState<{ key: string; plan: GoalSuggestion }>();
+  const [estimating, setEstimating] = useState(false);
   const [form, setForm] = useState<{
     title: string;
     description: string;
@@ -197,6 +201,7 @@ export default function GoalsView({
     scheduleValue: string;
     maxHops: number;
     dailyTurnBudget: number;
+    totalTokenBudget?: number;
     dailyTokenBudget: number;
     stallTimeoutMinutes: number;
     currentState: string;
@@ -317,12 +322,15 @@ export default function GoalsView({
     [employees],
   );
 
+  const milestoneGroup = groupMap.get(goals.find(g => g.id === msModalGoalId)?.groupId ?? "");
+  const milestoneMembers = enabledEmployees.filter(e =>
+    milestoneGroup && (!milestoneGroup.memberIds.length || milestoneGroup.memberIds.includes(e.id)));
   const selectedGroupMembers = useMemo(() => {
     const grp = groupMap.get(form.groupId);
     if (!grp || grp.memberIds.length === 0) return enabledEmployees;
     const set = new Set(grp.memberIds);
     const list = enabledEmployees.filter((e) => set.has(e.id));
-    return list.length > 0 ? list : enabledEmployees;
+    return list;
   }, [form.groupId, groupMap, enabledEmployees]);
 
   const filteredGoals = useMemo(() => {
@@ -352,7 +360,6 @@ export default function GoalsView({
       (g) => g.status !== "completed" && g.planningPhase === "awaiting_approval",
     ).length;
     const turnsUsed = active.reduce((acc, g) => acc + g.turnsUsedToday, 0);
-    const turnsBudget = active.reduce((acc, g) => acc + g.dailyTurnBudget, 0);
     const tokensUsed = active.reduce((acc, g) => acc + (g.tokensUsedToday ?? 0), 0);
     const nextHeartbeat =
       active
@@ -366,7 +373,6 @@ export default function GoalsView({
       completed,
       awaitingApproval,
       turnsUsed,
-      turnsBudget,
       tokensUsed,
       nextHeartbeat,
     };
@@ -383,32 +389,29 @@ export default function GoalsView({
   };
 
   const openCreateModal = () => {
-    const defaultGroup = groups[0] ?? null;
-    const defaultOwner =
-      defaultGroup && defaultGroup.memberIds.length > 0
-        ? defaultGroup.memberIds[0]
-        : (enabledEmployees[0]?.id ?? "");
     setEditingGoal(null);
-    setForm({
-      title: "",
-      description: "",
-      successCriteria: "",
-      groupId: defaultGroup?.id ?? "",
-      ownerEmployeeId: defaultOwner,
-      status: "active",
-      planningPhase: "planning",
-      scheduleKind: "daily",
-      scheduleValue: "09:30",
-      maxHops: 3,
-      dailyTurnBudget: 8,
-      dailyTokenBudget: 0,
-      stallTimeoutMinutes: 120,
-      currentState: "",
-    });
     setModalOpen(true);
   };
 
+  const conversionKey = JSON.stringify([editingGoal?.id, form.title, form.description, form.successCriteria, form.groupId]);
+  const estimateConversion = async () => {
+    if (!editingGoal || estimating) return;
+    setEstimating(true);
+    try {
+      const plan = await api.suggestGoalPlan({
+        title: form.title, description: form.description, successCriteria: form.successCriteria,
+        groupId: form.groupId, ownerEmployeeId: form.ownerEmployeeId,
+      });
+      setConversion({ key: conversionKey, plan });
+    } catch (err) {
+      notify(errText(err), "error");
+    } finally {
+      setEstimating(false);
+    }
+  };
+
   const openEditModal = (goal: Goal) => {
+    setConversion(undefined);
     setEditingGoal(goal);
     setForm({
       title: goal.title,
@@ -421,7 +424,8 @@ export default function GoalsView({
       scheduleKind: (goal.scheduleKind as "daily" | "weekly" | "interval") || "daily",
       scheduleValue: goal.scheduleValue || "09:30",
       maxHops: goal.maxHops || 3,
-      dailyTurnBudget: goal.dailyTurnBudget || 8,
+      dailyTurnBudget: goal.dailyTurnBudget,
+      totalTokenBudget: goal.totalTokenBudget ?? undefined,
       dailyTokenBudget: goal.dailyTokenBudget ?? 0,
       stallTimeoutMinutes: goal.stallTimeoutMinutes ?? 120,
       currentState: goal.currentState || "",
@@ -430,6 +434,15 @@ export default function GoalsView({
   };
 
   const handleSaveGoal = async () => {
+    if (!editingGoal) return;
+    if (form.totalTokenBudget != null && (!Number.isSafeInteger(form.totalTokenBudget) || form.totalTokenBudget <= 0)) {
+      notify("总预算须为正整数", "error");
+      return;
+    }
+    if (form.totalTokenBudget != null && form.totalTokenBudget <= (editingGoal.totalTokensUsed ?? 0)) {
+      notify("总预算须高于已用量，原有消耗不会重置", "error");
+      return;
+    }
     const title = form.title.trim();
     if (!title) {
       notify("请填写长期目标标题", "error");
@@ -439,7 +452,7 @@ export default function GoalsView({
       notify("请先创建并选择一个聊天群组", "error");
       return;
     }
-    const ownerEmployeeId = form.ownerEmployeeId || selectedGroupMembers[0]?.id || "";
+    const ownerEmployeeId = form.ownerEmployeeId;
     if (!ownerEmployeeId) {
       notify("请为目标指定一位牵头数字员工", "error");
       return;
@@ -455,22 +468,18 @@ export default function GoalsView({
         planningPhase: form.planningPhase,
         groupId: form.groupId,
         ownerEmployeeId,
-        workDir: grp?.defaultWorkDir ?? null,
+        workDir: editingGoal.groupId === form.groupId ? editingGoal.workDir : grp?.defaultWorkDir ?? null,
         scheduleKind: form.scheduleKind,
         scheduleValue: form.scheduleValue.trim() || "09:30",
         maxHops: Math.max(1, Math.min(8, Number(form.maxHops) || 3)),
-        dailyTurnBudget: Math.max(1, Math.min(50, Number(form.dailyTurnBudget) || 8)),
-        dailyTokenBudget: Math.max(0, Math.round(Number(form.dailyTokenBudget) || 0)),
+        totalTokenBudget: form.totalTokenBudget,
+        dailyTurnBudget: form.totalTokenBudget == null ? Math.max(1, Math.min(50, Number(form.dailyTurnBudget) || 8)) : undefined,
+        dailyTokenBudget: form.totalTokenBudget == null ? Math.max(0, Math.round(Number(form.dailyTokenBudget) || 0)) : undefined,
         stallTimeoutMinutes: form.stallTimeoutMinutes === 0 ? 0 : Math.max(5, Math.min(1440, Math.round(form.stallTimeoutMinutes))),
         currentState: form.currentState.trim(),
       };
-      if (editingGoal) {
-        await api.updateGoal(editingGoal.id, payload);
-        notify("长期目标已更新", "success");
-      } else {
-        await api.createGoal(payload);
-        notify("长期目标已创建，调度器将按设定频率自动推进", "success");
-      }
+      await api.updateGoal(editingGoal.id, payload);
+      notify("长期目标已更新", "success");
       setModalOpen(false);
       await loadAll();
       refreshExpandedBoards();
@@ -500,6 +509,8 @@ export default function GoalsView({
       const draft = await api.getGoalBoardDetail(goal.id);
       const lines = draft.milestones.map(m => [
         "M" + m.seq + " " + m.title, m.acceptanceCriteria || "未设置验收标准",
+        "执行 " + (employeeMap.get(m.ownerEmployeeId ?? "")?.name ?? "待分配"),
+        "复核 " + (employeeMap.get(m.reviewerEmployeeId ?? "")?.name ?? "未指定"),
         m.verifyCmd ? "将运行命令 " + m.verifyCmd : "",
         m.requireReview || m.reviewerEmployeeId ? "独立复核" : "未要求独立复核",
       ].filter(Boolean).join(" · "));
@@ -508,7 +519,10 @@ export default function GoalsView({
         message: [
           draft.goal.title, draft.goal.successCriteria,
           "工作目录 " + (draft.goal.workDir || groupMap.get(draft.goal.groupId)?.defaultWorkDir || "工作区默认目录"),
-          "每日 " + draft.goal.dailyTurnBudget + " 轮，Token 预算 " + (draft.goal.dailyTokenBudget || "不限"),
+          draft.goal.totalTokenBudget != null
+            ? `目标总预算 ${draft.goal.totalTokenBudget.toLocaleString()} Token，已用 ${(draft.goal.totalTokensUsed ?? 0).toLocaleString()}，跨日累计`
+            : "每日 " + draft.goal.dailyTurnBudget + " 轮，Token 预算 " + (draft.goal.dailyTokenBudget || "不限"),
+          "目标负责人 " + (employeeMap.get(draft.goal.ownerEmployeeId)?.name ?? draft.goal.ownerEmployeeId),
           "授权本群可用员工在所列阶段执行，CLI 权限由本机工具配置决定。",
           ...lines,
           ...(draft.oversight?.assessments ?? []).map(({ rule: r }) =>
@@ -519,7 +533,7 @@ export default function GoalsView({
       });
       if (!approved) return;
       await api.approveGoalPlan(goal.id, draft.draftVersion, true);
-      notify(`已批准「${goal.title}」执行计划，牵头人已开始推进首个里程碑`, "success");
+      notify(`已批准「${goal.title}」执行计划`, "success");
       await loadAll();
       if (expandedIds[goal.id]) {
         void loadBoardDetail(goal.id);
@@ -762,7 +776,7 @@ export default function GoalsView({
               长期目标总览
             </h1>
             <p className="mt-0.5 text-xs text-slate-500">
-              管理 AI 团队的长期目标、阶段里程碑、计划审批、事件唤醒与每日协作/Token 预算
+              查看团队分工、全程预算、计划审批和阶段交付
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -800,7 +814,7 @@ export default function GoalsView({
             <p className="text-[11px] font-medium text-slate-500">今日自主协作与 Token</p>
             <p className="mt-1 text-xl font-bold text-slate-800">
               {stats.turnsUsed}
-              <span className="text-xs font-normal text-slate-400"> / {stats.turnsBudget || 0} 轮</span>
+              <span className="text-xs font-normal text-slate-400"> 轮</span>
             </p>
             <p className="mt-0.5 text-[10px] text-slate-400">
               今日累计 Token：{formatTokens(stats.tokensUsed)}
@@ -901,8 +915,9 @@ export default function GoalsView({
                 100,
                 Math.round((goal.turnsUsedToday / Math.max(1, goal.dailyTurnBudget)) * 100),
               );
-              const tokenBudget = goal.dailyTokenBudget ?? 0;
-              const tokensUsed = goal.tokensUsedToday ?? 0;
+              const total = goal.totalTokenBudget != null;
+              const tokenBudget = goal.totalTokenBudget ?? goal.dailyTokenBudget ?? 0;
+              const tokensUsed = (total ? goal.totalTokensUsed : goal.tokensUsedToday) ?? 0;
               const tokenPct =
                 tokenBudget > 0 ? Math.min(100, Math.round((tokensUsed / tokenBudget) * 100)) : 0;
               const tokenExceeded = tokenBudget > 0 && tokensUsed >= tokenBudget;
@@ -1122,19 +1137,18 @@ export default function GoalsView({
                       </p>
                     ) : null}
 
-                    {/* 每日轮次 + Token 双预算进度条 */}
                     <div className="mt-3 space-y-2 rounded-xl bg-slate-50 px-3 py-2.5">
                       <div>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="text-slate-600">
-                            今日自主协作轮次：
+                            {total ? "累计协作轮次" : "今日自主协作轮次"}{" "}
                             <span className="font-semibold text-indigo-600">
-                              {goal.turnsUsedToday} / {goal.dailyTurnBudget}
+                              {total ? goal.totalTurnsUsed : `${goal.turnsUsedToday} / ${goal.dailyTurnBudget}`}
                             </span>
                           </span>
                           <span className="text-slate-400">单轮最多 {goal.maxHops} 跳接力</span>
                         </div>
-                        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-200">
+                        {!total && <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-200">
                           <div
                             className={cn(
                               "h-full rounded-full transition-all",
@@ -1146,14 +1160,14 @@ export default function GoalsView({
                             )}
                             style={{ width: `${pct}%` }}
                           />
-                        </div>
+                        </div>}
                       </div>
 
                       {tokenBudget > 0 || tokensUsed > 0 ? (
                         <div className="border-t border-slate-200/70 pt-2">
                           <div className="flex items-center justify-between text-[11px]">
                             <span className="text-slate-600">
-                              今日 Token 消耗：
+                              {total ? "已用 / 目标总预算（Token）" : "今日 Token 消耗"}{" "}
                               <span
                                 className={cn(
                                   "font-semibold",
@@ -1166,10 +1180,10 @@ export default function GoalsView({
                             </span>
                             {tokenExceeded ? (
                               <span className="rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
-                                已触发预算熔断
+                                {total ? "总预算已用完，请调整并重新审批" : "今日预算已用完"}
                               </span>
                             ) : tokenBudget > 0 ? (
-                              <span className="text-slate-400">{tokenPct}%</span>
+                              <span className="text-slate-400">{total && `剩余 ${formatTokens(tokenBudget - tokensUsed)} · `}{tokenPct}%</span>
                             ) : null}
                           </div>
                           {tokenBudget > 0 ? (
@@ -1609,18 +1623,27 @@ export default function GoalsView({
         )}
       </div>
 
-      {/* 新建 / 编辑长期目标弹窗 */}
+      {modalOpen && !editingGoal && (
+        <NewGoalModal groups={groups} employees={employees}
+          onClose={() => setModalOpen(false)}
+          onCreated={() => {
+            setModalOpen(false);
+            notify("已生成分工草案，请到长期目标核对并批准", "success");
+            void loadAll();
+          }}
+        />
+      )}
       <Modal
-        open={modalOpen}
+        open={modalOpen && !!editingGoal}
         onClose={() => setModalOpen(false)}
-        title={editingGoal ? `编辑长期目标 · ${editingGoal.title}` : "新建长期目标（自主推进）"}
-        description="设定持续推进的团队目标、规划审批模式与每日预算护栏，牵头数字员工将按里程碑自动协同"
+        title={`编辑长期目标 · ${editingGoal?.title}`}
+        description="修改目标范围或预算需重新审批。已计入的用量会保留。"
         width="max-w-xl"
         footer={
           <>
             <SecondaryButton onClick={() => setModalOpen(false)}>取消</SecondaryButton>
             <PrimaryButton onClick={() => void handleSaveGoal()} disabled={savingGoal}>
-              {savingGoal ? "保存中…" : editingGoal ? "保存目标" : "创建目标"}
+              {savingGoal ? "保存中…" : "保存目标"}
             </PrimaryButton>
           </>
         }
@@ -1641,10 +1664,8 @@ export default function GoalsView({
                 onChange={(e) => {
                   const gid = e.target.value;
                   const grp = groupMap.get(gid);
-                  const nextOwner =
-                    grp && grp.memberIds.length > 0
-                      ? grp.memberIds[0]
-                      : (enabledEmployees[0]?.id ?? "");
+                  const nextOwner = enabledEmployees.find(emp =>
+                    grp && (!grp.memberIds.length || grp.memberIds.includes(emp.id)))?.id ?? "";
                   setForm((p) => ({
                     ...p,
                     groupId: gid,
@@ -1767,7 +1788,34 @@ export default function GoalsView({
               />
             </Field>
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {editingGoal && editingGoal.totalTokenBudget == null && (
+            <section className="space-y-2 rounded-xl border border-indigo-100 bg-indigo-50/50 p-3 text-xs leading-5 text-slate-600">
+              <p>本目标已记账 {(editingGoal.totalTokensUsed ?? 0).toLocaleString()} Token。切换后保留累计消耗、原分工和工作单，取消两项日上限。保存后需重新批准，不自动切回日预算。</p>
+              {conversion?.key === conversionKey ? (
+                <>
+                  <BudgetEstimate plan={conversion.plan} />
+                  {form.totalTokenBudget == null ? (
+                    <SecondaryButton onClick={() => setForm(p => ({ ...p, totalTokenBudget: conversion.plan.totalTokenBudget }))}>
+                      改用建议总预算
+                    </SecondaryButton>
+                  ) : (
+                    <SecondaryButton onClick={() => setForm(p => ({ ...p, totalTokenBudget: undefined }))}>
+                      取消本次切换
+                    </SecondaryButton>
+                  )}
+                </>
+              ) : form.totalTokenBudget != null ? (
+                <SecondaryButton onClick={() => setForm(p => ({ ...p, totalTokenBudget: undefined }))}>
+                  取消本次切换
+                </SecondaryButton>
+              ) : (
+                <SecondaryButton onClick={() => void estimateConversion()} disabled={estimating}>
+                  {estimating ? "估算中…" : "估算全程预算"}
+                </SecondaryButton>
+              )}
+            </section>
+          )}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="单轮最大 @ 跳数" hint="建议 2~4">
               <input
                 type="number"
@@ -1778,6 +1826,12 @@ export default function GoalsView({
                 className={inputClass}
               />
             </Field>
+            {form.totalTokenBudget != null ? (
+              <Field label="目标总预算（Token）" hint={`已用 ${(editingGoal?.totalTokensUsed ?? 0).toLocaleString()}`}>
+                <input type="number" min={1} className={inputClass} value={form.totalTokenBudget || ""}
+                  onChange={e => setForm(p => ({ ...p, totalTokenBudget: Number(e.target.value) }))} />
+              </Field>
+            ) : (<>
             <Field label="每日协作轮次上限" hint="建议 6~15">
               <input
                 type="number"
@@ -1805,6 +1859,7 @@ export default function GoalsView({
                 className={inputClass}
               />
             </Field>
+            </>)}
             <Field label="停滞告警阈值（分钟）" hint="默认 120，填 0 关闭告警，启用时最少 5 分钟">
               <input
                 type="number"
@@ -1930,16 +1985,15 @@ export default function GoalsView({
             />
           </Field>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="阶段负责人（可选）" hint="留空沿用目标总负责人">
+            <Field label="阶段负责人（可选）" hint="按阶段分工选择">
               <select
                 value={msForm.ownerEmployeeId}
-                onChange={(e) => setMsForm((p) => ({ ...p, ownerEmployeeId: e.target.value }))}
+                onChange={(e) => setMsForm((p) => ({ ...p, ownerEmployeeId: e.target.value,
+                  reviewerEmployeeId: p.reviewerEmployeeId === e.target.value ? "" : p.reviewerEmployeeId }))}
                 className={inputClass}
               >
-                <option value="">沿用目标总负责人</option>
-                {employees
-                  .filter((e) => e.enabled)
-                  .map((emp) => (
+                <option value="">自动匹配</option>
+                {milestoneMembers.map((emp) => (
                     <option key={emp.id} value={emp.id}>
                       {emp.name} (@{emp.handle}){emp.role ? ` · ${emp.role}` : ""}
                     </option>
@@ -1959,8 +2013,8 @@ export default function GoalsView({
                 className={inputClass}
               >
                 <option value="">不指定（开启复核时自动选审核岗）</option>
-                {employees
-                  .filter((e) => e.enabled)
+                {milestoneMembers
+                  .filter(e => e.id !== msForm.ownerEmployeeId)
                   .map((emp) => (
                     <option key={emp.id} value={emp.id}>
                       {emp.name} (@{emp.handle}){emp.role ? ` · ${emp.role}` : ""}

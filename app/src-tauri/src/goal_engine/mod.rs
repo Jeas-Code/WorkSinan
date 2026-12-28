@@ -3,6 +3,7 @@ pub(crate) static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 pub mod handoff;
 pub mod planner;
 pub mod policy;
+pub mod recommend;
 use crate::db::{self, Goal, GoalMilestone, Task};
 use rusqlite::{params, Connection};
 use serde_json::json;

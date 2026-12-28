@@ -59,10 +59,14 @@ const MIGRATIONS: &[Migration] = &[
         c.execute_batch(include_str!("../goal_engine/v32.sql"))
             .map_err(|e| e.to_string())
     }),
+    (33, |c| {
+        c.execute_batch(include_str!("../goal_engine/v33.sql"))
+            .map_err(|e| e.to_string())
+    }),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 32;
+pub const LATEST_VERSION: i64 = 33;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))

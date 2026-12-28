@@ -923,6 +923,8 @@ pub struct DigestGoalItem {
     pub schedule_value: String,
     pub turns_used_today: i64,
     pub daily_turn_budget: i64,
+    pub total_token_budget: Option<i64>,
+    pub total_tokens_used: i64,
     pub max_hops: i64,
     pub current_state: String,
     pub last_heartbeat_at: Option<String>,
@@ -1042,6 +1044,8 @@ fn build_daily_digest_goals(
                 schedule_value: g.schedule_value,
                 turns_used_today: g.turns_used_today,
                 daily_turn_budget: g.daily_turn_budget,
+                total_token_budget: g.total_token_budget,
+                total_tokens_used: g.total_tokens_used,
                 max_hops: g.max_hops,
                 current_state: g.current_state,
                 last_heartbeat_at: g.last_heartbeat_at,
@@ -1260,6 +1264,7 @@ mod tests {
                 current_state: Some("常规推进中".to_string()),
                 planning_phase: None,
                 daily_token_budget: None,
+                total_token_budget: None,
                 stall_timeout_minutes: None,
             },
         )
@@ -1281,6 +1286,7 @@ mod tests {
                 current_state: Some("[[NEED_HUMAN]] 请确认发布窗口".to_string()),
                 planning_phase: None,
                 daily_token_budget: None,
+                total_token_budget: None,
                 stall_timeout_minutes: None,
             },
         )

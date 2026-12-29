@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
   ClipboardCheck,
@@ -15,7 +15,7 @@ import {
   Upload,
 } from "lucide-react";
 import { api } from "../lib/api";
-import { useTauriEvent, useTauriEvents } from "../lib/useTauriEvent";
+import { useTauriEvent } from "../lib/useTauriEvent";
 import type {
   Bootstrap,
   DigitalEmployee,
@@ -27,6 +27,7 @@ import type {
 } from "../lib/types";
 import { cn, errText } from "../lib/utils";
 import {
+  Modal,
   EmptyState,
   inputClass,
   PrimaryButton,
@@ -46,6 +47,7 @@ import {
   summarizeDependencies,
 } from "./tasks/autonomyHelpers";
 import { PipelineBatchCard } from "./tasks/PipelineBatchCard";
+import { TaskViews } from "./tasks/TaskViews";
 import { TaskCard } from "./tasks/TaskCard";
 import { TaskFormModal } from "./tasks/TaskFormModal";
 import { TaskDetailDrawer } from "./tasks/TaskDetailDrawer";
@@ -64,17 +66,28 @@ interface Props {
   refreshBootstrap: () => Promise<void>;
   notify: (message: string, tone?: ToastTone) => void;
   initialTaskId?: string | null;
+  initialCreate?: boolean;
+  initialReview?: boolean;
+  onConsumeCreate?: () => void;
+  onConsumeReview?: () => void;
   onConsumeInitialTaskId?: () => void;
   onOpenGoals?: () => void;
   onOpenGroup?: (groupId: string) => void;
 }
 
-const TASK_PROGRESS_EVENTS = ["task-updated", "task-output"] as const;
+// 仅保留当前运行期间的浏览位置，避免将任务检索词写入工作区或浏览器存储。
+const taskPositions = new Map<string, {
+  filter: FilterKey;
+  keyword: string;
+  top: number;
+  loaded: number;
+}>();
 
 export default function TasksView({
   bootstrap,
   notify,
   initialTaskId,
+  initialCreate,initialReview,onConsumeCreate,onConsumeReview,
   onConsumeInitialTaskId,
   onOpenGoals,
   onOpenGroup,
@@ -82,8 +95,13 @@ export default function TasksView({
   const confirm = useConfirm();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  const [filter, setFilter] = useState<FilterKey>("all");
-  const [keyword, setKeyword] = useState("");
+  const [position] = useState(() => taskPositions.get(bootstrap.workspaceRoot));
+  const [filter, setFilter] = useState<FilterKey>(position?.filter ?? "all");
+  const [keyword, setKeyword] = useState(position?.keyword ?? "");
+  const listRef = useRef<HTMLDivElement>(null);
+  const restorePosition = useRef(position);
+  const taskRows = useRef(tasks);
+  taskRows.current = tasks;
   const [total, setTotal] = useState(0);
   const [counts, setCounts] = useState<TaskStatusCounts>({
     all: 0,
@@ -97,9 +115,17 @@ export default function TasksView({
   const pageSize = 50;
   const [loadingMore, setLoadingMore] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
+  const [showViews,setShowViews]=useState(false);
   const [showPlaybook, setShowPlaybook] = useState(false);
   const [showAdvisor, setShowAdvisor] = useState(false);
   const [showReviewInbox, setShowReviewInbox] = useState(false);
+  const [waiver,setWaiver]=useState<{task:TaskItem;items:TaskItem[]}|null>(null);
+  const [reason,setReason]=useState("");
+  const [related,setRelated]=useState<TaskItem[]>([]);
+  useEffect(()=>{
+    if(initialCreate){setShowCreate(true);onConsumeCreate?.();}
+    if(initialReview){setShowReviewInbox(true);onConsumeReview?.();}
+  },[initialCreate,initialReview,onConsumeCreate,onConsumeReview]);
   const [openConflictCount, setOpenConflictCount] = useState(0);
   const [showImport, setShowImport] = useState(false);
   const [showExport, setShowExport] = useState(false);
@@ -150,21 +176,52 @@ export default function TasksView({
   // 请求序号：快速切换筛选 / 连续输入关键词时，只认最后一次请求的结果，
   // 否则先发出的慢请求可能后到达，把界面刷成过期的列表。
   const requestSeq = useRef(0);
+  const lastQuery = useRef(position ? JSON.stringify([position.filter, position.keyword]) : "");
+  useLayoutEffect(() => {
+    const container = listRef.current;
+    return () => {
+      if (!container || restorePosition.current) return;
+      taskPositions.set(bootstrap.workspaceRoot, {
+        filter: queryRef.current.filter,
+        keyword: queryRef.current.keyword,
+        top: container.scrollTop,
+        loaded: loadedRef.current,
+      });
+    };
+  }, [bootstrap.workspaceRoot]);
+  useLayoutEffect(() => {
+    if (loading || !restorePosition.current || !listRef.current) return;
+    const saved = restorePosition.current;
+    if (saved.filter === filter && saved.keyword === keyword) listRef.current.scrollTop = saved.top;
+    restorePosition.current = undefined;
+  }, [loading, filter, keyword]);
+  const activeDetailId=detail?.taskId;
 
   const loadTasks = useCallback(
     async (options: { append?: boolean; size?: number } = {}) => {
       const { filter: currentFilter, keyword: currentKeyword } = queryRef.current;
-      const limit = options.size ?? queryRef.current.pageSize;
-      const offset = options.append ? loadedRef.current : 0;
+      const key=JSON.stringify([currentFilter,currentKeyword]);
+      const sameQuery = key === lastQuery.current;
+      const append = options.append && sameQuery;
+      const limit = options.size ?? (sameQuery ? Math.max(loadedRef.current, restorePosition.current?.loaded ?? 0, pageSize) : pageSize);
+      const offset = append ? loadedRef.current : 0;
       const seq = ++requestSeq.current;
       try {
-        const page = await api.listTasks({
-          keyword: currentKeyword.trim() || undefined,
-          status: currentFilter === "all" ? undefined : currentFilter,
-          limit,
-          offset,
+        const fetchPage=(start:number,size:number)=>api.listTasks({
+          keyword:currentKeyword.trim()||undefined,
+          status:currentFilter==="all"?undefined:currentFilter,
+          limit:Math.min(500,size),offset:start,
         });
-        if (seq !== requestSeq.current) return;
+        const page=await fetchPage(offset,limit);
+        while(!append && page.items.length<Math.min(page.total,limit)){
+          if(seq!==requestSeq.current)return;
+          const next=await fetchPage(page.items.length,limit-page.items.length);
+          if(!next.items.length)break;
+          page.items.push(...next.items);
+        }
+        if (seq !== requestSeq.current || currentFilter !== queryRef.current.filter || currentKeyword !== queryRef.current.keyword) return;
+        if (!sameQuery && listRef.current) listRef.current.scrollTop = 0;
+        lastQuery.current = key;
         setTotal(page.total);
         setCounts(page.statusCounts);
         mergeWorkDirHistory(
@@ -173,7 +230,7 @@ export default function TasksView({
             .filter((path): path is string => Boolean(path)),
         );
         setTasks((prev) => {
-          if (!options.append) return page.items;
+          if (!append) return page.items;
           const seen = new Set(prev.map((task) => task.id));
           return [...prev, ...page.items.filter((task) => !seen.has(task.id))];
         });
@@ -218,9 +275,20 @@ export default function TasksView({
     void loadTasks();
     setDigestTick((n) => n + 1);
   });
-  useTauriEvents(TASK_PROGRESS_EVENTS, () => {
+  useTauriEvent<{taskId:string;status:string;progress:number}>("task-updated", (event) => {
+    const item = taskRows.current.find(row => row.id === event.taskId);
+    if (event.status === "running" && item?.status === "running") {
+      if (item.progress !== event.progress) {
+        setTasks(rows => rows.map(row => row.id === event.taskId && row.status === "running"
+          ? { ...row, progress: event.progress } : row));
+      }
+      return;
+    }
     void loadTasks();
-    setDigestTick((n) => n + 1);
+    setDigestTick(n => n + 1);
+  });
+  useTauriEvent("task-output", () => {
+    setDigestTick(n => n + 1);
   }, { debounceMs: 150 });
   const loadEmployees = useCallback(async () => {
     try {
@@ -258,11 +326,20 @@ export default function TasksView({
     return map;
   }, [employees]);
 
+  useEffect(()=>{
+    let active=true;
+    const loaded = new Set(tasks.map(t=>t.id));
+    const ids=new Set(tasks.flatMap(t=>t.dependsOn??[]).filter(id=>!loaded.has(id)));
+    if(activeDetailId && !loaded.has(activeDetailId)) ids.add(activeDetailId);
+    if (!ids.size){setRelated([]);return;}
+    void api.tasksById([...ids]).then(rows=>{if(active)setRelated(rows)}).catch(err=>{if(active)notify(errText(err),"error")});
+    return ()=>{active=false};
+  },[tasks,activeDetailId,notify]);
   const taskMap = useMemo(() => {
-    const map = new Map<string, TaskItem>();
+    const map = new Map<string, TaskItem>(related.map(t=>[t.id,t]));
     for (const item of tasks) map.set(item.id, item);
     return map;
-  }, [tasks]);
+  }, [tasks,related]);
 
   // 始终从最新 tasks 列表解析抽屉内展示的任务，避免后台状态变更后抽屉停留在旧快照
   const activeDetailTask = useMemo(
@@ -272,24 +349,20 @@ export default function TasksView({
 
   // 从群聊点击关联任务跳转而来时，自动定位并打开该任务的详情抽屉
   useEffect(() => {
-    if (!initialTaskId || loading) return;
-    const hit = taskMap.get(initialTaskId);
-    if (hit) {
-      setDetail({
-        taskId: hit.id,
-        fallbackTask: hit,
-        tab: hit.status === "running" ? "log" : "artifacts",
-      });
-      onConsumeInitialTaskId?.();
-      return;
-    }
-    if (filter !== "all" || keyword.trim() !== "") {
-      setFilter("all");
-      setKeyword("");
-      return;
-    }
-    onConsumeInitialTaskId?.();
-  }, [initialTaskId, loading, taskMap, filter, keyword, onConsumeInitialTaskId]);
+    if (!initialTaskId) return;
+    let active=true;
+    void api.tasksById([initialTaskId]).then(([hit])=>{
+      if(!active)return;
+      if(!hit){notify("任务不存在或已移除","error");return;}
+      if(hit.status==="waiting_review" && hit.clarificationQuestion){
+        setClarifyTarget(hit);
+        return;
+      }
+      setDetail({taskId:hit.id,fallbackTask:hit,tab:hit.status==="running"?"log":"artifacts"});
+    }).catch(error=>{if(active)notify(errText(error),"error")})
+      .finally(()=>{if(active)onConsumeInitialTaskId?.()});
+    return ()=>{active=false};
+  }, [initialTaskId,notify,onConsumeInitialTaskId]);
 
   const downstreamMap = useMemo(() => countDownstreamDependents(tasks), [tasks]);
 
@@ -333,13 +406,20 @@ export default function TasksView({
         notify("该任务还没有分配 AI 工具，请先创建时选择或重新创建任务", "error");
         return;
       }
+      const unresolved=(task.dependsOn??[]).filter(id=>taskMap.get(id)?.status!=="done");
+      if(unresolved.length){
+        if(unresolved.some(id=>!task.weakDependsOn?.includes(id)||!taskMap.has(id))){
+          notify("请先完成强依赖或修复缺失的前置任务","error");return;
+        }
+        setReason("");setWaiver({task,items:unresolved.map(id=>taskMap.get(id)!)});return;
+      }
       void runAction(
         task,
         () => api.dispatchTask(task.id, task.assignedTool),
         "任务已派发，正在后台执行",
       );
     },
-    [notify, runAction],
+    [notify, runAction,taskMap],
   );
 
   const handleAbort = useCallback(
@@ -422,8 +502,9 @@ export default function TasksView({
   ) => {
     setBusyId(task.id);
     try {
-      await api.reviewTask(task.id, approved, note, archiveToKnowledge);
-      notify(
+      const warning=await api.reviewTask(task.id, approved, note, archiveToKnowledge,task.revision);
+      if(warning)notify((approved?"已通过。":"已打回。")+warning,"error");
+      else notify(
         approved
           ? archiveToKnowledge
             ? "任务审核通过并已沉淀至知识库"
@@ -449,8 +530,9 @@ export default function TasksView({
   ) => {
     setBusyId(task.id);
     try {
-      await api.answerClarification(task.id, answer, dispatchNow);
-      notify(
+      const failure=await api.answerClarification(task.id, answer, dispatchNow,task.revision);
+      if(failure)notify("回复已保存，派发未完成："+failure,"error");
+      else notify(
         dispatchNow ? "已回复澄清并重新派发任务" : "已保存回复，任务已回到待办",
         "success",
       );
@@ -501,7 +583,8 @@ export default function TasksView({
               创建待办、挂载知识上下文，交给本地 AI 工具执行并审核产物
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <SecondaryButton onClick={()=>setShowViews(true)}>多视图与批量操作</SecondaryButton>
             <SecondaryButton onClick={() => void loadTasks()}>
               <RefreshCw size={14} /> 刷新
             </SecondaryButton>
@@ -598,12 +681,12 @@ export default function TasksView({
         </div>
         {total > tasks.length ? (
           <p className="mt-2 text-[11px] text-slate-400">
-            已加载 {tasks.length} / {total} 条，滚动到底部或点击「加载更多」查看更早的任务
+            已加载 {tasks.length} / {total} 条，点击「加载更多」查看更早的任务
           </p>
         ) : null}
       </header>
 
-      <div className="flex-1 space-y-3 overflow-y-auto px-8 py-6">
+      <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto px-8 py-6">
         <DailyDigestBanner
           refreshSignal={digestTick}
           onOpenReviewFilter={() => setFilter("waiting_review")}
@@ -613,12 +696,10 @@ export default function TasksView({
           onTasksMutated={() => void loadTasks()}
           notify={notify}
           onSelectClarification={(taskId) => {
-            const hit = tasks.find((item) => item.id === taskId);
-            if (hit) {
-              setClarifyTarget(hit);
-            } else {
-              setFilter("waiting_review");
-            }
+            void api.tasksById([taskId]).then(([hit])=>{
+              if(hit?.clarificationQuestion)setClarifyTarget(hit);
+              else notify("该问题已处理或已移除","info");
+            }).catch(e=>notify(errText(e),"error"));
           }}
         />
         {loading ? (
@@ -720,6 +801,20 @@ export default function TasksView({
         </div>
       ) : null}
 
+      {waiver && <Modal open title="提前执行 · 仅本次有效" onClose={()=>setWaiver(null)}
+        footer={<><SecondaryButton onClick={()=>setWaiver(null)}>继续等待</SecondaryButton>
+        <PrimaryButton disabled={!reason.trim()} onClick={()=>{
+          setWaiver(null);
+          void runAction(waiver.task,()=>api.waiveAndRun(waiver.task,reason.trim(),waiver.items.map(t=>[t.id,t.revision??0])),"已记录放行原因并派发");
+        }}>确认放行</PrimaryButton></>}>
+        <p className="mb-3 text-sm">以下弱依赖尚未完成，其结果不会提供给本次执行。</p>
+        {waiver.items.map(t=><p key={t.id} className="mb-2 text-sm font-medium">{t.title}</p>)}
+        <input className={inputClass} placeholder="填写本次放行原因" aria-label="放行原因" value={reason} onChange={e=>setReason(e.target.value)}/>
+      </Modal>}
+      <TaskViews open={showViews} onClose={()=>setShowViews(false)}
+        onOpen={task=>{setShowViews(false);handleOpenDetail(task,task.status==="running"?"log":"artifacts")}}
+        onReview={task=>{setShowViews(false);if(task.clarificationQuestion)setClarifyTarget(task);else setReviewTarget(task)}}
+        notify={notify} onChanged={()=>void loadTasks()}/>
       <TaskFormModal
         open={showCreate || editTask !== null}
         task={editTask}
@@ -742,7 +837,7 @@ export default function TasksView({
           initialTab={detail.tab}
           origin={detail.origin}
           onClose={() => setDetail(null)}
-          onReview={(task) => setReviewTarget(task)}
+          onReview={(task) => task.clarificationQuestion ? setClarifyTarget(task) : setReviewTarget(task)}
           onCopyAttachments={(task) => void copyAttachments(task)}
           notify={notify}
         />
@@ -795,7 +890,7 @@ export default function TasksView({
         onClose={() => setShowReviewInbox(false)}
         notify={notify}
         onOpenTaskDetail={(task) => handleOpenDetail(task, "artifacts")}
-        onOpenTaskReview={(task) => setReviewTarget(task)}
+        onOpenTaskReview={(task) => task.clarificationQuestion ? setClarifyTarget(task) : setReviewTarget(task)}
         onChanged={() => {
           void loadTasks();
           void loadInboxSummary();

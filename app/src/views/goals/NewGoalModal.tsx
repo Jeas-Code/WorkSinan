@@ -2,6 +2,8 @@ import { assignStages, type Pick } from "./assignStages";
 import { useEffect, useState } from "react";
 import { Field, inputClass, Modal, PrimaryButton, SecondaryButton } from "../../components/ui";
 import { api } from "../../lib/api";
+import { useSavedDraft } from "../../lib/useSavedDraft";
+import { projectsApi, type Project } from "../../lib/projects";
 import type { ChatGroup, DigitalEmployee, Goal, GoalSuggestion } from "../../lib/types";
 import { errText } from "../../lib/utils";
 
@@ -28,15 +30,18 @@ type Props = {
   groups: ChatGroup[];
   employees: DigitalEmployee[];
   fixedGroup?: string;
+  fixedProject?: string;
   onClose: () => void;
   onCreated: (goal: Goal) => void;
 };
 
-export default function NewGoalModal({ groups, employees, fixedGroup, onClose, onCreated }: Props) {
+export default function NewGoalModal({ groups, employees, fixedGroup, fixedProject, onClose, onCreated }: Props) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [successCriteria, setCriteria] = useState("");
   const [groupId, setGroup] = useState(fixedGroup ?? "");
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState(fixedProject ?? "");
   const [customBudget, setBudget] = useState<number>();
   const [lead, setLead] = useState("");
   const [picks, setPicks] = useState<Record<string, Pick>>({});
@@ -49,6 +54,36 @@ export default function NewGoalModal({ groups, employees, fixedGroup, onClose, o
   const [result, setResult] = useState<{ key: string; plan?: GoalSuggestion; error?: string }>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const saved = useSavedDraft({
+    kind: "goal", scope: JSON.stringify([fixedProject, fixedGroup]), title: title.trim() || "新建长期目标",
+    value: { title, description, successCriteria, groupId, projectId, customBudget, lead, picks,
+      scheduleKind, scheduleValue, maxHops, stall, currentState, paused },
+    empty: !title && !description && !successCriteria && !currentState && !projectId && !customBudget &&
+      !lead && !paused && groupId === (fixedGroup ?? "") && !Object.keys(picks).length &&
+      scheduleKind === "daily" && scheduleValue === "09:30" && maxHops === 3 && stall === 120,
+    restore: data => {
+      setTitle(data.title);
+      setDescription(data.description);
+      setCriteria(data.successCriteria);
+      setGroup(fixedGroup ?? data.groupId);
+      setProjectId(fixedProject ?? data.projectId);
+      setBudget(data.customBudget);
+      setLead(data.lead);
+      setPicks(data.picks);
+      setKind(data.scheduleKind);
+      setSchedule(data.scheduleValue);
+      setHops(data.maxHops);
+      setStall(data.stall);
+      setState(data.currentState);
+      setPaused(data.paused);
+    },
+  });
+  useEffect(() => {
+    let live = true;
+    void projectsApi.list().then(items => { if (live) setProjects(items.filter(p => !p.archived)); })
+      .catch(e => { if (live) setError(errText(e)); });
+    return () => { live = false; };
+  }, []);
   const key = JSON.stringify([title, description, successCriteria, groupId]);
   useEffect(() => {
     if (!title.trim()) return;
@@ -75,15 +110,20 @@ export default function NewGoalModal({ groups, employees, fixedGroup, onClose, o
   const ready = group && owner && validBudget && validSchedule && stages.length > 0;
   async function save() {
     if (!ready || !group || !owner || saving) return;
+    const project = projects.find(p => p.id === projectId);
+    if (projectId && !project) { setError("该项目不可用或已归档，请重新选择。"); return; }
+    const finish = saved.submission();
     setSaving(true);
     setError("");
     try {
       const goal = await api.createGoal({
         title: title.trim(), description: description.trim(), successCriteria: successCriteria.trim(),
-        groupId: group.id, ownerEmployeeId: owner, workDir: group.defaultWorkDir,
+        groupId: group.id, ownerEmployeeId: owner, projectId: projectId || null,
+        workDir: project?.workDir ?? group.defaultWorkDir,
         totalTokenBudget: budget, status: paused ? "paused" : "active", planningPhase: "awaiting_approval",
         scheduleKind, scheduleValue, maxHops, stallTimeoutMinutes: stall, currentState,
       }, stages);
+      finish();
       onCreated(goal);
     } catch (e) { setError(errText(e)); setSaving(false); }
   }
@@ -96,7 +136,14 @@ export default function NewGoalModal({ groups, employees, fixedGroup, onClose, o
         <SecondaryButton onClick={onClose} disabled={saving}>取消</SecondaryButton>
         <PrimaryButton onClick={() => void save()} disabled={!ready || saving}>{saving ? "保存中…" : "创建待审批计划"}</PrimaryButton>
       </>}>
-      <div className="space-y-4">
+      <fieldset className="min-w-0 space-y-4" disabled={saving}>
+        {saved.status && <p className="text-xs text-slate-500" role="status">{saved.status}</p>}
+        <Field label="所属项目">
+          <select className={inputClass} value={projectId} disabled={!!fixedProject} onChange={e => setProjectId(e.target.value)}>
+            <option value="">未归属</option>
+            {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </Field>
         <Field label="目标标题">
           <input value={title} onChange={e => setTitle(e.target.value)} placeholder="例如，写一份公司财税业务咨询指南" className={inputClass} />
         </Field>
@@ -180,7 +227,7 @@ export default function NewGoalModal({ groups, employees, fixedGroup, onClose, o
             <label className="text-xs text-slate-600"><input type="checkbox" checked={paused} onChange={e => setPaused(e.target.checked)} /> 创建后暂停巡检</label>
           </div>
         </details>
-      </div>
+      </fieldset>
     </Modal>
   );
 }

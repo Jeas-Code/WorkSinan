@@ -10,7 +10,7 @@ pub const DEFAULT_MAX_REWORKS: i64 = 2;
 /// 审查员自动打回返工的硬上限，避免无限循环
 pub const MAX_REWORKS_CAP: i64 = 5;
 
-const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id, COALESCE(rework_count,0), COALESCE(max_reworks,2), goal_id, milestone_id";
+const TASK_COLUMNS: &str = "id, title, COALESCE(description,''), status, assigned_tool, auto_run, COALESCE(context_doc_ids,'[]'), output_dir, progress, review_note, reviewed_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(tags,'[]'), work_dir, COALESCE(attachments,'[]'), COALESCE(priority,0), COALESCE(depends_on,'[]'), verify_cmd, COALESCE(auto_approve,0), COALESCE(max_retries,0), COALESCE(retry_count,0), clarification_question, clarification_answer, employee_id, source_group_id, source_message_id, COALESCE(rework_count,0), COALESCE(max_reworks,2), goal_id, milestone_id, project_id, autonomy_mode, revision, blocked, source_key, topic_id, weak_depends_on, scheduled_at";
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let ctx: String = row.get(6)?;
@@ -35,7 +35,9 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         work_dir: row.get(14)?,
         attachments: serde_json::from_str(&attachments).unwrap_or_default(),
         priority: row.get(16)?,
-        depends_on: serde_json::from_str(&depends_on).unwrap_or_default(),
+        depends_on: serde_json::from_str(&depends_on).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         verify_cmd: row.get(18)?,
         auto_approve: row.get::<_, i64>(19)? != 0,
         max_retries: row.get(20)?,
@@ -49,6 +51,14 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         source_message_id: row.get(26)?,
         goal_id: row.get(29)?,
         milestone_id: row.get(30)?,
+        scheduled_at: row.get(38)?,
+        project_id: row.get(31)?,
+        autonomy_mode: row.get(32)?,
+        revision: row.get(33)?,
+        blocked: row.get(34)?,
+        source_key: row.get(35)?,
+        topic_id: row.get(36)?,
+        weak_depends_on: serde_json::from_str(&row.get::<_, String>(37)?).unwrap_or_default(),
     })
 }
 
@@ -112,12 +122,38 @@ pub fn detect_dependency_cycle(
 }
 
 pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
+    let mut scoped;
+    let task = if task.source_message_id.is_some() {
+        scoped = task.clone();
+        super::chat_topics::bind_source(conn, &mut scoped)?;
+        &scoped
+    } else {
+        task
+    };
+    let mut inherited;
+    let task = if let Some(goal) = task.goal_id.as_deref() {
+        let owner: Option<String> = conn
+            .query_row("SELECT project_id FROM goals WHERE id=?1", [goal], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        if task.project_id.is_some() && task.project_id != owner {
+            return Err("任务与目标所属项目不一致".into());
+        }
+        inherited = task.clone();
+        inherited.project_id = owner;
+        &inherited
+    } else {
+        task
+    };
     let depends_json =
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id, rework_count, max_reworks, goal_id, milestone_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+        "INSERT INTO tasks (id, title, description, status, assigned_tool, auto_run, context_doc_ids, output_dir, progress, review_note, reviewed_at, created_at, updated_at, tags, work_dir, attachments, priority, depends_on, verify_cmd, auto_approve, max_retries, retry_count, employee_id, source_group_id, source_message_id, rework_count, max_reworks, goal_id, milestone_id,project_id,autonomy_mode,weak_depends_on,blocked,source_key,topic_id,scheduled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)",
         params![
             task.id,
             task.title,
@@ -147,7 +183,8 @@ pub fn insert_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.rework_count.max(0),
             task.max_reworks.clamp(0, MAX_REWORKS_CAP),
             task.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            task.milestone_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            task.milestone_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            task.project_id,task.autonomy_mode,serde_json::to_string(&task.weak_depends_on).map_err(|e|e.to_string())?,task.blocked,task.source_key,task.topic_id,task.scheduled_at
         ],
     )
     .map_err(|e| format!("创建任务失败: {e}"))?;
@@ -160,7 +197,7 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
         serde_json::to_string(&normalize_depends_on(&task.depends_on, Some(&task.id)))
             .unwrap_or_else(|_| "[]".to_string());
     conn.execute(
-        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17, goal_id=COALESCE(goal_id,?18), milestone_id=COALESCE(milestone_id,?19) WHERE id=?8",
+        "UPDATE tasks SET title=?1, description=?2, assigned_tool=?3, auto_run=?4, context_doc_ids=?5, updated_at=?6, tags=?7, work_dir=?9, review_note=NULL, reviewed_at=NULL, attachments=?10, priority=?11, depends_on=?12, verify_cmd=?13, auto_approve=?14, max_retries=?15, retry_count=0, employee_id=?16, rework_count=0, max_reworks=?17, goal_id=COALESCE(goal_id,?18), milestone_id=COALESCE(milestone_id,?19), project_id=?20, autonomy_mode=?21,weak_depends_on=?22,scheduled_at=?23 WHERE id=?8",
         params![
             task.title,
             task.description,
@@ -180,7 +217,8 @@ pub fn update_task(conn: &Connection, task: &Task) -> Result<(), String> {
             task.employee_id,
             task.max_reworks.clamp(0, MAX_REWORKS_CAP),
             task.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            task.milestone_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            task.milestone_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            task.project_id,task.autonomy_mode,serde_json::to_string(&task.weak_depends_on).map_err(|e|e.to_string())?,task.scheduled_at
         ],
     )
     .map_err(|e| format!("更新任务失败: {e}"))?;
@@ -226,11 +264,14 @@ pub fn list_tasks_by_goal(
 /// 失败或验收未通过时递增重试计数，并把原因写入 review_note，状态退回 todo 等候自动重跑
 pub fn increment_task_retry(conn: &Connection, id: &str, reason: &str) -> Result<i64, String> {
     let now = now_string();
-    conn.execute(
-        "UPDATE tasks SET status='todo', progress=0, retry_count=COALESCE(retry_count,0)+1, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
+    let changed=conn.execute(
+        "UPDATE tasks SET status='todo', progress=0, retry_count=COALESCE(retry_count,0)+1, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3 AND status IN ('todo','running') AND blocked IS NULL AND clarification_question IS NULL",
         params![reason, now, id],
     )
     .map_err(|e| format!("更新任务重试状态失败: {e}"))?;
+    if changed != 1 {
+        return Err("任务已变化，未入队重试".into());
+    }
     let count: i64 = conn
         .query_row(
             "SELECT COALESCE(retry_count,0) FROM tasks WHERE id=?1",
@@ -292,11 +333,14 @@ pub fn set_task_clarification_question(
 pub fn answer_task_clarification(conn: &Connection, id: &str, answer: &str) -> Result<(), String> {
     let now = now_string();
     let note = format!("人工澄清回复：{}", answer.trim());
-    conn.execute(
-        "UPDATE tasks SET status='todo', progress=0, clarification_question=NULL, clarification_answer=?1, review_note=?2, reviewed_at=?3, updated_at=?3 WHERE id=?4",
+    let changed=conn.execute(
+        "UPDATE tasks SET status='todo', progress=0, clarification_question=NULL, clarification_answer=?1, review_note=?2, reviewed_at=?3, updated_at=?3 WHERE id=?4 AND status='waiting_review' AND clarification_question IS NOT NULL",
         params![answer.trim(), note, now, id],
     )
     .map_err(|e| format!("保存澄清回复失败: {e}"))?;
+    if changed != 1 {
+        return Err("问题已处理或任务状态已变化，请刷新".into());
+    }
     Ok(())
 }
 
@@ -320,20 +364,33 @@ fn attachments_to_json(items: &[Attachment]) -> String {
 
 pub fn apply_review(conn: &Connection, id: &str, approved: bool, note: &str) -> Result<(), String> {
     let now = now_string();
-    if approved {
-        conn.execute(
-            "UPDATE tasks SET status='done', progress=100, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
-            params![note, now, id],
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status=?1, progress=?2, review_note=?3, reviewed_at=?4, updated_at=?4
+         WHERE id=?5 AND status='waiting_review' AND clarification_question IS NULL",
+            params![
+                if approved { "done" } else { "todo" },
+                if approved { 100 } else { 0 },
+                note,
+                now,
+                id
+            ],
         )
-    } else {
-        conn.execute(
-            "UPDATE tasks SET status='todo', progress=0, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
-            params![note, now, id],
-        )
+        .map_err(|e| format!("审核任务失败: {e}"))?;
+    if changed != 1 {
+        return Err("任务尚待澄清或审核状态已变化，请刷新".into());
     }
-    .map_err(|e| format!("审核任务失败: {e}"))?;
     notify_goal(conn, id);
 
+    Ok(())
+}
+
+pub fn auto_complete(conn: &Connection, id: &str, note: &str) -> Result<(), String> {
+    let changed=conn.execute("UPDATE tasks SET status='done',progress=100,review_note=?1,reviewed_at=?2,updated_at=?2 WHERE id=?3 AND status='running' AND auto_approve=1 AND clarification_question IS NULL",params![note,now_string(),id]).map_err(|e|e.to_string())?;
+    if changed != 1 {
+        return Err("任务状态变化，自动验收已失效".into());
+    }
+    notify_goal(conn, id);
     Ok(())
 }
 
@@ -356,6 +413,11 @@ pub fn requeue_task_for_rework(
     enable_auto_run: bool,
 ) -> Result<i64, String> {
     let now = now_string();
+    if get_task(conn, id)?
+        .is_some_and(|t| t.clarification_question.is_some() || t.blocked.is_some())
+    {
+        return Err("请先处理澄清或阻塞事项".into());
+    }
     if enable_auto_run {
         conn.execute(
             "UPDATE tasks SET status='todo', progress=0, auto_run=1, rework_count=COALESCE(rework_count,0)+1, review_note=?1, reviewed_at=?2, updated_at=?2 WHERE id=?3",
@@ -391,7 +453,7 @@ pub fn escalate_task_rework_limit(conn: &Connection, id: &str, note: &str) -> Re
 }
 
 pub fn auto_pending(c: &Connection) -> Result<Vec<Task>, String> {
-    let mut stmt=c.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status='todo' AND auto_run=1 ORDER BY priority DESC,created_at,id")).map_err(|e|e.to_string())?;
+    let mut stmt=c.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status='todo' AND blocked IS NULL AND auto_run=1 ORDER BY priority DESC,created_at,id")).map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([], task_from_row)
         .map_err(|e| e.to_string())?;
@@ -401,7 +463,7 @@ pub fn auto_pending(c: &Connection) -> Result<Vec<Task>, String> {
 
 pub fn pending_tasks(conn: &Connection, limit: i64) -> Result<Vec<Task>, String> {
     let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'todo' ORDER BY priority DESC, created_at ASC LIMIT ?1"
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'todo' AND blocked IS NULL AND project_id IS NULL ORDER BY priority DESC, created_at ASC LIMIT ?1"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -470,11 +532,14 @@ pub fn set_task_dispatch(
     assigned_tool: &str,
     output_dir: &str,
 ) -> Result<(), String> {
-    conn.execute(
-        "UPDATE tasks SET status='running', assigned_tool=?1, output_dir=?2, progress=5, updated_at=?3 WHERE id=?4",
+    let changed=conn.execute(
+        "UPDATE tasks SET status='running', assigned_tool=?1, output_dir=?2, progress=5, updated_at=?3 WHERE id=?4 AND status IN ('todo','failed') AND blocked IS NULL AND clarification_question IS NULL",
         params![assigned_tool, output_dir, now_string(), id],
     )
     .map_err(|e| format!("更新任务派发信息失败: {e}"))?;
+    if changed != 1 {
+        return Err("任务已运行或状态已变化".into());
+    }
     Ok(())
 }
 
@@ -646,7 +711,7 @@ pub fn search_tasks(
                OR (?1 = 'closed' AND status = 'done')
                OR status = ?1)
           AND (?2 IS NULL
-               OR title LIKE ?2 ESCAPE '\\'
+               OR id LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\'
                OR COALESCE(description,'') LIKE ?2 ESCAPE '\\'
                OR COALESCE(assigned_tool,'') LIKE ?2 ESCAPE '\\')
           AND (?3 IS NULL
@@ -715,7 +780,7 @@ pub fn list_tasks_for_export(
                 OR (?1 = 'closed' AND status = 'done')
                 OR status = ?1)
            AND (?2 IS NULL
-                OR title LIKE ?2 ESCAPE '\\'
+                OR id LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\'
                 OR COALESCE(description,'') LIKE ?2 ESCAPE '\\'
                 OR COALESCE(assigned_tool,'') LIKE ?2 ESCAPE '\\')
            AND (?3 IS NULL

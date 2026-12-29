@@ -84,6 +84,9 @@ pub(super) async fn process_message(state: &Arc<McpShared>, message: Value) -> O
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Err(reason) = super::scope::check_external(state, &name, &arguments) {
+                return Some(rpc_result(id, tool_error(reason)));
+            }
             let result = call_tool(state, &name, &arguments).await;
             Some(rpc_result(id, result))
         }

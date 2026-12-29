@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { projectsApi, type Project } from "../../lib/projects";
 import { useConfirm } from "../../lib/confirm";
 import { useTauriEvent } from "../../lib/useTauriEvent";
 import type {
@@ -596,6 +597,9 @@ export function PlaybookModal({
 }) {
   const confirm = useConfirm();
   const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState("");
+  const project = projects.find(p => p.id === projectId);
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [selectedId, setSelectedId] = useState("code_fix_pipeline");
   const [topic, setTopic] = useState("");
@@ -634,11 +638,16 @@ export function PlaybookModal({
     if (!open) return;
     setMode("run");
     void loadPlaybooks();
+    let active = true;
+    void projectsApi.list().then(items => {
+      if (active) setProjects(items.filter(p => !p.archived));
+    }).catch(e => { if (active) notify(errText(e), "error"); });
     api
       .listEmployees(true)
-      .then(setEmployees)
-      .catch(() => setEmployees([]));
-  }, [open, loadPlaybooks]);
+      .then(list => { if (active) setEmployees(list); })
+      .catch(() => { if (active) setEmployees([]); });
+    return () => { active = false; };
+  }, [open, loadPlaybooks, notify]);
 
   const openCreateEditor = () => {
     setEditingId(null);
@@ -679,6 +688,10 @@ export function PlaybookModal({
   const handleSaveDraft = async () => {
     if (!draftName.trim()) {
       notify("请填写流水线名称", "error");
+      return;
+    }
+    if (draftSteps.some(step => !step.title.trim())) {
+      notify("有未命名步骤，请填写标题或移除该步骤。", "error");
       return;
     }
     const validSteps = normalizePlaybookDraftSteps(draftSteps);
@@ -730,9 +743,14 @@ export function PlaybookModal({
       notify("请填写流水线目标或主题", "error");
       return;
     }
+    if (projectId && !project) {
+      notify("原项目已失效，请重新选择。", "error");
+      return;
+    }
     setSubmitting(true);
     try {
       const tasks = await api.runPlaybook({
+        projectId: projectId || null,
         playbookId: selectedId,
         topic: topic.trim(),
         workDir: workDir.trim() || null,
@@ -816,6 +834,22 @@ export function PlaybookModal({
               </SecondaryButton>
             </div>
 
+            <div aria-label="依赖链预览" className="flex items-center gap-2 overflow-x-auto rounded-xl border border-slate-200 bg-slate-50 p-3">
+              {draftSteps.map((step, i) => {
+                const employee = employees.find(item => item.id === step.employeeId);
+                return <Fragment key={i}>
+                  {i > 0 && <ArrowRight size={14} className="shrink-0 text-slate-400" />}
+                  <button type="button" onClick={() => document.getElementById(`ws-playbook-step-${i}`)?.focus()}
+                    title="定位到阶段标题"
+                    className="min-w-32 max-w-48 shrink-0 rounded-lg border border-indigo-100 bg-white p-2 text-left text-xs text-indigo-800">
+                    <span className="block truncate font-semibold">{i + 1} · {step.title || "未命名"}</span>
+                    <span className="mt-1 block truncate text-slate-500">
+                      {employee?.name ?? (step.assignedTool || "自动路由")} · {step.autoApprove ? "自动验收" : "人工验收"}
+                    </span>
+                  </button>
+                </Fragment>;
+              })}
+            </div>
             <div className="space-y-2.5">
               {draftSteps.map((step, idx) => (
                 <div
@@ -868,6 +902,7 @@ export function PlaybookModal({
                   <div className="grid grid-cols-2 gap-2.5">
                     <Field label="子任务标题">
                       <input
+                        id={`ws-playbook-step-${idx}`}
                         value={step.title}
                         onChange={(e) => updateStep(idx, { title: e.target.value })}
                         placeholder="例如：梳理方案与影响范围"
@@ -1082,6 +1117,16 @@ export function PlaybookModal({
           })}
         </div>
 
+        <Field label="所属项目" hint="所有阶段继承同一个项目">
+          <select value={projectId} onChange={e => {
+            const next = projects.find(p => p.id === e.target.value);
+            if (!workDir || workDir === project?.workDir) setWorkDir(next?.workDir ?? "");
+            setProjectId(e.target.value);
+          }} className={inputClass}>
+            <option value="">未归属</option>
+            {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </Field>
         <Field label="流水线目标 / 主题">
           <input
             value={topic}

@@ -1,7 +1,7 @@
 import { GoalDeliveriesButton } from "./goals/GoalDeliveriesButton";
 import { canHoldStandup, standupHint } from "./goals/goalPolicy";
 import NewGoalModal from "./goals/NewGoalModal";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
@@ -13,10 +13,13 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AtSign,
   BookPlus,
+  Bookmark,
+  Quote,
   Bot,
   Brain,
   ChevronUp,
   Copy,
+  Forward,
   ExternalLink,
   FileText,
   FolderOpen,
@@ -38,6 +41,13 @@ import {
   X,
 } from "lucide-react";
 import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
+import { DraftWorkspace } from "../lib/drafts";
+import { favoriteKey, isComposingMessage, matchMessage, quoteMessage, readFavorites, sameConversation } from "./chatTopicScope";
+import { ChatTopicBar } from "./ChatTopicBar";
+import { ChatForwardModal } from "./ChatForwardModal";
+import { useSavedDraft } from "../lib/useSavedDraft";
+import { projectsApi, type Project } from "../lib/projects";
+import type { ChatTopic } from "../lib/types";
 import { api } from "../lib/api";
 import { employeeSummary, matchesEmployee } from "../lib/employeeDirectory";
 import { useConfirm } from "../lib/confirm";
@@ -151,7 +161,36 @@ export default function ChatGroupsView({
     },
     [onActiveGroupChange],
   );
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [rawMessages, setMessages] = useState<ChatMessage[]>([]);
+  const [forwarding, setForwarding] = useState<ChatMessage | null>(null);
+  const [topics, setTopics] = useState<ChatTopic[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [chosenTopic, setChosenTopic] = useState<ChatTopic | null>(null);
+  const [unreadTopics, setUnreadTopics] = useState<Set<string>>(new Set());
+  const [topicRefresh, setTopicRefresh] = useState(0);
+  const refreshTopics = () => setTopicRefresh(n => n + 1);
+  const activeTopic = chosenTopic?.groupId === activeGroupId ? chosenTopic : null;
+  const activeTopicId = activeTopic?.id ?? null;
+  const scope = JSON.stringify([activeGroupId, activeTopicId]);
+  const session = useMemo(() => ({ scope }), [scope]);
+  const scopeRef = useRef(session);
+  scopeRef.current = session;
+  const messageRequest = useRef(0);
+  const messages = useMemo(() => rawMessages.filter(m => sameConversation(m, activeGroupId, activeTopicId)), [rawMessages, activeGroupId, activeTopicId]);
+
+  useEffect(() => {
+    if (!activeGroupId) return;
+    let current = true;
+    Promise.all([api.listChatTopics(activeGroupId), projectsApi.list()]).then(([items, choices]) => {
+      if (!current) return;
+      setTopics(items);
+      setProjects(choices);
+      setChosenTopic(prev => items.find(item => item.id === prev?.id) ?? null);
+    }).catch(e => { if (current) notify(errText(e), "error"); });
+    return () => { current = false; };
+  }, [activeGroupId, topicRefresh, notify]);
+  useTauriEvent("chat-topics-changed", refreshTopics);
+  useTauriEvent("projects-changed", refreshTopics);
   const [msgLimit, setMsgLimit] = useState(50);
   const [loadingMoreMsgs, setLoadingMoreMsgs] = useState(false);
   const [liveProgress, setLiveProgress] = useState<Record<string, ExecutionProgressState>>({});
@@ -183,7 +222,7 @@ export default function ChatGroupsView({
     [composerHeight],
   );
   const [sending, setSending] = useState(false);
-  const [showInspector, setShowInspector] = useState(true);
+  const [showInspector, setShowInspector] = useState(() => window.innerWidth >= 1280);
   // 正在重新编辑的用户消息 ID（发送后替换原消息并重新触发相关员工）
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   // 用户消息右键菜单
@@ -238,7 +277,8 @@ export default function ChatGroupsView({
     content: string;
   } | null>(null);
   // 长期目标（每日心跳 + A2A 自主协同）
-  const [goals, setGoals] = useState<Goal[]>([]);
+  const [groupGoals, setGoals] = useState<Goal[]>([]);
+  const goals = groupGoals.filter(g => g.groupId === activeGroupId && (g.projectId ?? null) === (activeTopic?.projectId ?? null));
   const [goalModalOpen, setGoalModalOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
   const [savingGoal, setSavingGoal] = useState(false);
@@ -290,6 +330,15 @@ export default function ChatGroupsView({
     [groups, activeGroupId],
   );
 
+  const groupDraft = useSavedDraft({
+    kind: "group", scope, enabled: !!activeGroup && !editingMessageId,
+    title: [activeGroup?.name, activeTopic?.name].filter(Boolean).join(" / "),
+    value: { draft, pendingAttachments },
+    empty: !draft.trim() && !pendingAttachments.length,
+    reset: () => { setDraft(""); setPendingAttachments([]); },
+    restore: data => { setDraft(data.draft); setPendingAttachments(data.pendingAttachments); },
+  });
+  const workDir = activeTopic ? activeTopic.workDir : projects.length ? null : activeGroup?.defaultWorkDir;
   const activeMembers = useMemo(() => {
     if (!activeGroup) return [];
     const enabled = employees.filter((e) => e.enabled);
@@ -345,16 +394,18 @@ export default function ChatGroupsView({
 
   const loadMessages = useCallback(
     async (groupId: string, limit: number) => {
+      const seq = ++messageRequest.current;
       try {
-        const list = await api.listChatMessages(groupId, limit);
+        const list = await api.listChatMessages(groupId, limit, activeTopicId);
+        if (seq !== messageRequest.current || scopeRef.current !== session) return;
         setMessages(list);
       } catch (error) {
-        notify(`加载群聊消息失败：${errText(error)}`, "error");
+        if (seq === messageRequest.current) notify(`加载群聊消息失败：${errText(error)}`, "error");
       } finally {
-        setLoadingMoreMsgs(false);
+        if (seq === messageRequest.current) setLoadingMoreMsgs(false);
       }
     },
-    [notify],
+    [notify, session, activeTopicId],
   );
 
   useEffect(() => {
@@ -363,13 +414,26 @@ export default function ChatGroupsView({
 
   useEffect(() => {
     setMsgLimit(50);
+    setForwarding(null);
+    setMessages([]);
+    setLiveProgress({});
+    setPreviewModal(null);
+    setLogModal(null);
+    setKnowledgeModal(null);
+    setMentionQuery(null);
+    setSending(false);
+    setUnreadTopics(prev => {
+      const next = new Set(prev);
+      next.delete(scope);
+      return next;
+    });
     setEditingMessageId(null);
     savedDraftRef.current = null;
     setMessageMenu(null);
     setQueuedMessageIds(new Set());
     setAbortingIds(new Set());
     isNearBottomRef.current = true;
-  }, [activeGroupId]);
+  }, [scope]);
 
   useEffect(() => {
     if (!activeGroupId) {
@@ -405,7 +469,7 @@ export default function ChatGroupsView({
     }
     try {
       const list = await api.listGoals(groupId);
-      setGoals(list);
+      if (activeGroupIdRef.current === groupId) setGoals(list);
     } catch {
       // 忽略静默加载异常
     }
@@ -544,10 +608,15 @@ export default function ChatGroupsView({
     void loadBase();
   });
   useTauriEvent("goals-changed", () => {
+    refreshTopics();
     if (activeGroupId) void loadGoals(activeGroupId);
   });
   useTauriEvent<ChatMessage>("chat-message-created", (msg) => {
-    if (msg.groupId !== activeGroupId) return;
+    if (msg.topicId && !topics.some(t => t.id === msg.topicId)) refreshTopics();
+    if (!sameConversation(msg, activeGroupId, activeTopicId)) {
+      if (msg.status === "done") setUnreadTopics(prev => new Set(prev).add(JSON.stringify([msg.groupId, msg.topicId ?? null])));
+      return;
+    }
     setMessages((prev) =>
       prev.some((item) => item.id === msg.id) ? prev : [...prev, msg],
     );
@@ -558,7 +627,10 @@ export default function ChatGroupsView({
     }
   });
   useTauriEvent<ChatMessage>("chat-message-updated", (msg) => {
-    if (msg.groupId !== activeGroupId) return;
+    if (!sameConversation(msg, activeGroupId, activeTopicId)) {
+      if (msg.status === "done" || msg.status === "failed") setUnreadTopics(prev => new Set(prev).add(JSON.stringify([msg.groupId, msg.topicId ?? null])));
+      return;
+    }
     setMessages((prev) => prev.map((item) => (item.id === msg.id ? msg : item)));
     if (msg.status !== "running" && msg.status !== "streaming") {
       setLiveProgress((prev) => {
@@ -570,14 +642,15 @@ export default function ChatGroupsView({
     }
   });
   useTauriEvent<ChatChunkEvent>("chat-message-chunk", (chunk) => {
-    if (chunk.groupId !== activeGroupId) return;
+    if (chunk.groupId !== activeGroupId || !messages.some(m => m.id === chunk.messageId)) return;
     setLiveProgress((prev) => ({
       ...prev,
       [chunk.messageId]: applyChunkToExecutionState(prev[chunk.messageId], chunk),
     }));
   });
-  useTauriEvent<{ groupId: string }>("chat-messages-cleared", (payload) => {
-    if (payload.groupId === activeGroupId) {
+  useTauriEvent<{ groupId: string; topicId?: string }>("chat-messages-cleared", (payload) => {
+    if (payload.groupId === activeGroupId && (payload.topicId ?? null) === activeTopicId) {
+      messageRequest.current++;
       setMessages([]);
       setLiveProgress({});
       setQueuedMessageIds(new Set());
@@ -702,6 +775,7 @@ export default function ChatGroupsView({
         title,
         knowledgeModal.messageIds,
         tags,
+        activeTopicId,
       );
       notify(`已沉淀至知识库：${doc.title}`, "success");
       setKnowledgeModal(null);
@@ -796,12 +870,12 @@ export default function ChatGroupsView({
     if (!activeGroup) return;
     const ok = await confirm({
       title: "清空聊天记录",
-      message: `确定清空「${activeGroup.name}」的全部消息吗？`,
+      message: `确定清空「${activeGroup.name} / ${activeTopic?.name ?? "公共讨论"}」的全部消息吗？`,
       danger: true,
     });
     if (!ok) return;
     try {
-      await api.clearChatMessages(activeGroup.id);
+      await api.clearChatMessages(activeGroup.id, activeTopicId);
       notify("已清空群聊记录", "success");
     } catch (error) {
       notify(errText(error), "error");
@@ -840,6 +914,7 @@ export default function ChatGroupsView({
         multiple: false,
         title: "选择要插入消息的本地目录",
       });
+      if (scopeRef.current !== session) return;
       if (typeof picked === "string" && picked.trim()) {
         setDraft((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${picked} `);
         inputRef.current?.focus();
@@ -889,7 +964,7 @@ export default function ChatGroupsView({
           } satisfies PendingAttachment;
         }),
       );
-      setPendingAttachments((prev) => [...prev, ...items]);
+      if (scopeRef.current === session) setPendingAttachments((prev) => [...prev, ...items]);
     } catch (error) {
       notify(`读取附件失败：${errText(error)}`, "error");
     }
@@ -946,6 +1021,7 @@ export default function ChatGroupsView({
       });
       if (!picked) return;
       const list = Array.isArray(picked) ? picked : [picked];
+      if (scopeRef.current !== session) return;
       setPendingAttachments((prev) => {
         const added: PendingAttachment[] = [];
         for (const path of list) {
@@ -962,14 +1038,14 @@ export default function ChatGroupsView({
   const openChatAttachment = async (messageId: string, att: Attachment) => {
     try {
       const content = await api.readChatAttachment(messageId, att.id);
-      setPreviewModal({ name: att.name, kind: att.kind, content });
+      if (scopeRef.current === session) setPreviewModal({ name: att.name, kind: att.kind, content });
     } catch (error) {
       notify(errText(error), "info");
     }
   };
 
   const handleSend = async () => {
-    if (!activeGroup || sending) return;
+    if (!activeGroup || sending || activeTopic?.archived || session !== scopeRef.current) return;
     const text = draft.trim();
     if (!text && pendingAttachments.length === 0) return;
     if (editingMessageId && !text) return;
@@ -979,6 +1055,7 @@ export default function ChatGroupsView({
       if (editingMessageId) {
         // 重新编辑：替换原消息内容，后端会中止并移除旧回复、按新内容重新触发相关员工
         const updated = await api.editChatMessage(activeGroup.id, editingMessageId, text);
+        if (scopeRef.current !== session) return;
         setMessages((prev) =>
           prev.map((item) => (item.id === updated.id ? updated : item)),
         );
@@ -999,7 +1076,9 @@ export default function ChatGroupsView({
           ? { name: item.name, path: item.path }
           : { name: item.name, dataBase64: item.dataBase64 },
       );
-      const res = await api.sendChatMessage(activeGroup.id, text, files);
+      const finish = groupDraft.submission();
+      const res = await api.sendChatMessage(activeGroup.id, text, files, activeTopicId);
+      if (!finish() || scopeRef.current !== session) return;
       setDraft("");
       setPendingAttachments([]);
       setMessages((prev) =>
@@ -1011,11 +1090,12 @@ export default function ChatGroupsView({
     } catch (error) {
       notify(errText(error), "error");
     } finally {
-      setSending(false);
+      if (scopeRef.current === session) setSending(false);
     }
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (isComposingMessage(event)) return;
     if (mentionQuery !== null && mentionOptions.length > 0) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -1141,6 +1221,7 @@ export default function ChatGroupsView({
     if (!ok) return;
     try {
       await api.deleteChatMessage(msg.id);
+      if (scopeRef.current !== session) return;
       setMessages((prev) =>
         prev.filter((item) => item.id !== msg.id && item.replyToId !== msg.id),
       );
@@ -1158,6 +1239,7 @@ export default function ChatGroupsView({
     if (!activeGroup) return;
     try {
       const log = await api.getChatMessageLog(activeGroup.id, msg.id);
+      if (scopeRef.current !== session) return;
       const emp = employeeMap.get(msg.senderId);
       setLogModal({
         title: `运行日志 · ${emp?.name ?? "数字员工"}`,
@@ -1169,6 +1251,71 @@ export default function ChatGroupsView({
   };
 
   const orderedMessages = useMemo(() => orderChatMessages(messages), [messages]);
+
+  const workspace = useContext(DraftWorkspace);
+  const favoritesKey = favoriteKey(workspace, activeGroupId, activeTopicId);
+  const [savedFavorites, setSavedFavorites] = useState<{ key: string; ids: Set<string> }>();
+  const favorites = useMemo(() => savedFavorites?.key === favoritesKey
+    ? savedFavorites.ids : readFavorites(favoritesKey), [favoritesKey, savedFavorites]);
+  const [searchText, setSearchText] = useState("");
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [located, setLocated] = useState("");
+  useEffect(() => {
+    setSearchText("");
+    setOnlyFavorites(false);
+    setLocated("");
+  }, [favoritesKey]);
+  const speaker = (m: ChatMessage) => m.senderType === "user" ? "我"
+    : m.senderType === "system" ? "系统" : employeeMap.get(m.senderId)?.name ?? "数字员工";
+  const matches = onlyFavorites || searchText.trim()
+    ? orderedMessages.filter(m => (!onlyFavorites || favorites.has(m.id)) && matchMessage(m, speaker(m), searchText))
+    : [];
+  const matchIndex = matches.findIndex(m => m.id === located);
+  const locate = (direction: number) => {
+    if (!matches.length) return;
+    const index = matchIndex < 0 ? (direction === 1 ? 0 : matches.length - 1)
+      : (matchIndex + direction + matches.length) % matches.length;
+    const id = matches[index].id;
+    setLocated(id);
+    const el = document.getElementById("ws-chat-msg-" + id);
+    el?.scrollIntoView({ block: "center" });
+  };
+  const toggleFavorite = (id: string) => {
+    const next = readFavorites(favoritesKey);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    try {
+      localStorage.setItem(favoritesKey, JSON.stringify([...next]));
+      setSavedFavorites({ key: favoritesKey, ids: next });
+      setLocated("");
+    } catch { notify("本机收藏写入失败，请检查可用空间", "error"); }
+  };
+  const messageActions = (m: ChatMessage) => (
+    <span className="inline-flex items-center gap-1 text-[11px]">
+      <button type="button" className={cn("inline-flex items-center gap-1 rounded px-1.5 py-1 hover:bg-slate-100",
+        favorites.has(m.id) ? "text-amber-700" : "text-slate-500")}
+        aria-pressed={favorites.has(m.id)} onClick={() => toggleFavorite(m.id)}>
+        <Bookmark size={12} fill={favorites.has(m.id) ? "currentColor" : "none"} />
+        {favorites.has(m.id) ? "已收藏" : "收藏"}
+      </button>
+      {!activeTopic?.archived && !editingMessageId && m.content.trim() && (
+        <button type="button" onClick={() => {
+          setDraft(prev => quoteMessage(speaker(m), m.content) + prev);
+          setMentionQuery(null);
+          inputRef.current?.focus();
+        }} title="引用前 200 字，不唤醒原消息中的员工"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-slate-500 hover:bg-slate-100">
+          <Quote size={12} />引用
+        </button>
+      )}
+      {activeTopic && !activeTopic.archived && m.status === "done" && m.content.trim() && (
+        <button type="button" onClick={() => setForwarding(m)}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-slate-500 hover:bg-slate-100">
+          <Forward size={12} />转发
+        </button>
+      )}
+    </span>
+  );
 
   const recentLinkedTasks = useMemo(() => {
     const ids: string[] = [];
@@ -1354,12 +1501,12 @@ export default function ChatGroupsView({
                   <h2 className="truncate text-sm font-semibold text-slate-900">
                     {activeGroup.name}
                   </h2>
-                  {activeGroup.defaultWorkDir ? (
+                  {workDir ? (
                     <span
                       className="hidden max-w-xs truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-500 sm:inline-block"
-                      title={activeGroup.defaultWorkDir}
+                      title={workDir}
                     >
-                      {activeGroup.defaultWorkDir}
+                      {workDir}
                     </span>
                   ) : null}
                 </div>
@@ -1372,7 +1519,7 @@ export default function ChatGroupsView({
               <div className="flex shrink-0 items-center gap-1.5">
                 <SecondaryButton
                   onClick={() => openSaveKnowledgeModal()}
-                  disabled={messages.length === 0}
+                  disabled={messages.length === 0 || activeTopic?.archived}
                   className="px-2.5 py-1.5"
                   title="将当前群最近对话一键整理沉淀到知识库"
                 >
@@ -1381,7 +1528,7 @@ export default function ChatGroupsView({
                 <SecondaryButton onClick={() => openEditGroup(activeGroup)} className="px-2.5 py-1.5">
                   <Pencil size={12} /> 群设置
                 </SecondaryButton>
-                <SecondaryButton onClick={() => void handleClearMessages()} className="px-2.5 py-1.5">
+                <SecondaryButton onClick={() => void handleClearMessages()} disabled={activeTopic?.archived} className="px-2.5 py-1.5">
                   <Trash2 size={12} /> 清空
                 </SecondaryButton>
                 <button
@@ -1400,6 +1547,34 @@ export default function ChatGroupsView({
               </div>
             </header>
 
+            <ChatTopicBar key={activeGroup.id} groupId={activeGroup.id}
+              topics={topics.filter(t => t.groupId === activeGroup.id)} projects={projects} topic={activeTopic}
+              notify={notify} onChoose={setChosenTopic} onRefresh={refreshTopics}
+              unread={new Set(["", ...topics.map(t => t.id)].filter(id => unreadTopics.has(JSON.stringify([activeGroup.id, id || null]))))} />
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white/80 px-5 py-1.5 text-xs">
+              <input type="search" value={searchText} aria-label="搜索已加载消息"
+                className="min-w-32 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5"
+                placeholder="搜索正文、发送者、附件名或任务 ID"
+                onChange={event => { setSearchText(event.target.value); setLocated(""); }}
+                onKeyDown={event => {
+                  if (!isComposingMessage(event) && event.key === "Enter") locate(event.shiftKey ? -1 : 1);
+                }} />
+              <button type="button" aria-pressed={onlyFavorites}
+                className={cn("rounded-lg px-2 py-1.5", onlyFavorites ? "bg-amber-100 text-amber-900" : "text-slate-600 hover:bg-slate-100")}
+                onClick={() => { setOnlyFavorites(prev => !prev); setLocated(""); }}>
+                只看收藏
+              </button>
+              <span className="text-slate-500">本话题已加载 {messages.length} 条{msgLimit === 500 ? "（上限 500）" : ""}</span>
+              {onlyFavorites || searchText.trim() ? <>
+                <span aria-live="polite">{matches.length ? (matchIndex < 0 ? matches.length + " 条匹配" : (matchIndex + 1) + " / " + matches.length) : "无匹配"}</span>
+                <button type="button" disabled={!matches.length} className="text-indigo-600 disabled:text-slate-400" onClick={() => locate(-1)}>上一条</button>
+                <button type="button" disabled={!matches.length} className="text-indigo-600 disabled:text-slate-400" onClick={() => locate(1)}>下一条</button>
+                {messages.length >= msgLimit && msgLimit < 500 &&
+                  <button type="button" className="text-indigo-600" disabled={loadingMoreMsgs}
+                    onClick={() => {setLoadingMoreMsgs(true);setMsgLimit(n => Math.min(500,n + 50));}}>加载更早</button>}
+              </> : null}
+            </div>
             {/* 消息列表 */}
             <div
               ref={messagesScrollRef}
@@ -1442,7 +1617,7 @@ export default function ChatGroupsView({
                   </p>
                 </div>
               ) : (
-                orderedMessages.map((msg) => {
+                (onlyFavorites ? matches : orderedMessages).map((msg) => {
                   const isUser = msg.senderType === "user";
                   const isSystem = msg.senderType === "system";
                   const emp = !isUser && !isSystem ? employeeMap.get(msg.senderId) : undefined;
@@ -1453,7 +1628,9 @@ export default function ChatGroupsView({
                     const msgAtts = msg.attachments ?? [];
                     const isQueued = queuedMessageIds.has(msg.id);
                     return (
-                      <div key={msg.id} className="flex flex-col items-end gap-1.5">
+                      <div key={msg.id} id={"ws-chat-msg-" + msg.id}
+                      style={located === msg.id ? { outline: "2px solid #6366f1", outlineOffset: 4, borderRadius: 8 } : undefined}
+                      className="flex flex-col items-end gap-1.5">
                         <div
                           onContextMenu={(event) => openMessageMenu(event, msg)}
                           className="max-w-[78%] cursor-context-menu rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-3 text-xs leading-6 text-white shadow-sm"
@@ -1486,6 +1663,7 @@ export default function ChatGroupsView({
                             {msg.createdAt}
                           </div>
                         </div>
+                        {messageActions(msg)}
                         {isQueued ? (
                           <div className="inline-flex items-center gap-2 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] text-amber-700">
                             <Loader2 size={10} className="animate-spin" />
@@ -1505,16 +1683,21 @@ export default function ChatGroupsView({
 
                   if (isSystem) {
                     return (
-                      <div key={msg.id} className="flex justify-center">
+                      <div key={msg.id} id={"ws-chat-msg-" + msg.id}
+                      style={located === msg.id ? { outline: "2px solid #6366f1", outlineOffset: 4, borderRadius: 8 } : undefined}
+                      className="flex justify-center">
                         <div className="max-w-[80%] rounded-full border border-slate-200 bg-white/90 px-3.5 py-1.5 text-center text-[11px] text-slate-500 shadow-sm">
                           {msg.content}
+                          {messageActions(msg)}
                         </div>
                       </div>
                     );
                   }
 
                   return (
-                    <div key={msg.id} className="flex items-start gap-2.5">
+                    <div key={msg.id} id={"ws-chat-msg-" + msg.id}
+                      style={located === msg.id ? { outline: "2px solid #6366f1", outlineOffset: 4, borderRadius: 8 } : undefined}
+                      className="flex items-start gap-2.5">
                       <div
                         className={cn(
                           "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs font-semibold text-white shadow-sm",
@@ -1588,6 +1771,7 @@ export default function ChatGroupsView({
                           {/* 底部快捷操作栏（隐藏原始工具调用 JSON，详情统一在运行日志查看） */}
                           {!isRunning && msg.senderType === "employee" ? (
                             <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
+                              {messageActions(msg)}
                               {msg.content.trim() ? (
                                 <button
                                   type="button"
@@ -1608,7 +1792,7 @@ export default function ChatGroupsView({
                                   >
                                     <BookPlus size={11} /> 沉淀知识库
                                   </button>
-                                  {activeGroup.defaultWorkDir ? (
+                                  {!projects.length && activeGroup.defaultWorkDir ? (
                                     <button
                                       type="button"
                                       onClick={() => void handleSaveToProjectMemory(msg)}
@@ -1805,6 +1989,7 @@ export default function ChatGroupsView({
               </div>
               <div className="flex items-end gap-2">
                 <textarea
+                  disabled={activeTopic?.archived}
                   ref={inputRef}
                   value={draft}
                   onChange={(e) => handleDraftChange(e.target.value, e.target.selectionStart)}
@@ -1821,7 +2006,7 @@ export default function ChatGroupsView({
                 <PrimaryButton
                   onClick={() => void handleSend()}
                   disabled={
-                    sending ||
+                    sending || activeTopic?.archived ||
                     (editingMessageId
                       ? !draft.trim()
                       : !draft.trim() && pendingAttachments.length === 0)
@@ -1832,15 +2017,21 @@ export default function ChatGroupsView({
                   发送
                 </PrimaryButton>
               </div>
+              {groupDraft.status && <p className="mt-1 text-xs text-slate-500" role="status">{groupDraft.status}</p>}
             </div>
           </>
         )}
       </section>
 
       {/* 右侧群信息面板 */}
+      {forwarding && activeTopic && !activeTopic.archived && activeTopic.id === forwarding.topicId && (
+        <ChatForwardModal message={forwarding} source={activeTopic} groups={groups}
+          notify={notify} onClose={() => setForwarding(null)} />
+      )}
       {activeGroup && showInspector ? (
-        <aside className="hidden w-64 shrink-0 flex-col border-l border-slate-200 bg-white xl:flex">
+        <aside className="absolute inset-y-0 right-0 z-30 flex w-64 shrink-0 flex-col border-l border-slate-200 bg-white shadow-xl xl:static xl:shadow-none">
           <div className="border-b border-slate-100 px-4 py-3.5">
+            <button type="button" className="float-right xl:hidden" aria-label="关闭群组信息" onClick={() => setShowInspector(false)}><X size={16} /></button>
             <h3 className="text-xs font-semibold text-slate-800">群组信息</h3>
           </div>
           <div className="flex-1 space-y-5 overflow-y-auto p-4">
@@ -2006,7 +2197,7 @@ export default function ChatGroupsView({
             <div>
               <p className="mb-1.5 text-[11px] font-medium text-slate-500">默认项目目录</p>
               <p className="break-all rounded-lg bg-slate-50 p-2.5 font-mono text-[11px] text-slate-600">
-                {activeGroup.defaultWorkDir || "未绑定（可在「群设置」中指定）"}
+                {workDir || "未绑定工作目录"}
               </p>
             </div>
 
@@ -2271,7 +2462,7 @@ export default function ChatGroupsView({
       </Modal>
 
       {goalModalOpen && !editingGoal && (
-        <NewGoalModal groups={groups} employees={employees} fixedGroup={activeGroupId ?? undefined}
+        <NewGoalModal groups={groups} employees={employees} fixedProject={activeTopic?.projectId} fixedGroup={activeGroupId ?? undefined}
           onClose={() => setGoalModalOpen(false)}
           onCreated={() => {
             setGoalModalOpen(false);

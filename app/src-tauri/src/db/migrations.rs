@@ -63,10 +63,30 @@ const MIGRATIONS: &[Migration] = &[
         c.execute_batch(include_str!("../goal_engine/v33.sql"))
             .map_err(|e| e.to_string())
     }),
+    (34, |c| {
+        c.execute_batch(include_str!("v34.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (35, |c| {
+        c.execute_batch(include_str!("v35.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (36, |c| {
+        c.execute_batch(include_str!("v36.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (37, |c| {
+        c.execute_batch(include_str!("v37.sql"))
+            .map_err(|e| e.to_string())
+    }),
+    (38, |c| {
+        c.execute_batch(include_str!("v38.sql"))
+            .map_err(|e| e.to_string())
+    }),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 33;
+pub const LATEST_VERSION: i64 = 38;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -179,7 +199,7 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK;");
                 return Err(format!(
-                    "数据库迁移到 v{target} 失败，已回滚到迁移前状态: {e}"
+                    "数据库迁移到 v{target} 失败，已回滚本次变更，当前版本 v{version}: {e}"
                 ));
             }
         }
@@ -1011,6 +1031,80 @@ mod fts_migration_tests {
     use crate::db;
 
     #[test]
+    fn interruption_after_partial_schema_change_can_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data/work_assistant.db");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            for (v, f) in &MIGRATIONS[..33] {
+                f(&c).unwrap();
+                c.pragma_update(None, "user_version", v).unwrap();
+            }
+            c.execute("INSERT INTO tasks(id,title) VALUES('stable','迁移前')", [])
+                .unwrap();
+            // A late name collision aborts v38 after the ALTERs, not the four committed versions.
+            c.execute_batch("CREATE INDEX idx_quota_run ON quota_logs(task_id);")
+                .unwrap();
+            assert!(run_migrations(&c).unwrap_err().contains("v38"));
+            assert_eq!(user_version(&c).unwrap(), 37);
+            assert!(!column_exists(&c, "task_runs", "recovery_phase").unwrap());
+            c.execute_batch("DROP INDEX idx_quota_run; BEGIN IMMEDIATE; ALTER TABLE task_runs ADD COLUMN recovery_phase TEXT;").unwrap();
+            // Drop a connection with an open migration just like an interrupted process.
+        }
+        let c = init(&path).unwrap();
+        assert_eq!(user_version(&c).unwrap(), LATEST_VERSION);
+        assert_eq!(db::get_task(&c, "stable").unwrap().unwrap().title, "迁移前");
+        assert!(column_exists(&c, "task_runs", "recovery_phase").unwrap());
+        run_migrations(&c).unwrap();
+        assert_eq!(db::task_status_counts(&c).unwrap().all, 1);
+    }
+
+    #[test]
+    fn upgrade_v33_and_rollback_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for (v, f) in &MIGRATIONS[..33] {
+                f(&c).unwrap();
+                c.pragma_update(None, "user_version", v).unwrap();
+            }
+            c.execute(
+                "INSERT INTO tasks(id,title,depends_on) VALUES('old','原有任务','[]')",
+                [],
+            )
+            .unwrap();
+        }
+        let c = init(&path).unwrap();
+        let t = db::get_task(&c, "old").unwrap().unwrap();
+        assert!(t.project_id.is_none() && t.weak_depends_on.is_empty());
+        assert_eq!(user_version(&c).unwrap(), LATEST_VERSION);
+        drop(c);
+        let c = init(&path).unwrap();
+        assert_eq!(db::task_status_counts(&c).unwrap().todo, 1);
+        let copy = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .starts_with("old.db.bak-")
+            })
+            .unwrap()
+            .path();
+        let backup = Connection::open(copy).unwrap();
+        assert_eq!(user_version(&backup).unwrap(), 33);
+        assert_eq!(
+            backup
+                .query_row("SELECT title FROM tasks WHERE id='old'", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "原有任务"
+        );
+    }
+
+    #[test]
     fn v21_preserves_existing_employee_identity_and_permissions() {
         let conn = Connection::open_in_memory().unwrap();
         for (_, migrate) in &MIGRATIONS[..20] {
@@ -1125,7 +1219,10 @@ mod fts_migration_tests {
             Some("是否保留旧接口兼容？")
         );
 
+        assert!(db::apply_review(&conn, &urgent.id, true, "不可误审").is_err());
+        assert!(db::apply_review(&conn, &urgent.id, false, "不可打回").is_err());
         db::answer_task_clarification(&conn, &urgent.id, "保留兼容 30 天").unwrap();
+        assert!(db::answer_task_clarification(&conn, &urgent.id, "旧回复").is_err());
         let resumed = db::get_task(&conn, &urgent.id).unwrap().unwrap();
         assert_eq!(resumed.status, "todo");
         assert!(resumed.clarification_question.is_none());
@@ -1337,7 +1434,7 @@ mod fts_migration_tests {
 
     #[test]
     fn l4_t00_restores_committed_wal_and_rejects_future_schema() {
-        for version in [24, 25, 26] {
+        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pilot.db");
             let source = Connection::open(&path).unwrap();
@@ -1350,6 +1447,12 @@ mod fts_migration_tests {
             }
             source.execute_batch("INSERT INTO tasks(id,title,status,attachments,created_at,updated_at) VALUES('a','before','todo','[]','t','t'); INSERT INTO tasks(id,title,status,depends_on,created_at,updated_at) VALUES('b','after','todo','[\"a\"]','t','t');").unwrap();
             db::insert_run(&source, "a", "test", "cli", "fixture.log").unwrap();
+            source
+                .execute(
+                    "INSERT INTO quota_logs(task_id,tool_key) VALUES('a','test')",
+                    [],
+                )
+                .unwrap();
             let backup = backup_before_migration(&source, &path).unwrap();
             let restore = dir.path().join("restored.db");
             std::fs::copy(backup, &restore).unwrap();
@@ -1359,6 +1462,15 @@ mod fts_migration_tests {
                 vec!["a"]
             );
             assert_eq!(db::list_task_runs(&restored, "a").unwrap().len(), 1);
+            let legacy:bool=restored.query_row("SELECT employee_name_snapshot IS NULL AND role_snapshot IS NULL AND recovery_phase IS NULL FROM task_runs WHERE task_id='a'",[],|r|r.get(0)).unwrap();
+            assert!(legacy);
+            assert!(restored
+                .query_row(
+                    "SELECT run_id IS NULL FROM quota_logs WHERE task_id='a'",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap());
             assert_eq!(user_version(&restored).unwrap(), LATEST_VERSION);
             restored
                 .pragma_update(None, "user_version", LATEST_VERSION + 1)

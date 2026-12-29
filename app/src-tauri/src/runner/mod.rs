@@ -1,4 +1,5 @@
 mod artifacts;
+pub(crate) mod checkpoint;
 mod cloud;
 pub(crate) mod context;
 mod desktop;
@@ -233,14 +234,36 @@ fn fail_before_spawn(
     sink: &Arc<dyn EventSink>,
     message: &str,
 ) {
+    let mut queued = false;
     if let Ok(conn) = db.lock() {
         let _ = db::finish_run(&conn, run_id, -1);
-        let _ = db::set_task_status(&conn, task_id, "failed", Some(0));
+        if checkpoint::mark(&conn, run_id, "not_started").is_ok() {
+            if let Ok(Some(t)) = db::get_task(&conn, task_id) {
+                if t.status == "running"
+                    && t.auto_run
+                    && t.retry_count < t.max_retries
+                    && crate::projects::effective_mode(&conn, &t)
+                        .is_ok_and(|mode| mode != "conservative")
+                {
+                    queued = db::increment_task_retry(&conn, task_id, message).is_ok();
+                }
+            }
+        }
+        if !queued {
+            let _ = db::set_task_status(&conn, task_id, "failed", Some(0));
+        }
     }
     append_log(log_path, &format!("[WorkSinan] {message}"));
     sink.log(task_id, &format!("[WorkSinan] {message}"));
-    sink.status(task_id, "failed", 0);
-    sink.notify("任务派发失败", message);
+    sink.status(task_id, if queued { "todo" } else { "failed" }, 0);
+    sink.notify(
+        if queued {
+            "工具未启动，任务已排入重试"
+        } else {
+            "任务派发失败"
+        },
+        message,
+    );
 }
 
 pub async fn dispatch(
@@ -250,6 +273,27 @@ pub async fn dispatch(
     task_id: String,
     tool_key_override: Option<String>,
     sink: Arc<dyn EventSink>,
+) -> Result<(), String> {
+    dispatch_checked(
+        db_handle,
+        cfg_handle,
+        running,
+        task_id,
+        tool_key_override,
+        sink,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_checked(
+    db_handle: Arc<Mutex<Connection>>,
+    cfg_handle: Arc<RwLock<ConfigBundle>>,
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    task_id: String,
+    tool_key_override: Option<String>,
+    sink: Arc<dyn EventSink>,
+    waiver: Option<crate::projects::Waiver>,
 ) -> Result<(), String> {
     let bundle = cfg_handle
         .read()
@@ -265,8 +309,21 @@ pub async fn dispatch(
 
     let (task, employee, tool_key, tool, fallback_notice, cloud_cfg_opt) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        let task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        let mut task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        if !matches!(task.status.as_str(), "todo" | "failed") {
+            return Err("仅能派发待办或失败任务".into());
+        }
+        checkpoint::guard_restart(&conn, &task)?;
+        crate::projects::guard(&conn, &task, waiver.as_ref())?;
         crate::goal_engine::policy::admission(&conn, &task)?;
+        let conservative = crate::projects::effective_mode(&conn, &task)? == "conservative";
+        task.autonomy_mode = Some(crate::projects::effective_mode(&conn, &task)?);
+        if conservative || !task.auto_run {
+            task.max_retries = 0;
+        }
+        if conservative {
+            task.auto_approve = false;
+        }
         let employee = task
             .employee_id
             .as_deref()
@@ -316,6 +373,9 @@ pub async fn dispatch(
             let mut fallback_notice: Option<String> = None;
             let check = db::evaluate_quota(&conn, &selected_key, &selected_tool)?;
             if check.level == "exceeded" {
+                if conservative {
+                    return Err("保守模式下请手动选择其他已授权工具".into());
+                }
                 let mut switched = false;
                 for fb_key in &selected_tool.fallback_tools {
                     let Some(fb_tool) = bundle.tools.tools.get(fb_key) else {
@@ -374,7 +434,12 @@ pub async fn dispatch(
         }
     }
 
-    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0 {
+    let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0
+        && !db_handle
+            .lock()
+            .map_err(|_| "数据库不可用")
+            .and_then(|c| crate::projects::has_projects(&c).map_err(|_| "项目范围不可用"))?
+    {
         let recall_query = recall_query_for_task(&task);
         crate::advisor::try_embed_query(&workspace_root, &recall_query).await
     } else {
@@ -407,20 +472,57 @@ pub async fn dispatch(
         ));
     }
 
-    {
+    let local_mode = if cloud_cfg_opt.is_some() {
+        Some("cloud")
+    } else if tool.mode == "desktop" {
+        None
+    } else {
+        Some("cli")
+    };
+    let baseline = if local_mode.is_some() {
+        let root = workspace_root.clone();
+        let mut snapshot = task.clone();
+        snapshot.output_dir = Some(out_dir.to_string_lossy().into_owned());
+        tokio::task::spawn_blocking(move || checkpoint::inventory(&root, &snapshot))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|(_, fingerprint)| fingerprint)
+    } else {
+        None
+    };
+
+    let local_run_id = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        if task.goal_id.is_some() {
-            let current = db::get_task(&conn, &task_id)?.ok_or("目标任务已删除")?;
-            if current.status != task.status
+        {
+            let current = db::get_task(&conn, &task_id)?.ok_or("任务已删除")?;
+            if crate::projects::effective_mode(&conn, &current)?
+                != task.autonomy_mode.as_deref().unwrap_or("smart")
+            {
+                return Err("自治模式已变化，请重新派发".into());
+            }
+            crate::projects::guard(&conn, &current, waiver.as_ref())?;
+            if current.revision != task.revision
+                || current.status != task.status
                 || current.updated_at != task.updated_at
                 || current.goal_id != task.goal_id
             {
-                return Err("目标任务已发生变更".into());
+                return Err("任务已发生变更，请刷新".into());
             }
             crate::goal_engine::policy::admission(&conn, &current)?;
         }
-        db::set_task_dispatch(&conn, &task_id, &tool_key, &out_dir.to_string_lossy())?;
-    }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        db::set_task_dispatch(&tx, &task_id, &tool_key, &out_dir.to_string_lossy())?;
+        if let Some(w) = &waiver {
+            tx.execute("INSERT INTO task_events(task_id,action,revision,detail,created_at) VALUES(?1,'waiver',?2,?3,?4)",rusqlite::params![task_id,w.revision,serde_json::json!({"reason":w.reason,"dependencies":w.dependencies}).to_string(),db::now_string()]).map_err(|e|e.to_string())?;
+        }
+        // 派发、放行与本轮检查点同一事务登记，异常退出不能沿用上轮产物。
+        let id = local_mode
+            .map(|mode| checkpoint::begin(&tx, &task_id, &tool_key, mode, &log_path, baseline))
+            .transpose()?;
+        tx.commit().map_err(|e| e.to_string())?;
+        id
+    };
 
     append_log(
         &log_path,
@@ -471,6 +573,7 @@ pub async fn dispatch(
 
     if let Some(cloud_cfg) = cloud_cfg_opt {
         return cloud::launch_cloud(cloud::CloudLaunchCtx {
+            run_id: local_run_id.ok_or("云端轮次未登记")?,
             task,
             employee,
             cloud_cfg,
@@ -501,16 +604,7 @@ pub async fn dispatch(
         });
     }
 
-    let run_id = {
-        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::insert_run(
-            &conn,
-            &task_id,
-            &tool_key,
-            "cli",
-            &log_path.to_string_lossy(),
-        )?
-    };
+    let run_id = local_run_id.ok_or("CLI 轮次未登记")?;
 
     let base_args: Vec<String> = tool
         .args_template
@@ -578,8 +672,7 @@ pub async fn dispatch(
         run_dir: run_dir.clone(),
         verify_cmd: task.verify_cmd.clone(),
         auto_approve: task.auto_approve,
-        max_retries: task.max_retries,
-        retry_count: task.retry_count,
+        workspace_root,
         timeout_seconds,
         employee_id: task.employee_id.clone(),
         goal_id: task.goal_id.clone(),
@@ -611,8 +704,7 @@ struct CliMonitorCtx {
     run_dir: PathBuf,
     verify_cmd: Option<String>,
     auto_approve: bool,
-    max_retries: i64,
-    retry_count: i64,
+    workspace_root: PathBuf,
     timeout_seconds: u64,
     employee_id: Option<String>,
     goal_id: Option<String>,
@@ -626,7 +718,7 @@ struct CliMonitorCtx {
 }
 
 /// 执行任务配置的自动验收门禁命令（最多等待 600 秒，支持实时手动中止并整组回收子进程）
-async fn run_verify_command(
+pub(crate) async fn run_verify_command(
     run_dir: &Path,
     cmd_line: &str,
     log_path: &Path,
@@ -818,8 +910,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         run_dir,
         verify_cmd,
         auto_approve,
-        max_retries,
-        retry_count,
+        workspace_root,
         timeout_seconds,
         employee_id,
         goal_id,
@@ -935,18 +1026,35 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     // 期间保留 running 占位以支持用户随时中止验收子进程。
     let mut verify_error: Option<String> = None;
     if !is_aborted(&running, &task_id) && !timed_out && exit_code == 0 {
-        if let Some(cmd) = verify_cmd
+        let generation = db_handle
+            .lock()
+            .map_err(|_| "数据库不可用".to_string())
+            .and_then(|c| checkpoint::mark(&c, run_id, "generated"));
+        if let Err(err) = generation {
+            verify_error = Some(err);
+        } else if let Some(cmd) = verify_cmd
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             publish_progress(&db_handle, &sink, &task_id, 95);
-            if let Err(err) =
-                run_verify_command(&run_dir, cmd, &log_path, &task_id, &running, &cancel, &sink)
-                    .await
-            {
-                verify_error = Some(err);
-            }
+            let started = db_handle
+                .lock()
+                .map_err(|_| "数据库不可用".to_string())
+                .and_then(|c| checkpoint::mark(&c, run_id, "verifying"));
+            verify_error = match started {
+                Err(err) => Some(err),
+                Ok(()) => {
+                    run_verify_command(&run_dir, cmd, &log_path, &task_id, &running, &cancel, &sink)
+                        .await
+                        .and_then(|()| {
+                            let conn = db_handle.lock().map_err(|_| "数据库不可用")?;
+                            let current = db::get_task(&conn, &task_id)?.ok_or("任务不存在")?;
+                            checkpoint::verified(&conn, run_id, &workspace_root, &current)
+                        })
+                        .err()
+                }
+            };
         }
     }
 
@@ -986,21 +1094,9 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
         artifact_error
     };
 
-    let mut will_retry_attempt: Option<i64> = None;
-    let (status, progress) = if aborted {
+    // CLI 已启动后退出码不能证明它没有改文件、发送消息或创建工作单。
+    let (status, progress) = if aborted || failure_reason.is_some() {
         ("failed", last_progress)
-    } else if let Some(ref reason) = failure_reason {
-        if retry_count < max_retries {
-            let attempt = retry_count + 1;
-            let retry_note = format!("自动自愈重试（第 {attempt}/{max_retries} 次）原因：{reason}");
-            will_retry_attempt = Some(attempt);
-            if let Ok(conn) = db_handle.lock() {
-                let _ = db::increment_task_retry(&conn, &task_id, &retry_note);
-            }
-            ("todo", 0)
-        } else {
-            ("failed", last_progress)
-        }
     } else if auto_approve {
         ("done", 100)
     } else {
@@ -1025,8 +1121,9 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     };
     let quota_check = if let Ok(conn) = db_handle.lock() {
         let _ = db::finish_run(&conn, run_id, exit_code);
-        let _ = db::add_quota_log(
+        let _ = db::add_run_quota_log(
             &conn,
+            Some(run_id),
             &tool_key,
             Some(&task_id),
             usage.input_tokens,
@@ -1046,9 +1143,11 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 );
             }
         }
-        if will_retry_attempt.is_none() {
+        {
             if status == "done" && auto_approve {
-                let _ = db::apply_review(&conn, &task_id, true, "自动验收通过");
+                if let Err(err) = db::auto_complete(&conn, &task_id, "自动验收通过") {
+                    eprintln!("自动验收未生效: {err}");
+                }
             } else {
                 let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
                 // 失败时把最新失败原因写入备注，避免卡片残留上一轮重试的过期报错
@@ -1107,11 +1206,6 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
 
     if aborted {
         sink.notify("任务已中止", &format!("「{title}」已手动中止"));
-    } else if let Some(attempt) = will_retry_attempt {
-        sink.notify(
-            "任务将自动重试",
-            &format!("「{title}」将进入第 {attempt}/{max_retries} 次自动修复重跑"),
-        );
     } else if status == "done" {
         sink.notify(
             "任务已自动验收完成",
@@ -1129,7 +1223,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
 
     // 若该任务源自某个群聊，且触发它的群聊消息已经结束（长耗时后台任务），
     // 自动向原群组补发一条简洁的执行结果汇报，避免任务跑完后群里无声无息。
-    if !aborted && will_retry_attempt.is_none() {
+    if !aborted {
         if let Some(group_id) = source_group_id {
             let reply_still_running = source_message_id.as_deref().is_some_and(|mid| {
                 let key = format!("chat:{mid}");
@@ -1171,10 +1265,22 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                 );
                 let final_msg_status = if status == "failed" { "failed" } else { "done" };
                 if let Ok(conn) = db_handle.lock() {
+                    let task_scope = db::get_task(&conn, &task_id).ok().flatten();
+                    let topic_id = task_scope.as_ref().and_then(|t| t.topic_id.clone());
+                    let scope_ok = task_scope.as_ref().is_some_and(|t| {
+                        db::chat_topics::source(&conn, &group_id, topic_id.as_deref())
+                            .is_ok_and(|topic| topic.map(|t| t.project_id) == t.project_id)
+                    });
+                    if !scope_ok {
+                        return;
+                    }
                     if let Some(mid) = source_message_id.as_deref() {
                         // 原群聊消息若已被用户手动中止或删除，不再回写或补发新消息
                         if let Some(existing) = db::get_chat_message(&conn, mid).ok().flatten() {
-                            if existing.status != "cancelled" {
+                            if existing.status != "cancelled"
+                                && existing.topic_id == topic_id
+                                && existing.group_id == group_id
+                            {
                                 let mut linked = existing.linked_task_ids;
                                 if !linked.iter().any(|x| x == &task_id) {
                                     linked.push(task_id.clone());
@@ -1201,6 +1307,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
                             _ => ("system".to_string(), "system".to_string()),
                         };
                         let report = db::ChatMessage {
+                            topic_id,
                             id: uuid::Uuid::new_v4().to_string(),
                             group_id,
                             sender_type,

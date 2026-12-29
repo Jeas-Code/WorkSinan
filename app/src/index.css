@@ -1439,3 +1439,33 @@ html.dark .markdown-body a {
     animation: none;
   }
 }
+
+.ws-sidebar-mini button {
+  justify-content: center;
+  padding-inline: 4px;
+}
+.ws-sidebar-mini button > span:nth-child(2),
+.ws-sidebar-mini button > span > span:nth-child(2) {
+  display: none;
+}
+
+.ws-workbench {
+  --work-row: 12px;
+  --work-font: 14px;
+}
+.ws-workbench[data-density="紧凑"] {
+  --work-row: 7px;
+  --work-font: 13px;
+}
+.ws-workbench[data-density="舒适"] {
+  --work-row: 18px;
+  --work-font: 15px;
+}
+.ws-work-row {
+  padding-block: var(--work-row);
+  font-size: var(--work-font);
+}
+:where(button, a, [role="button"]):focus-visible {
+  outline: 2px solid rgb(var(--ws-accent-500));
+  outline-offset: 2px;
+}

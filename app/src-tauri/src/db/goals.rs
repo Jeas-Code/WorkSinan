@@ -8,6 +8,8 @@ use super::triggers::compute_next_run;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub id: String,
     pub title: String,
     pub description: String,
@@ -84,6 +86,8 @@ pub struct MilestoneBaselineArtifact {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalInput {
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -191,7 +195,7 @@ pub struct GoalEvent {
 
 const GOAL_COLUMNS: &str = "id, title, COALESCE(description,''), COALESCE(success_criteria,''), status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, COALESCE(max_hops,3), COALESCE(daily_turn_budget,8), COALESCE(turns_used_today,0), COALESCE(turns_date,''), COALESCE(current_state,''), last_heartbeat_at, next_heartbeat_at, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(planning_phase,'executing'), COALESCE(daily_token_budget,0), COALESCE(tokens_used_today,0), last_event_wakeup_at, COALESCE(stall_timeout_minutes,30), last_stall_alert_at, final_report_path, total_token_budget,
     (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=goals.id AND kind='token'),
-    (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=goals.id AND kind='turn')";
+    (SELECT COALESCE(SUM(units),0) FROM goal_budget_entries WHERE goal_id=goals.id AND kind='turn'),project_id";
 
 const MILESTONE_COLUMNS: &str = "id, goal_id, seq, title, COALESCE(description,''), COALESCE(acceptance_criteria,''), verify_cmd, status, blocked_reason, completed_at, COALESCE(created_at,''), COALESCE(updated_at,''), owner_employee_id, reviewer_employee_id, COALESCE(require_review,0), review_task_id, COALESCE(baseline_artifacts,'[]')";
 
@@ -229,6 +233,7 @@ fn goal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         total_token_budget: row.get(26)?,
         total_tokens_used: row.get(27)?,
         total_turns_used: row.get(28)?,
+        project_id: row.get(29)?,
     })
 }
 
@@ -397,7 +402,11 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
     };
 
     let now = now_string();
+    if let Some(id) = &input.project_id {
+        crate::projects::active(conn, id)?;
+    }
     let goal = Goal {
+        project_id: input.project_id.clone(),
         id: uuid::Uuid::new_v4().to_string(),
         title,
         description: input.description.trim().to_string(),
@@ -448,8 +457,8 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
     };
 
     conn.execute(
-        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at, stall_timeout_minutes, last_stall_alert_at, final_report_path, total_token_budget)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+        "INSERT INTO goals (id, title, description, success_criteria, status, group_id, owner_employee_id, work_dir, schedule_kind, schedule_value, max_hops, daily_turn_budget, turns_used_today, turns_date, current_state, last_heartbeat_at, next_heartbeat_at, created_at, updated_at, planning_phase, daily_token_budget, tokens_used_today, last_event_wakeup_at, stall_timeout_minutes, last_stall_alert_at, final_report_path, total_token_budget, project_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             goal.id,
             goal.title,
@@ -478,6 +487,7 @@ pub fn insert_goal(conn: &Connection, input: &GoalInput) -> Result<Goal, String>
             goal.last_stall_alert_at,
             goal.final_report_path,
             goal.total_token_budget,
+            goal.project_id,
         ],
     )
     .map_err(|e| format!("创建长期目标失败: {e}"))?;
@@ -1304,6 +1314,7 @@ mod tests {
         let created = insert_goal(
             &conn,
             &GoalInput {
+                project_id: None,
                 title: "冲刺 v0.4 自主协作版本".to_string(),
                 description: "补齐长期目标心跳与 AI 自主 @ 接力".to_string(),
                 success_criteria: "cargo test 与 npm test 全绿".to_string(),
@@ -1384,6 +1395,7 @@ mod tests {
         let goal = insert_goal(
             &conn,
             &GoalInput {
+                project_id: None,
                 title: "重构账务对账引擎".to_string(),
                 description: "拆分里程碑并强绑定子任务".to_string(),
                 success_criteria: "全部里程碑验收通过".to_string(),
@@ -1487,7 +1499,12 @@ mod tests {
             .is_empty());
 
         // 验证任务终态变更自动写入 goal_events 并被 list_goals_with_pending_events 检出
-        db::apply_review(&conn, &t.id, true, "自动验收通过").unwrap();
+        db::set_task_status(&conn, &t.id, "waiting_review", Some(100)).unwrap();
+        let review_events = list_unhandled_goal_events(&conn, Some(&goal.id), 10).unwrap();
+        assert_eq!(review_events.len(), 1);
+        assert_eq!(review_events[0].event_type, "task_waiting_review");
+        mark_goal_events_handled(&conn, &[review_events[0].id.clone()]).unwrap();
+        db::apply_review(&conn, &t.id, true, "人工验收通过").unwrap();
         let pending_goals = list_goals_with_pending_events(&conn).unwrap();
         assert_eq!(pending_goals.len(), 1);
         assert_eq!(pending_goals[0].id, goal.id);
@@ -1513,7 +1530,11 @@ mod tests {
 
         // 验证近期事件审计读取与单里程碑删除
         let recent_ev = list_recent_goal_events(&conn, &goal.id, 10).unwrap();
-        assert_eq!(recent_ev.len(), 2);
+        assert_eq!(recent_ev.len(), 3);
+        assert!(recent_ev
+            .iter()
+            .any(|e| e.event_type == "task_waiting_review"));
+        assert!(recent_ev.iter().any(|e| e.event_type == "task_done"));
         let m2_id = milestones[1].id.clone();
         delete_goal_milestone(&conn, &m2_id).unwrap();
         assert_eq!(list_goal_milestones(&conn, &goal.id).unwrap().len(), 1);

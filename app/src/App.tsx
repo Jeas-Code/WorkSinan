@@ -1,6 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  ArrowLeft,
+  Bell,
+  FilePenLine,
+  FolderKanban,
+  House,
+  PackageOpen,
+  PanelLeft,
+  Search,
   BarChart3,
   BookOpen,
   Bot,
@@ -55,9 +63,17 @@ import { ConfirmProvider } from "./components/ConfirmProvider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ThemeQuickModal } from "./components/ThemeQuickModal";
 import { SidebarSkinAccent, ThemeBackdropDecor } from "./components/ThemeBackdropDecor";
-import TasksView from "./views/TasksView";
+import { DraftWorkspace } from "./lib/drafts";
+import { DraftBox } from "./components/DraftBox";
+import Workbench from "./views/workbench/Workbench";
+import { CommandMenu, Notifications } from "./views/workbench/QuickAccess";
+import { loadSetting, saveSetting, summarize, type Open } from "./views/workbench/model";
+import { useWorkspace } from "./views/workbench/useWorkspace";
 
 // 非首屏主视图按需懒加载，减小首屏 JS 体积
+const TasksView = lazy(() => import("./views/TasksView"));
+const Projects = lazy(() => import("./views/workbench/Projects"));
+const Deliveries = lazy(() => import("./views/workbench/Deliveries"));
 const BoardView = lazy(() => import("./views/BoardView"));
 const GoalsView = lazy(() => import("./views/GoalsView"));
 const ChatGroupsView = lazy(() => import("./views/ChatGroupsView"));
@@ -68,6 +84,9 @@ const MonitorView = lazy(() => import("./views/MonitorView"));
 const SettingsView = lazy(() => import("./views/SettingsView"));
 
 type ViewKey =
+  | "home"
+  | "projects"
+  | "deliveries"
   | "tasks"
   | "board"
   | "goals"
@@ -84,14 +103,21 @@ interface Toast {
   tone: ToastTone;
 }
 
+const NAV_GROUPS: Partial<Record<ViewKey,string>> = {
+  home: "工作", projects: "项目", chat: "团队", knowledge: "资料", monitor: "系统",
+};
+
 const NAV_ITEMS: Array<{
   key: ViewKey;
   label: string;
   icon: typeof LayoutDashboard;
 }> = [
+  { key: "home", label: "工作台", icon: House },
   { key: "tasks", label: "任务工作台", icon: LayoutDashboard },
   { key: "board", label: "任务看板", icon: BarChart3 },
+  { key: "projects", label: "项目空间", icon: FolderKanban },
   { key: "goals", label: "长期目标", icon: Target },
+  { key: "deliveries", label: "交付中心", icon: PackageOpen },
   { key: "chat", label: "聊天群组", icon: MessageSquare },
   { key: "employees", label: "数字员工", icon: Bot },
   { key: "knowledge", label: "知识库", icon: BookOpen },
@@ -107,8 +133,14 @@ function ToastIcon({ tone }: { tone: ToastTone }) {
 }
 
 export default function App() {
-  const [view, setView] = useState<ViewKey>("tasks");
+  const [view, setView] = useState<ViewKey>("home");
+  const [overlay, setOverlay] = useState<"search" | "notice" | "drafts" | null>(null);
+  const [target, setTarget] = useState<string>();
+  const [previous, setPrevious] = useState<{view:ViewKey;target?:string}>();
+  const [taskIntent, setTaskIntent] = useState<"create"|"review">();
+  const [collapsed,setCollapsed] = useState(()=> loadSetting("worksinan.sidebar.collapsed")==="true");
   const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
+  const consumeTask=useCallback(()=>setPendingTaskId(null),[]);
   const [pendingPrivateSessionId, setPendingPrivateSessionId] = useState<string | null>(null);
   const [activeChatGroupId, setActiveChatGroupId] = useState<string | null>(null);
   const [chatUnreadMap, setChatUnreadMap] = useState<ChatUnreadMap>(readUnreadMap);
@@ -120,6 +152,30 @@ export default function App() {
   const [showThemeModal, setShowThemeModal] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateCheck | null>(null);
   const [autoCheckDone, setAutoCheckDone] = useState(false);
+
+  const {data, error: overviewError, refresh} = useWorkspace(bootstrap?.workspaceRoot);
+  const pendingCount = useMemo(()=>data&&!overviewError?summarize(data).total:0,[data, overviewError]);
+  const open: Open = (to,id) => {
+    if (to === "drafts") { setOverlay("drafts");return; }
+    setOverlay(null);
+    const next = to === "create" || to === "review" ? "tasks" : to;
+    if (view !== next) setPrevious({ view, target });
+    setView(next);
+    setTarget(id);
+    setTaskIntent(to === "create" || to === "review" ? to : undefined);
+    setPendingTaskId(next === "tasks" ? id ?? null : null);
+    if (next === "chat" && id) setActiveChatGroupId(id);
+  };
+  useEffect(() => {
+    const keyDown = (e:KeyboardEvent) => {
+      if (!e.isComposing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (!document.querySelector('[aria-modal="true"]')) setOverlay("search");
+      }
+    };
+    window.addEventListener("keydown",keyDown);
+    return () => window.removeEventListener("keydown",keyDown);
+  },[]);
 
   // 应用主题皮肤与毛玻璃参数，同步到后端供 MCP 查询，并在跟随系统时监听系统明暗变化
   useEffect(() => {
@@ -207,6 +263,13 @@ export default function App() {
   });
   useTauriEvent("workspace-changed", () => {
     clearAllDocCaches();
+    setPendingTaskId(null);
+    setActiveChatGroupId(null);
+    setPendingPrivateSessionId(null);
+    setOverlay(null);
+    setTarget(undefined);
+    setPrevious(undefined);
+    setTaskIntent(undefined);
     void refreshBootstrap();
   });
   useTauriEvent<{ docType?: string }>("documents-changed", (payload) => {
@@ -251,6 +314,7 @@ export default function App() {
     sessionId?: string | null;
   }>("navigate-main", (payload) => {
     const allowed = [
+      "home", "projects", "deliveries", "goals",
       "tasks",
       "board",
       "chat",
@@ -364,6 +428,7 @@ export default function App() {
   const mcpRunning = bootstrap.mcpStatus.running;
 
   return (
+    <DraftWorkspace.Provider key={bootstrap.workspaceRoot} value={bootstrap.workspaceRoot}>
     <ConfirmProvider>
       <div className="relative flex h-full overflow-hidden text-slate-800">
         {/* 全局氛围主题背景层 + 主题元素矢量点缀 + 用户自定义壁纸层 */}
@@ -380,60 +445,56 @@ export default function App() {
         ) : null}
 
         {/* 与 macOS 窗口圆角统一的浮动毛玻璃侧边栏 */}
-        <aside className="ws-sidebar relative m-2.5 mr-0 flex w-64 shrink-0 flex-col overflow-hidden rounded-xl transition-all duration-300">
+        <aside className={cn("ws-sidebar relative m-2.5 mr-0 flex shrink-0 flex-col overflow-hidden rounded-xl transition-all duration-300",collapsed ? "w-16" : "w-52")}>
           <SidebarSkinAccent skin={appearance.skin} />
-          <div className="flex items-center gap-3 px-4 pb-4 pt-5">
-            <img
-              src="/app-icon.png"
-              alt="WorkSinan"
-              className="h-9 w-9 shrink-0 rounded-[10px] shadow-lg ring-1 ring-white/25"
-            />
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold tracking-tight text-white">
-                WorkSinan
-              </p>
-              <p
-                className="truncate text-[11px]"
-                style={{ color: "var(--ws-sidebar-muted)" }}
-              >
-                司南 · 本地 AI 工作指南针
-              </p>
-            </div>
+          <div className="flex items-center justify-between gap-2 px-3 py-4 text-white">
+            {!collapsed && <><img src="/app-icon.png" alt="" className="h-8 w-8 rounded-lg shadow"/>
+              <b className="min-w-0 flex-1 truncate text-[13px]">司南 · WorkSinan</b></>}
+            <button className="rounded-lg p-2 hover:bg-white/10" title={collapsed?"展开侧栏":"收起侧栏"}
+              onClick={()=>{saveSetting("worksinan.sidebar.collapsed",String(!collapsed));setCollapsed(!collapsed);}}>
+              <PanelLeft size={16}/>
+            </button>
           </div>
-
-          <nav className="flex-1 space-y-1 overflow-y-auto px-2.5">
+          <div className="space-y-1 px-2.5 pb-2">
+            <button className="ws-sidebar-nav-idle flex w-full items-center gap-2 rounded-lg bg-white/10 px-3 py-2 text-xs"
+              onClick={()=>setOverlay("search")} title="全局搜索（Ctrl / Cmd + K）"><Search size={15}/>
+              {!collapsed&&<>全局搜索<kbd className="ml-auto text-[11px]">⌘ / Ctrl K</kbd></>}
+            </button>
+            <div className={cn("flex gap-1",collapsed&&"flex-col")}>
+              <button className="ws-sidebar-nav-idle flex flex-1 items-center gap-1.5 rounded-lg px-3 py-2 text-xs" onClick={()=>setOverlay("notice")} title="通知中心">
+                <Bell size={15}/>{!collapsed&&"通知"}</button>
+              <button className="ws-sidebar-nav-idle flex flex-1 items-center gap-1.5 rounded-lg px-3 py-2 text-xs" onClick={()=>setOverlay("drafts")} title="草稿箱">
+                <FilePenLine size={15}/>{!collapsed&&"草稿箱"}</button>
+            </div>
+            {previous&&<button title="返回上一页" onClick={()=>open(previous.view,previous.target)}
+              className="ws-sidebar-nav-idle flex w-full items-center gap-2 rounded-lg px-3 py-1 text-xs">
+              <ArrowLeft size={15}/>{!collapsed&&<span className="truncate">返回 {NAV_ITEMS.find(n=>n.key===previous.view)?.label}</span>}
+            </button>}
+          </div>
+          <nav aria-label="主导航" className="flex-1 space-y-0.5 overflow-y-auto px-2.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = view === item.key;
+              const badge = item.key === "chat" ? totalChatUnread : item.key === "home" ? pendingCount : 0;
+              const group = NAV_GROUPS[item.key];
               return (
-                <button
-                  key={item.key}
-                  onClick={() => setView(item.key)}
-                  className={cn(
-                    "flex w-full items-center gap-3 rounded-[10px] px-3 py-2 text-[13px] transition-all duration-200 active:scale-[0.98]",
-                    active
-                      ? "ws-sidebar-nav-active font-medium"
-                      : "ws-sidebar-nav-idle",
-                  )}
-                >
-                  <Icon size={17} strokeWidth={active ? 2.1 : 1.85} />
-                  <span className="truncate">{item.label}</span>
-                  {item.key === "chat" && totalChatUnread > 0 ? (
-                    <span
-                      className="ml-auto inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[#FA5151] px-1.5 text-[10px] font-semibold leading-none text-white shadow-sm ring-2 ring-white/20"
-                      title={`${totalChatUnread} 条数字员工新回复`}
-                      aria-label={`${totalChatUnread} 条未读消息`}
-                    >
-                      {formatUnreadBadge(totalChatUnread)}
-                    </span>
-                  ) : null}
-                </button>
+                <div key={item.key}>
+                  {group && !collapsed&&<p className="px-3 pb-1 pt-2 text-[11px]" style={{color:"var(--ws-sidebar-muted)"}}>{group}</p>}
+                  <button title={item.label} onClick={()=>open(item.key)} aria-current={active?"page":undefined}
+                    className={cn("relative flex w-full items-center gap-3 rounded-[10px] px-3 py-1.5 text-left text-[13px] transition active:scale-[0.98]",
+                      active ? "ws-sidebar-nav-active font-medium" : "ws-sidebar-nav-idle")}>
+                    <Icon size={17} strokeWidth={active?2.1:1.85}/>
+                    {!collapsed&&<span className="truncate">{item.label}</span>}
+                    {badge>0&&<span className={cn("inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-semibold text-white",
+                      collapsed?"absolute -right-0.5 top-0":"ml-auto")} aria-label={badge+(item.key==="chat"?" 条未读消息":" 项待处理")}>{formatUnreadBadge(badge)}</span>}
+                  </button>
+                </div>
               );
             })}
           </nav>
 
           {/* 悬浮快记助手与主题皮肤快捷入口 */}
-          <div className="space-y-1.5 px-2.5 pb-2 pt-2">
+          <div className={cn("space-y-1 px-2.5 py-2",collapsed && "ws-sidebar-mini")}>
             <button
               type="button"
               onClick={() =>
@@ -497,7 +558,7 @@ export default function App() {
           </div>
 
           <div
-            className="space-y-2 border-t px-5 py-4 text-[11px]"
+            className={cn("space-y-1.5 border-t px-4 py-3 text-[11px]",collapsed && "hidden")}
             style={{
               borderColor: "var(--ws-sidebar-divider)",
               color: "var(--ws-sidebar-muted)",
@@ -545,6 +606,10 @@ export default function App() {
 
         {/* 与 macOS 窗口圆角统一的浮动毛玻璃主舞台 */}
         <main className="ws-main-stage m-2.5 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl transition-all duration-300">
+          {overviewError&&data&&<div role="alert" className="flex shrink-0 items-center justify-between gap-3 bg-amber-50 px-5 py-2 text-xs text-amber-800">
+            <span className="truncate" title={overviewError}>概览刷新失败，保留上一次结果 · {overviewError}</span>
+            <button onClick={()=>void refresh()} className="shrink-0 font-medium underline">重新加载</button>
+          </div>}
           {availableUpdate?.available ? (
             <div className="flex shrink-0 items-center justify-between gap-3 border-b border-emerald-200 bg-emerald-50/95 px-5 py-2 text-xs text-emerald-900">
               <span>
@@ -554,7 +619,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setView("settings");
+                    open("settings","update");
                     setAvailableUpdate(null);
                   }}
                   className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
@@ -583,17 +648,29 @@ export default function App() {
                 </div>
               }
             >
+              {(view==="home"||view==="projects"||view==="deliveries") && (!data&&overviewError ?
+                <div className="m-8 rounded-xl border border-rose-200 bg-white p-6 text-sm">
+                  <p className="mb-3 text-rose-700">工作区概览读取失败 · {overviewError}</p>
+                  <button className="text-indigo-600" onClick={()=>void refresh()}>重试</button>
+                </div> : !data ? <div className="flex h-full items-center justify-center"><Loader2 className="animate-spin"/></div>
+                : view==="home" ? <Workbench {...data} root={bootstrap.workspaceRoot} refresh={refresh} open={open} notify={notify}/>
+                : view==="projects" ? <Projects key={target} {...data} initial={target} refresh={refresh} open={open} notify={notify}/>
+                : <Deliveries key={target} {...data} initial={target} refresh={refresh} open={open} notify={notify}/>
+              )}
               {view === "tasks" && (
                 <TasksView
                   bootstrap={bootstrap}
                   refreshBootstrap={refreshBootstrap}
                   notify={notify}
+                  initialCreate={taskIntent==="create"}
+                  initialReview={taskIntent==="review"}
+                  onConsumeCreate={()=>setTaskIntent(undefined)}
+                  onConsumeReview={()=>setTaskIntent(undefined)}
                   initialTaskId={pendingTaskId}
-                  onConsumeInitialTaskId={() => setPendingTaskId(null)}
-                  onOpenGoals={() => setView("goals")}
+                  onConsumeInitialTaskId={consumeTask}
+                  onOpenGoals={() => open("goals")}
                   onOpenGroup={(groupId) => {
-                    setActiveChatGroupId(groupId);
-                    setView("chat");
+                    open("chat",groupId);
                   }}
                 />
               )}
@@ -602,10 +679,12 @@ export default function App() {
               )}
               {view === "goals" && (
                 <GoalsView
+                  key={target}
+                  initialTarget={target}
+                  workspace={data}
                   notify={notify}
                   onOpenGroup={(groupId) => {
-                    setActiveChatGroupId(groupId);
-                    setView("chat");
+                    open("chat",groupId);
                   }}
                 />
               )}
@@ -619,13 +698,12 @@ export default function App() {
                   initialPrivateSessionId={pendingPrivateSessionId}
                   onConsumeInitialPrivateSessionId={() => setPendingPrivateSessionId(null)}
                   onNavigateToTasks={(taskId?: string) => {
-                    setPendingTaskId(taskId ?? null);
-                    setView("tasks");
+                    open("tasks",taskId);
                   }}
                 />
               )}
               {view === "employees" && (
-                <EmployeesView bootstrap={bootstrap} notify={notify} />
+                <EmployeesView key={target} bootstrap={bootstrap} notify={notify} initialEmployee={target} workspace={data} onOpen={open} />
               )}
               {view === "knowledge" && (
                 <KnowledgeView bootstrap={bootstrap} notify={notify} />
@@ -638,6 +716,7 @@ export default function App() {
               )}
               {view === "settings" && (
                 <SettingsView
+                  initialSection={target}
                   bootstrap={bootstrap}
                   refreshBootstrap={refreshBootstrap}
                   notify={notify}
@@ -654,6 +733,17 @@ export default function App() {
           </div>
         </main>
 
+        <DraftBox open={overlay==="drafts"} onClose={()=>setOverlay(null)}/>
+        {overlay==="search"&&<CommandMenu projectId={view==="projects" && target!=="pending"?target:undefined} data={data} open={open} close={()=>setOverlay(null)}
+          commands={[
+            {key:"new",label:"新建待办",run:()=>open("create")},
+            {key:"review",label:"审核收件箱",run:()=>open("review")},
+            {key:"drafts",label:"打开草稿箱",run:()=>open("drafts")},
+            ...NAV_ITEMS.map(item=>({...item,run:()=>open(item.key)}))
+          ]}/>}
+        {overlay==="notice"&&data&&!overviewError&&<Notifications root={bootstrap.workspaceRoot} data={data} open={open} close={()=>setOverlay(null)}/>}
+        {overlay==="notice"&&(!data||overviewError)&&<button onClick={()=>setOverlay(null)}
+          className="fixed inset-x-1/3 top-20 z-50 rounded-xl bg-white p-5 shadow-lg">{overviewError||"正在加载通知…"} · 关闭</button>}
         <ThemeQuickModal
           open={showThemeModal}
           onClose={() => setShowThemeModal(false)}
@@ -681,5 +771,6 @@ export default function App() {
         </div>
       </div>
     </ConfirmProvider>
+    </DraftWorkspace.Provider>
   );
 }

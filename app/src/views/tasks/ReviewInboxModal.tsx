@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -78,34 +78,43 @@ export function ReviewInboxModal({
   const [facts, setFacts] = useState<CanonicalFact[]>([]);
   const [factQuery, setFactQuery] = useState("");
 
+  const [taskIndex,setTaskIndex]=useState(0);
+  const [ticketIndex,setTicketIndex]=useState(0);
+  const [reviewTotal,setReviewTotal]=useState(0);
+  const [moreTickets,setMoreTickets]=useState(false);
+  const [openTicketCount,setOpenTicketCount]=useState(0);
+  const seq=useRef(0);
   const loadAll = useCallback(async () => {
+    const generation=++seq.current;
     setLoading(true);
     try {
-      const [ticketList, taskPage, factList] = await Promise.all([
-        api.listConflictTickets(ticketFilter, 100),
-        api.listTasks({ status: "waiting_review", limit: 100, offset: 0 }),
+      const [ticketList, taskPage, factList, summary] = await Promise.all([
+        api.listConflictTickets(ticketFilter, 101,ticketIndex*100),
+        api.listTasks({ status: "waiting_review", limit: 100, offset: taskIndex*100 }),
         api.listCanonicalFacts({ status: "active", limit: 100 }),
+        api.getReviewInboxSummary(),
       ]);
-      setTickets(ticketList);
+      if(generation!==seq.current) return;
+      setOpenTicketCount(summary.openConflictCount);
+      setReviewTotal(taskPage.total);
+      setMoreTickets(ticketList.length>100);
+      setTickets(ticketList.slice(0,100));
+      if(!ticketList.length && ticketIndex) setTicketIndex(ticketIndex-1);
+      if(!taskPage.items.length && taskIndex) setTaskIndex(taskIndex-1);
       setReviewTasks(taskPage.items);
       setFacts(factList);
     } catch (error) {
       notify(`加载审核收件箱失败：${errText(error)}`, "error");
     } finally {
-      setLoading(false);
+      if(generation===seq.current)setLoading(false);
     }
-  }, [notify, ticketFilter]);
+  }, [notify, ticketFilter,taskIndex,ticketIndex]);
 
   useEffect(() => {
     if (open) {
       void loadAll();
     }
   }, [open, loadAll]);
-
-  const openTicketCount = useMemo(
-    () => tickets.filter((t) => t.status === "open").length,
-    [tickets],
-  );
 
   const filteredFacts = useMemo(() => {
     const q = factQuery.trim().toLowerCase();
@@ -174,8 +183,9 @@ export function ReviewInboxModal({
   const handleQuickApproveTask = async (task: TaskItem) => {
     setBusyTaskId(task.id);
     try {
-      await api.reviewTask(task.id, true, "经统一审核收件箱验收通过", false);
-      notify(`任务「${task.title}」已验收通过`, "success");
+      const warning=await api.reviewTask(task.id, true, "经统一审核收件箱验收通过", false,task.revision);
+      if(warning)notify("验收通过。"+warning,"error");
+      else notify(`任务「${task.title}」已验收通过`, "success");
       await loadAll();
       onChanged();
     } catch (error) {
@@ -201,6 +211,11 @@ export function ReviewInboxModal({
           <SecondaryButton onClick={() => void loadAll()} disabled={loading}>
             <RefreshCw size={13} className={loading ? "animate-spin" : ""} /> 刷新
           </SecondaryButton>
+          {tab!=="facts" && <div className="flex items-center gap-2 text-xs">
+          <SecondaryButton disabled={loading||!(tab==="tasks"?taskIndex:ticketIndex)} onClick={()=>tab==="tasks"?setTaskIndex(taskIndex-1):setTicketIndex(ticketIndex-1)}>上一页</SecondaryButton>
+          第 {(tab==="tasks"?taskIndex:ticketIndex)+1} 页
+          <SecondaryButton disabled={loading||(tab==="tasks"?(taskIndex+1)*100>=reviewTotal:!moreTickets)} onClick={()=>tab==="tasks"?setTaskIndex(taskIndex+1):setTicketIndex(ticketIndex+1)}>下一页</SecondaryButton>
+          </div>}
           <SecondaryButton onClick={onClose}>关闭</SecondaryButton>
         </div>
       }
@@ -237,9 +252,9 @@ export function ReviewInboxModal({
           >
             <ClipboardCheck size={13} />
             待审任务证据
-            {reviewTasks.length > 0 ? (
+            {reviewTotal > 0 ? (
               <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                {reviewTasks.length}
+                {reviewTotal}
               </span>
             ) : null}
           </button>
@@ -276,7 +291,7 @@ export function ReviewInboxModal({
                   <button
                     key={key}
                     type="button"
-                    onClick={() => setTicketFilter(key)}
+                    onClick={() => {setTicketIndex(0);setTicketFilter(key)}}
                     className={cn(
                       "rounded-md px-2.5 py-1 text-[11px] transition",
                       ticketFilter === key
@@ -489,7 +504,7 @@ export function ReviewInboxModal({
                             }}
                             className="h-7 px-2 text-[11px]"
                           >
-                            完整审核
+                                                          {task.clarificationQuestion?'回复并继续':'完整审核'}
                           </SecondaryButton>
                           {!task.clarificationQuestion ? (
                             <PrimaryButton

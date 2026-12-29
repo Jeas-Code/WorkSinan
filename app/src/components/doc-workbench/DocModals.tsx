@@ -1,3 +1,4 @@
+import { linkFor, type LinkedTodo } from "../../lib/meetingTodos";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -92,6 +93,8 @@ export function CreateDocModal({
 }
 
 export function ExtractTodosModal({
+  links,
+  onMarkCompleted,
   open,
   bootstrap,
   todos,
@@ -108,6 +111,8 @@ export function ExtractTodosModal({
   open: boolean;
   bootstrap: Bootstrap;
   todos: TodoItem[];
+  links: LinkedTodo[];
+  onMarkCompleted: () => void;
   checked: number[];
   tool: string;
   autoRun: boolean;
@@ -126,7 +131,9 @@ export function ExtractTodosModal({
       description="勾选需要转为任务的待办项，会议文件会自动挂载为上下文"
       footer={
         <>
-          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          {links.some(link => link.status === "done") &&
+            <SecondaryButton disabled={submitting} onClick={onMarkCompleted}>勾选全部已完成项</SecondaryButton>}
+          <SecondaryButton onClick={onClose} disabled={submitting}>取消</SecondaryButton>
           <PrimaryButton
             onClick={onSubmit}
             disabled={submitting || checked.length === 0}
@@ -145,6 +152,7 @@ export function ExtractTodosModal({
         <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200 p-2">
           {todos.map((item, index) => {
             const isChecked = checked.includes(index);
+            const linked = linkFor(item, links);
             return (
               <label
                 key={`${item.line}-${index}`}
@@ -156,10 +164,14 @@ export function ExtractTodosModal({
                 <input
                   type="checkbox"
                   checked={isChecked}
+                  disabled={!!linked || submitting}
                   onChange={() => onToggle(index)}
                   className="mt-0.5 accent-indigo-600"
                 />
                 <span className="flex-1 text-xs leading-5 text-slate-700">{item.text}</span>
+                {linked && <span className="text-xs text-slate-500" title={linked.taskId}>
+                  {linked.status === "done" ? "已完成" : "已关联"} · {linked.taskId.slice(0, 8)}
+                </span>}
                 <span className="text-[10px] text-slate-400">L{item.line}</span>
               </label>
             );

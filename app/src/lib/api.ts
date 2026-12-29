@@ -21,6 +21,7 @@ import type {
   ChatGroup,
   ChatGroupInput,
   ChatMessage,
+  ChatTopic,
   CloudLlmConfig,
   CloudLlmTestResult,
   CloudReflectionResult,
@@ -171,6 +172,9 @@ export const api = {
       selectedText: selectedText ?? null,
     }),
 
+  tasksById: (ids:string[]) => invoke<TaskItem[]>("tasks_by_id", {ids}),
+  waiveAndRun: (task: TaskItem,reason:string,dependencies:[string,number][]) =>
+    invoke<void>("waive_and_run",{id:task.id,revision:task.revision,reason,dependencies,toolKey:task.assignedTool}),
   listTasks: (query: TaskQuery = {}) =>
     invoke<TaskPage>("list_tasks", {
       limit: query.limit ?? null,
@@ -217,8 +221,10 @@ export const api = {
     approved: boolean,
     note?: string,
     archiveToKnowledge?: boolean,
+    revision?: number,
   ) =>
-    invoke<void>("review_task", {
+    invoke<string|null>("review_task", {
+      revision,
       id,
       approved,
       note: note ?? null,
@@ -361,8 +367,8 @@ export const api = {
     invoke<TriggerItem>("update_trigger", { id, input }),
   deleteTrigger: (id: string) => invoke<void>("delete_trigger", { id }),
   runTriggerNow: (id: string) => invoke<TaskItem>("run_trigger_now", { id }),
-  answerClarification: (id: string, answer: string, dispatchNow = true) =>
-    invoke<void>("answer_clarification", { id, answer, dispatchNow }),
+  answerClarification: (id: string, answer: string, dispatchNow = true,revision?: number) =>
+    invoke<string|null>("answer_clarification", { id, answer, dispatchNow,revision }),
   listPlaybooks: () => invoke<PlaybookItem[]>("list_playbooks"),
   saveCustomPlaybook: (input: SaveCustomPlaybookInput) =>
     invoke<PlaybookItem>("save_custom_playbook", { input }),
@@ -457,18 +463,26 @@ export const api = {
   updateChatGroup: (id: string, input: ChatGroupInput) =>
     invoke<ChatGroup>("update_chat_group", { id, input }),
   deleteChatGroup: (id: string) => invoke<void>("delete_chat_group", { id }),
-  listChatMessages: (groupId: string, limit?: number) =>
+  listChatTopics: (groupId: string) => invoke<ChatTopic[]>("list_chat_topics", { groupId }),
+  createChatTopic: (groupId: string, projectId: string, name: string) =>
+    invoke<ChatTopic>("create_chat_topic", { groupId, projectId, name }),
+  setChatTopicArchived: (groupId: string, topicId: string, archived: boolean) =>
+    invoke<void>("set_chat_topic_archived", { groupId, topicId, archived }),
+  listChatMessages: (groupId: string, limit?: number, topicId?: string | null) =>
     invoke<ChatMessage[]>("list_chat_messages", {
       groupId,
+      topicId,
       limit: limit ?? null,
     }),
   sendChatMessage: (
     groupId: string,
     content: string,
     attachments?: AttachmentInput[],
+    topicId?: string | null,
   ) =>
     invoke<SendChatMessageResult>("send_chat_message", {
       groupId,
+      topicId,
       content,
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
     }),
@@ -482,8 +496,8 @@ export const api = {
     invoke<void>("delete_chat_message", { messageId }),
   editChatMessage: (groupId: string, messageId: string, content: string) =>
     invoke<ChatMessage>("edit_chat_message", { groupId, messageId, content }),
-  clearChatMessages: (groupId: string) =>
-    invoke<number>("clear_chat_messages", { groupId }),
+  clearChatMessages: (groupId: string, topicId?: string | null) =>
+    invoke<number>("clear_chat_messages", { groupId, topicId }),
   getChatMessageLog: (groupId: string, messageId: string) =>
     invoke<string>("get_chat_message_log", { groupId, messageId }),
   saveChatToKnowledge: (
@@ -491,9 +505,11 @@ export const api = {
     title: string,
     messageIds?: string[] | null,
     tags?: string[] | null,
+    topicId?: string | null,
   ) =>
     invoke<DocumentItem>("save_chat_to_knowledge", {
       groupId,
+      topicId,
       title,
       messageIds: messageIds ?? null,
       tags: tags ?? null,
@@ -683,8 +699,8 @@ export const api = {
       status: params?.status ?? null,
       limit: params?.limit ?? null,
     }),
-  listConflictTickets: (status?: string | null, limit?: number | null) =>
-    invoke<ConflictTicket[]>("list_conflict_tickets", {
+  listConflictTickets: (status?: string | null, limit?: number | null,offset=0) =>
+    invoke<ConflictTicket[]>("list_conflict_tickets", {offset,
       status: status ?? null,
       limit: limit ?? null,
     }),

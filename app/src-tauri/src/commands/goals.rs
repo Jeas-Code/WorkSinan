@@ -435,6 +435,7 @@ pub fn approve_goal_plan(
         let updated = db::get_goal(&conn, &id)?.ok_or_else(|| format!("未找到长期目标: {id}"))?;
         let now = db::now_string();
         let notice = ChatMessage {
+            topic_id: db::chat_topics::for_goal(&conn, &existing)?,
             id: uuid::Uuid::new_v4().to_string(),
             group_id: existing.group_id.clone(),
             sender_type: "system".to_string(),
@@ -881,6 +882,7 @@ pub fn complete_goal_verification(
             .map(|p| format!("，并已沉淀至知识库 `{p}`"))
             .unwrap_or_default();
         let notice = ChatMessage {
+            topic_id: db::chat_topics::for_goal(&conn, &done_goal)?,
             id: uuid::Uuid::new_v4().to_string(),
             group_id: done_goal.group_id.clone(),
             sender_type: "system".to_string(),

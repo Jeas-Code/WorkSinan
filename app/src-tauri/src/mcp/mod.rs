@@ -1,5 +1,6 @@
 pub mod client;
 mod protocol;
+pub(crate) mod scope;
 pub(crate) mod tools;
 mod web;
 
@@ -497,6 +498,8 @@ fn extract_webhook_token(headers: &HeaderMap) -> Option<&str> {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WebhookTaskPayload {
+    source_key: Option<String>,
+    event_id: Option<String>,
     title: String,
     #[serde(default)]
     description: String,
@@ -612,8 +615,16 @@ async fn handle_webhook_task(
         .clamp(0, db::MAX_REWORKS_CAP);
     task.tags = tags;
 
+    let source = payload
+        .source_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("webhook:{s}"));
     let insert_res = match state.db.lock() {
-        Ok(conn) => db::insert_task(&conn, &task),
+        Ok(conn) => {
+            crate::projects::insert_event(&conn, &mut task, source, payload.event_id.as_deref())
+        }
         Err(_) => Err("数据库不可用".to_string()),
     };
     if let Err(e) = insert_res {
@@ -633,7 +644,7 @@ async fn handle_webhook_task(
             "taskId": task.id,
             "title": task.title,
             "status": task.status,
-            "autoRun": task.auto_run
+            "autoRun": task.auto_run, "blocked":task.blocked, "projectId":task.project_id
         })),
     )
         .into_response();

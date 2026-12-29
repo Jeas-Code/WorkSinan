@@ -14,6 +14,7 @@ pub mod import;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
+pub mod projects;
 pub mod quick_chat;
 pub mod runner;
 pub mod scheduler;
@@ -21,6 +22,7 @@ pub mod task_io;
 pub mod traffic_gateway;
 pub mod traffic_monitor;
 pub mod tunnel;
+pub mod upgrade;
 pub mod watch_folders;
 pub mod workspace;
 pub mod workspace_sync;
@@ -472,6 +474,7 @@ pub(crate) async fn restart_traffic_gateway(state: &AppState) -> traffic_gateway
 
 fn init_app(app: &AppHandle) -> Result<(), String> {
     let root = config::load_client_workspace();
+    upgrade::confirm_and_backup(app, &root)?;
     config::ensure_layout(&root)?;
     logging::append_app_log(&root, "[startup] 开始初始化 WorkSinan");
     config::save_client_workspace(&root)?;
@@ -488,7 +491,7 @@ fn init_app(app: &AppHandle) -> Result<(), String> {
             use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
             app.dialog()
                 .message(format!(
-                    "数据库初始化失败，工作区数据未被修改。\n\n{e}\n\n数据库位置：\n{}\n\n如需恢复，可使用同目录下的 .bak-时间戳 备份文件。",
+                    "数据库初始化失败，请停止使用并核对升级前备份。\n\n{e}\n\n数据库位置：\n{}\n\n如需恢复，可使用同目录下的 .bak-时间戳 备份文件。",
                     db_path.display()
                 ))
                 .title("WorkSinan 启动失败")
@@ -708,6 +711,35 @@ pub fn run() {
             commands::docs::delete_document,
             commands::docs::rescan_documents,
             commands::docs::extract_todos,
+            commands::chat::list_chat_topics,
+            commands::chat::create_chat_topic,
+            commands::chat::preview_chat_forward,
+            commands::chat::confirm_chat_forward,
+            commands::team_report::team_report,
+            commands::recovery::task_recovery,
+            commands::recovery::resolve_task_recovery,
+            commands::chat::set_chat_topic_archived,
+            projects::meeting_tasks,
+            projects::unbind_source,
+            projects::list_projects,
+            projects::create_project,
+            projects::configure_project,
+            projects::workspace_overview,
+            projects::assign_projects,
+            projects::assign_goal,
+            projects::archive_project,
+            projects::restore_project,
+            projects::project_documents,
+            projects::assign_document,
+            projects::share_document,
+            projects::list_grants,
+            projects::compare_grant,
+            projects::tasks_by_id,
+            projects::waive_and_run,
+            projects::cancel_work,
+            commands::delivery_export::export_deliveries,
+            commands::delivery_export::delivery_files,
+            commands::tasks::edit_task_field,
             commands::tasks::list_tasks,
             commands::tasks::create_task,
             commands::tasks::create_tasks_from_todos,

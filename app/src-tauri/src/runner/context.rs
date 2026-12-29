@@ -738,6 +738,9 @@ pub(crate) fn load_dependency_summaries(
         let Ok(Some(dep)) = db::get_task(conn, dep_id) else {
             continue;
         };
+        if dep.status != "done" || dep.project_id != task.project_id {
+            continue;
+        }
         let dep_dir = dep
             .output_dir
             .as_deref()
@@ -774,9 +777,15 @@ pub(crate) fn load_context_docs(
     for id in &task.context_doc_ids {
         match db::get_document_by_id(conn, id)? {
             Some(doc) => {
-                let content = workspace::read_document(root, &doc.rel_path)
-                    .unwrap_or_else(|e| format!("（读取失败: {e}）"));
-                result.push((doc.rel_path.clone(), doc.title.clone(), content));
+                if crate::projects::has_projects(conn)? {
+                    let content =
+                        crate::projects::read_document(conn, root, task.project_id.as_deref(), id)?;
+                    result.push((String::new(), doc.title, content));
+                } else {
+                    let content = workspace::read_document(root, &doc.rel_path)
+                        .unwrap_or_else(|e| format!("（读取失败: {e}）"));
+                    result.push((doc.rel_path, doc.title, content));
+                }
             }
             // 文档可能已被删除或索引失效；显式写进上下文，避免 AI 误以为「没有关联文档」
             None => result.push((
@@ -996,15 +1005,22 @@ pub fn prepare_context_with_options(
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建产物目录失败: {e}"))?;
     let mut docs = load_dependency_summaries(conn, workspace_root, task);
     docs.extend(load_context_docs(conn, workspace_root, task)?);
-    docs.extend(load_auto_recalled_docs_with_embedding(
-        conn,
-        workspace_root,
+    let partitioned = crate::projects::has_projects(conn)?;
+    if !partitioned {
+        docs.extend(load_auto_recalled_docs_with_embedding(
+            conn,
+            workspace_root,
+            task,
+            effective_auto_limit,
+            query_embedding,
+        ));
+    }
+    let mut context = build_context_content_with_profile(
         task,
-        effective_auto_limit,
-        query_embedding,
-    ));
-    let mut context =
-        build_context_content_with_profile(task, &docs, Some(workspace_root), profile);
+        &docs,
+        (!partitioned).then_some(workspace_root),
+        profile,
+    );
     // L1 优先召回：将已核验的 canonical_facts 注入在原始知识库/会议文档之前，并提醒待裁决冲突工单数
     let fact_limit = match profile {
         ContextProfile::Light => 10,
@@ -1020,7 +1036,7 @@ pub fn prepare_context_with_options(
     )
     .unwrap_or_default();
     let open_conflicts = db::count_open_conflict_tickets(conn);
-    if !canonical_facts.is_empty() || open_conflicts > 0 {
+    if !partitioned && (!canonical_facts.is_empty() || open_conflicts > 0) {
         let mut l1_section = String::from("\n## L1 规范业务事实（已核验优先采信）\n\n");
         if open_conflicts > 0 {
             l1_section.push_str(&format!(
@@ -1110,7 +1126,7 @@ pub fn prepare_context_with_options(
     let mut terms: Vec<String> = task.tags.clone();
     terms.push(task.title.clone());
     let recalled_memories = db::recall_relevant_memories(conn, task.work_dir.as_deref(), &terms, 3);
-    if !recalled_memories.is_empty() {
+    if !partitioned && !recalled_memories.is_empty() {
         let hit_ids: Vec<String> = recalled_memories.iter().map(|m| m.id.clone()).collect();
         db::bump_memory_hits(conn, &hit_ids);
         context.push_str("\n## 历史沉淀经验与避坑约束（司南自动召回）\n\n");
@@ -1119,7 +1135,7 @@ pub fn prepare_context_with_options(
         }
     }
     // 按档位控制历史同类成功案例注入条数，避免轻量/返工任务浪费输入 Token
-    if budget.similar_cases_limit > 0 {
+    if !partitioned && budget.similar_cases_limit > 0 {
         let similar_cases =
             load_similar_completed_tasks(conn, workspace_root, task, budget.similar_cases_limit);
         if !similar_cases.is_empty() {
@@ -1168,6 +1184,14 @@ mod tests {
             tags: Vec::new(),
             priority: 0,
             depends_on: Vec::new(),
+            scheduled_at: None,
+            weak_depends_on: Vec::new(),
+            project_id: None,
+            autonomy_mode: None,
+            revision: 0,
+            blocked: None,
+            source_key: None,
+            topic_id: None,
             verify_cmd: None,
             auto_approve: false,
             max_retries: 0,

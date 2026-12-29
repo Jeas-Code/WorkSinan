@@ -13,6 +13,9 @@ import {
   Wrench,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { TeamReportModal } from "./workbench/TeamReportModal";
+import { workload,reviewerHint } from "./workbench/planning";
+import { stateLabel, type Open, type WorkspaceData } from "./workbench/model";
 import {
   describeEmployee, emptyProfile, families, familyKeys, matchesEmployee, mergeSkills, sameSkillPeers,
 } from "../lib/employeeDirectory";
@@ -126,7 +129,13 @@ function formFromEmployee(emp: DigitalEmployee): EmployeeFormState {
 export default function EmployeesView({
   bootstrap,
   notify,
+  workspace,
+  initialEmployee,
+  onOpen,
 }: {
+  workspace?: WorkspaceData;
+  initialEmployee?: string;
+  onOpen?: Open;
   bootstrap: Bootstrap;
   notify: (message: string, tone?: ToastTone) => void;
 }) {
@@ -134,6 +143,24 @@ export default function EmployeesView({
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [loading, setLoading] = useState(true);
   const [keyword, setKeyword] = useState("");
+  const [focused,setFocused]=useState(initialEmployee);
+  const [project,setProject]=useState("");
+  const [inspecting,setInspecting]=useState("");
+  const [reportEmployee,setReportEmployee]=useState<string|null>(null);
+  const [probe,setProbe]=useState<Record<string,string>>({});
+  const [checking,setChecking]=useState(false);
+  const loads=useMemo(()=>workload(workspace?.overview.items??[],project),[workspace,project]);
+  const checkTools=async()=>{
+    setChecking(true);
+    try {
+      const [results,cloud]=await Promise.all([api.probeTools(),api.getCloudLlmConfig()]);
+      const next:Record<string,string>={};
+      for(const r of results)next[r.key]=r.found?"已检测到本地工具":"未检测到工具";
+      next.cloud_llm=cloud.configured?"云端模型已配置":"云端模型未配置";
+      setProbe(next);
+    }catch(error){notify(errText(error),"error");}
+    finally{setChecking(false);}
+  };
   const [family, setFamily] = useState<JobFamily | "">("");
   const [department, setDepartment] = useState("");
   const [status, setStatus] = useState("");
@@ -178,7 +205,11 @@ export default function EmployeesView({
   const directory = useMemo(() => employees.map(emp => ({ emp, ...describeEmployee(emp) })), [employees]);
   const peers = useMemo(() => sameSkillPeers(employees), [employees]);
   const departments = [...new Set(directory.map(item => item.department).filter(Boolean))].sort();
+  const inScope = workspace?.overview.items.filter(t=>t.blocked!=="cancelled" && (!project||t.projectId===project));
+  const records=inScope?.filter(t=>t.employeeId===inspecting)??[];
   const candidates = directory.filter(item =>
+    (!focused || item.emp.id===focused) &&
+    (!project || loads.has(item.emp.id)) &&
     (!department || item.department === department) &&
     (!status || (status === "pending" && item.pending) || (status === "similar" && peers.has(item.emp.id)) ||
       item.emp.permissionLevel === status) &&
@@ -406,6 +437,18 @@ export default function EmployeesView({
       </header>
 
       <div className="flex-1 overflow-y-auto p-6">
+        <div className="mb-4 flex flex-wrap items-center gap-3 text-xs">
+          <label>当前工作负荷
+            <select className="ml-2 max-w-52 rounded-lg border border-slate-200 bg-white p-2" value={project} onChange={e=>setProject(e.target.value)}>
+              <option value="">全部项目</option>
+              {workspace?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </label>
+          <SecondaryButton onClick={()=>setReportEmployee(focused??"")}>历史工作汇报</SecondaryButton>
+          <SecondaryButton onClick={()=>void checkTools()} disabled={checking}>{checking?"检测中…":"检测工具配置"}</SecondaryButton>
+          {focused&&<SecondaryButton onClick={()=>setFocused(undefined)}>查看全员</SecondaryButton>}
+          <span className="text-slate-500">按当前主责任务统计 · 未明确归属员工 {inScope?.filter(t=>!t.employeeId||!employees.some(e=>e.id===t.employeeId)).length??"—"} 项</span>
+        </div>
         <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="主能力分类">
           {(["", ...familyKeys] as const).map(key => (
             <button type="button" key={key} aria-pressed={key === family} onClick={() => setFamily(key)}
@@ -428,7 +471,7 @@ export default function EmployeesView({
                   <Sparkles size={13} /> 初始化内置预设
                 </PrimaryButton>
               ) : <SecondaryButton onClick={() => {
-                setKeyword(""); setDepartment(""); setFamily(""); setStatus("");
+                setKeyword(""); setDepartment(""); setFamily(""); setStatus("");setFocused(undefined);setProject("");
               }}>清除筛选</SecondaryButton>
             }
           />
@@ -436,6 +479,8 @@ export default function EmployeesView({
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
             {filtered.map(({ emp, family: group, department: org, pending, position, example }) => {
               const perm = permissionMeta(emp.permissionLevel);
+              const load=loads.get(emp.id);
+              const checked=probe[emp.runtimeMode==="cloud_llm"?"cloud_llm":emp.toolKey??""];
               const engineLabel =
                 emp.runtimeMode === "cloud_llm"
                   ? "云端大模型（Cloud LLM）"
@@ -518,6 +563,16 @@ export default function EmployeesView({
                     </span>
                   </div>
 
+                  <p className="mt-2 break-words text-xs leading-5 text-slate-500">{reviewerHint(emp)}
+                    {checked&&<span className="ml-2 font-medium text-indigo-600">{checked}</span>}
+                  </p>
+                  {workspace&&<button type="button" className="mt-3 grid w-full grid-cols-5 gap-1 rounded-lg bg-slate-50 p-2 text-center text-xs hover:bg-indigo-50"
+                    onClick={()=>setInspecting(emp.id)} aria-label={"查看"+emp.name+"的工作负荷"}>
+                    {([["待办",load?.todo],["执行",load?.running],["待确认",load?.waiting],["失败",load?.failed],["完成",load?.done]] as const).map(([label,value])=>
+                      <span key={label} className="min-w-0"><b className="block truncate tabular-nums text-slate-800" title={String(value??0)}>{value??0}</b>
+                        <span className="block truncate text-[11px] text-slate-500">{label}</span>
+                      </span>)}
+                  </button>}
                   {emp.skills.length > 0 ? (
                     <div className="mt-3 flex flex-wrap gap-1.5">
                       {emp.skills.map((skill, idx) => (
@@ -568,6 +623,27 @@ export default function EmployeesView({
         )}
       </div>
 
+      {reportEmployee!==null&&<TeamReportModal
+        employees={employees}
+        projects={workspace?.projects??[]}
+        initialProject={project}
+        initialEmployee={reportEmployee}
+        close={()=>setReportEmployee(null)}
+        openTask={id=>onOpen?.("tasks",id)}
+      />}
+      <Modal open={!!inspecting} title={(employees.find(e=>e.id===inspecting)?.name??"员工")+" · 工作负荷"}
+        description={"当前范围内共 "+records.length+" 项主责任务。完成数按任务统计，重复执行不会重复计数。"} onClose={()=>setInspecting("")}>
+        {records.slice(0,100).map(t=><button key={t.id} type="button" onClick={()=>onOpen?.("tasks",t.id)}
+          className="flex w-full justify-between gap-2 border-b border-slate-200 py-2 text-left text-sm hover:text-indigo-600">
+          <span className="truncate">{t.title}</span><span className="shrink-0 text-xs">{stateLabel(t)}</span>
+        </button>)}
+        {records.length>100&&<p className="mt-2 text-xs">显示最近 100 项。请在任务看板按员工查询完整记录。</p>}
+        <div className="mt-4 flex gap-2">
+          <SecondaryButton onClick={()=>{setReportEmployee(inspecting);setInspecting("");}}>该员工历史汇报</SecondaryButton>
+          <SecondaryButton onClick={()=>onOpen?.("board")}>任务看板</SecondaryButton>
+          <SecondaryButton onClick={()=>onOpen?.("monitor")}>工具与额度</SecondaryButton>
+        </div>
+      </Modal>
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}

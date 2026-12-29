@@ -27,6 +27,7 @@ const MAX_CLOUD_TOOL_ROUNDS: usize = 8;
 const CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
 
 pub(crate) struct CloudLaunchCtx {
+    pub(crate) run_id: i64,
     pub(crate) task: Task,
     pub(crate) employee: Option<DigitalEmployee>,
     pub(crate) cloud_cfg: CloudLlmConfig,
@@ -136,6 +137,7 @@ fn build_system_prompt(employee: Option<&DigitalEmployee>) -> String {
 
 pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
     let CloudLaunchCtx {
+        run_id,
         task,
         employee,
         cloud_cfg,
@@ -151,16 +153,6 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
     } = ctx;
 
     let task_id = task.id.clone();
-    let run_id = {
-        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::insert_run(
-            &conn,
-            &task_id,
-            CLOUD_LLM_TOOL_KEY,
-            "cloud",
-            &log_path.to_string_lossy(),
-        )?
-    };
 
     let proc_entry = RunningProc::new(0, CLOUD_LLM_TOOL_KEY.to_string(), RunKind::Cloud)
         .with_work_dir(task.work_dir.clone());
@@ -169,7 +161,50 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
         map.insert(task_id.clone(), proc_entry);
     }
 
-    let tools = build_task_tools(employee.as_ref());
+    let mut tools = build_task_tools(employee.as_ref());
+    let mode = task.autonomy_mode.as_deref().unwrap_or("smart");
+    // 仅在员工已有授权的工具集合内收窄能力。高度自治也不能突破项目边界。
+    if mode != "autonomous" {
+        tools.retain(|tool| {
+            let name = tool
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            !matches!(
+                name,
+                "create_subtask" | "dispatch_task" | "upsert_goal_milestones"
+            ) || (mode == "smart"
+                && employee
+                    .as_ref()
+                    .is_some_and(|e| e.allowed_mcp_tools.iter().any(|v| v == name)))
+        });
+    }
+    if db_handle
+        .lock()
+        .map(|c| db::chat_topics::partitioned(&c))
+        .unwrap_or(true)
+    {
+        tools.retain(|def| {
+            def.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    mcp::scope::is_document(name)
+                        || matches!(
+                            name,
+                            "request_clarification" | "write_artifact" | "web_search"
+                        )
+                        || (task.goal_id.is_some()
+                            && matches!(
+                                name,
+                                "get_goal_board"
+                                    | "request_goal_decision"
+                                    | "submit_goal_evidence"
+                                    | "record_metric_observation"
+                                    | "resolve_milestone_review"
+                            ))
+                })
+        });
+    }
     let emp_label = employee
         .as_ref()
         .map(|e| format!("，数字员工：{} (@{})", e.name, e.handle))
@@ -235,6 +270,7 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
         let mut total_input_tokens: i64 = 0;
         let mut total_output_tokens: i64 = 0;
         let mut total_tokens: i64 = 0;
+        let mut possibly_committed = false;
         let mut final_reply = String::new();
         let mut failure_reason: Option<String> = None;
         let mut clarification_question: Option<String> = None;
@@ -319,6 +355,25 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             for tc in step.tool_calls {
                 if is_aborted(&running, &task_id) {
                     break;
+                }
+                if !tools.iter().any(|def| {
+                    def.pointer("/function/name").and_then(Value::as_str) == Some(tc.name.as_str())
+                }) {
+                    messages.push(json!({"role":"tool","tool_call_id":tc.id,"content":"该工具不在当前任务的授权范围内"}));
+                    continue;
+                }
+                if !(mcp::scope::is_document(&tc.name)
+                    || matches!(
+                        tc.name.as_str(),
+                        "web_search"
+                            | "get_goal_board"
+                            | "get_task_result"
+                            | "list_tasks"
+                            | "list_canonical_facts"
+                            | "list_conflict_tickets"
+                    ))
+                {
+                    possibly_committed = true;
                 }
                 let mut args: Value =
                     serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
@@ -424,8 +479,9 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                             sink.log(&task_id, msg);
                             break;
                         }
-                        res = mcp::execute_tool_in_process_scoped(
+                        res = mcp::scope::execute(
                             &mcp_shared,
+                            task.project_id.as_deref(),
                             &tc.name,
                             &args,
                             employee
@@ -475,8 +531,9 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 if let Ok(conn) = db_handle.lock() {
                     let _ = db::finish_run(&conn, run_id, 0);
                     let _ = db::set_task_clarification_question(&conn, &task_id, &question);
-                    let _ = db::add_quota_log(
+                    let _ = db::add_run_quota_log(
                         &conn,
+                        Some(run_id),
                         CLOUD_LLM_TOOL_KEY,
                         Some(&task_id),
                         total_input_tokens,
@@ -566,19 +623,37 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
         // 若配置了自动验收命令，执行验收门禁
         let mut verify_error: Option<String> = None;
         if !aborted && failure_reason.is_none() {
-            if let Some(cmd) = task
+            possibly_committed = true;
+            let generation = db_handle
+                .lock()
+                .map_err(|_| "数据库不可用".to_string())
+                .and_then(|c| super::checkpoint::mark(&c, run_id, "generated"));
+            if let Err(err) = generation {
+                verify_error = Some(err);
+            } else if let Some(cmd) = task
                 .verify_cmd
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 publish_progress(&db_handle, &sink, &task_id, 95);
-                if let Err(err) =
-                    run_verify_command(&run_dir, cmd, &log_path, &task_id, &running, &cancel, &sink)
-                        .await
-                {
-                    verify_error = Some(err);
-                }
+                let started = db_handle
+                    .lock()
+                    .map_err(|_| "数据库不可用".to_string())
+                    .and_then(|c| super::checkpoint::mark(&c, run_id, "verifying"));
+                verify_error = match started {
+                    Err(err) => Some(err),
+                    Ok(()) => run_verify_command(
+                        &run_dir, cmd, &log_path, &task_id, &running, &cancel, &sink,
+                    )
+                    .await
+                    .and_then(|()| {
+                        let conn = db_handle.lock().map_err(|_| "数据库不可用")?;
+                        let current = db::get_task(&conn, &task_id)?.ok_or("任务不存在")?;
+                        super::checkpoint::verified(&conn, run_id, &workspace_root, &current)
+                    })
+                    .err(),
+                };
             }
         }
 
@@ -592,17 +667,23 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
         let (status, progress, exit_code) = if aborted {
             ("failed", last_progress, -1)
         } else if let Some(ref reason) = final_error {
-            if task.retry_count < task.max_retries {
+            if super::checkpoint::can_retry_cloud(reason, possibly_committed)
+                && task.retry_count < task.max_retries
+            {
                 let attempt = task.retry_count + 1;
                 let retry_note = format!(
                     "自动自愈重试（第 {attempt}/{} 次）原因：{reason}",
                     task.max_retries
                 );
-                will_retry_attempt = Some(attempt);
-                if let Ok(conn) = db_handle.lock() {
-                    let _ = db::increment_task_retry(&conn, &task_id, &retry_note);
+                if db_handle.lock().is_ok_and(|conn| {
+                    super::checkpoint::mark(&conn, run_id, "not_started").is_ok()
+                        && db::increment_task_retry(&conn, &task_id, &retry_note).is_ok()
+                }) {
+                    will_retry_attempt = Some(attempt);
+                    ("todo", 0, 1)
+                } else {
+                    ("failed", last_progress, 1)
                 }
-                ("todo", 0, 1)
             } else {
                 ("failed", last_progress, 1)
             }
@@ -614,8 +695,9 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
 
         if let Ok(conn) = db_handle.lock() {
             let _ = db::finish_run(&conn, run_id, exit_code);
-            let _ = db::add_quota_log(
+            let _ = db::add_run_quota_log(
                 &conn,
+                Some(run_id),
                 CLOUD_LLM_TOOL_KEY,
                 Some(&task_id),
                 total_input_tokens,
@@ -640,7 +722,10 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             }
             if will_retry_attempt.is_none() {
                 if status == "done" && task.auto_approve {
-                    let _ = db::apply_review(&conn, &task_id, true, "云端执行并通过自动验收");
+                    if let Err(err) = db::auto_complete(&conn, &task_id, "云端执行并通过自动验收")
+                    {
+                        eprintln!("自动验收未生效: {err}");
+                    }
                 } else {
                     let _ = db::set_task_status(&conn, &task_id, status, Some(progress));
                     if status == "failed" && !aborted {

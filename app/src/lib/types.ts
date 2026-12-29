@@ -288,6 +288,12 @@ export type TaskStatus =
   | "failed";
 
 export interface TaskItem {
+  scheduledAt?: string | null;
+  projectId?: string | null;
+  weakDependsOn?: string[];
+  autonomyMode?: "smart" | "conservative" | "autonomous" | null;
+  revision?: number;
+  blocked?: string | null;
   id: string;
   title: string;
   description: string;
@@ -436,6 +442,13 @@ export interface DocumentVersion {
 }
 
 export interface NewTaskInput {
+  scheduledAt?: string | null;
+  todoLine?: number;
+  projectId?: string | null;
+  weakDependsOn?: string[];
+  autonomyMode?: "smart" | "conservative" | "autonomous" | null;
+  revision?: number;
+  blocked?: string | null;
   title: string;
   description?: string;
   contextDocIds?: string[];
@@ -828,6 +841,7 @@ export interface SaveCustomPlaybookInput {
 }
 
 export interface RunPlaybookInput {
+  projectId?: string | null;
   playbookId: string;
   topic: string;
   workDir?: string | null;
@@ -1240,7 +1254,19 @@ export interface ChatToolCallLog {
   status: string;
 }
 
+export interface ChatTopic {
+  id: string;
+  groupId: string;
+  projectId: string;
+  projectName: string;
+  name: string;
+  archived: boolean;
+  workDir: string | null;
+  goalId?: string | null;
+}
+
 export interface ChatMessage {
+  topicId?: string | null;
   id: string;
   groupId: string;
   senderType: "user" | "employee" | "system" | string;
@@ -1395,6 +1421,7 @@ export type GoalPlanningPhase =
   | "completed";
 
 export interface Goal {
+  projectId?: string | null;
   milestoneCount?: number;
   completedMilestones?: number;
   taskCount?: number;
@@ -1444,6 +1471,7 @@ export interface GoalSuggestion {
 }
 
 export interface GoalInput {
+  projectId?: string | null;
   title: string;
   description?: string;
   successCriteria?: string;

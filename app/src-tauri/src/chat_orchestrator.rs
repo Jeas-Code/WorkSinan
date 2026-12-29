@@ -252,6 +252,16 @@ pub fn build_chat_context_md_for_hop(
     query_embedding: Option<(&str, &[f32])>,
     a2a_hop: usize,
 ) -> String {
+    let scoped = db::chat_topics::partitioned(conn);
+    let topic = db::chat_topics::source(conn, &group.id, user_message.topic_id.as_deref())
+        .ok()
+        .flatten();
+    let history: Vec<_> = history
+        .iter()
+        .filter(|m| m.group_id == group.id && m.topic_id == user_message.topic_id)
+        .cloned()
+        .collect();
+    let history = history.as_slice();
     let is_handoff = a2a_hop > 0;
     let mut out = String::new();
     out.push_str("# WorkSinan 群聊任务上下文\n\n");
@@ -263,7 +273,18 @@ pub fn build_chat_context_md_for_hop(
     if let Some(dir) = effective_work_dir {
         out.push_str(&format!("- 工作目录: {dir}\n"));
     }
-    out.push_str(&format!("- MCP 端点: {mcp_endpoint}\n"));
+    if scoped {
+        if let Some(t) = topic.as_ref() {
+            out.push_str(&format!(
+                "- 所属项目：{}，话题：{}。仅可使用本话题已授权资料。\n",
+                t.project_name, t.name
+            ));
+        } else {
+            out.push_str("- 公共讨论，禁止访问或推断其他项目资料。\n");
+        }
+    } else {
+        out.push_str(&format!("- MCP 端点: {mcp_endpoint}\n"));
+    }
     if is_handoff {
         out.push_str(&format!(
             "- 协同接力模式: A2A 第 {a2a_hop} 跳增量交接（已精简历史与静态背景，如需查阅更多文档或历史记录请按需调用 MCP 工具）\n"
@@ -272,7 +293,7 @@ pub fn build_chat_context_md_for_hop(
 
     out.push_str(&runner::format_employee_context_section(employee));
 
-    if !is_handoff {
+    if !is_handoff && !scoped {
         if let Some(dir) = effective_work_dir {
             let mem = crate::memory::read_project_memory(workspace_root, dir);
             if !mem.is_empty() {
@@ -359,7 +380,7 @@ pub fn build_chat_context_md_for_hop(
         }
     }
 
-    let limit = if is_handoff {
+    let limit = if is_handoff || scoped {
         0
     } else {
         auto_context_limit.min(MAX_RECALLED_DOCS)
@@ -405,6 +426,11 @@ pub fn build_chat_context_md_for_hop(
                 v.pointer("/function/name")
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
+            })
+            .filter(|name| {
+                !scoped
+                    || (employee.runtime_mode == "cloud_llm"
+                        && scoped_tool(name, topic.as_ref().and_then(|t| t.goal_id.as_deref())))
             })
             .collect();
     let perm_rule = match employee.permission_level.as_str() {
@@ -458,7 +484,10 @@ pub fn build_chat_context_md_for_hop(
     let active_goals: Vec<db::Goal> = db::list_goals(conn, Some(&group.id))
         .unwrap_or_default()
         .into_iter()
-        .filter(|g| g.status == "active")
+        .filter(|g| {
+            g.status == "active"
+                && (!scoped || topic.as_ref().and_then(|t| t.goal_id.as_ref()) == Some(&g.id))
+        })
         .collect();
     if !active_goals.is_empty() {
         out.push_str("\n## 当前长期目标（Goal）\n\n");
@@ -1186,6 +1215,7 @@ pub(crate) fn can_dispatch_work_dir_now(
 fn emit_system_notice(ctx: &RelayContext, content: String, linked_task_ids: Vec<String>) {
     let now = db::now_string();
     let msg = ChatMessage {
+        topic_id: ctx.user_message.topic_id.clone(),
         id: uuid::Uuid::new_v4().to_string(),
         group_id: ctx.group.id.clone(),
         sender_type: "system".to_string(),
@@ -1302,7 +1332,21 @@ fn admit_goal_relay(conn: &Connection, gid: &str) -> Result<(), String> {
 }
 
 /// 异步启动群聊数字员工执行（可控并行 + 同目录写互斥 + 多员工串行接力 + A2A 自主 @ 协同 + 防死循环护栏）
-pub fn spawn_group_relay(ctx: RelayContext) {
+pub fn spawn_group_relay(mut ctx: RelayContext) {
+    {
+        let Ok(c) = ctx.db.lock() else { return };
+        if db::chat_topics::partitioned(&c) {
+            let Ok(source) =
+                db::chat_topics::source(&c, &ctx.group.id, ctx.user_message.topic_id.as_deref())
+            else {
+                return;
+            };
+            ctx.group.default_work_dir = source.and_then(|t| t.work_dir);
+            for emp in &mut ctx.targets {
+                emp.default_work_dir = None;
+            }
+        }
+    }
     let relay_cancel = register_relay_cancel(&ctx.group.id, &ctx.user_message.id);
     tauri::async_runtime::spawn(async move {
         let _cancel_guard = RelayCancelGuard {
@@ -1323,13 +1367,28 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                             || member_set.contains(e.id.as_str())
                     })
                     .collect();
-                let single_active_goal = if policy.goal_id.is_none() {
+                let single_active_goal = if db::chat_topics::partitioned(&conn) {
+                    db::chat_topics::source(
+                        &conn,
+                        &ctx.group.id,
+                        ctx.user_message.topic_id.as_deref(),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.goal_id)
+                } else if policy.goal_id.is_none() {
                     db::list_goals(&conn, Some(&ctx.group.id))
                         .ok()
                         .and_then(|goals| implicit_chat_goal(&goals))
                 } else {
                     None
                 };
+                let mut members = members;
+                if db::chat_topics::partitioned(&conn) {
+                    for emp in &mut members {
+                        emp.default_work_dir = None;
+                    }
+                }
                 (members, single_active_goal)
             }
             Err(_) => (Vec::new(), None),
@@ -1412,6 +1471,7 @@ pub fn spawn_group_relay(ctx: RelayContext) {
             let reply_id = uuid::Uuid::new_v4().to_string();
             let now = db::now_string();
             let placeholder = ChatMessage {
+                topic_id: ctx.user_message.topic_id.clone(),
                 id: reply_id.clone(),
                 group_id: ctx.group.id.clone(),
                 sender_type: "employee".to_string(),
@@ -1427,7 +1487,11 @@ pub fn spawn_group_relay(ctx: RelayContext) {
                 updated_at: now,
             };
             if let Ok(conn) = ctx.db.lock() {
-                let _ = db::insert_chat_message(&conn, &placeholder);
+                if db::insert_chat_message(&conn, &placeholder).is_err() {
+                    break;
+                }
+            } else {
+                break;
             }
             let _ = ctx.app.emit("chat-message-created", &placeholder);
 
@@ -1744,6 +1808,7 @@ pub fn trigger_goal_heartbeat(
         );
 
         let kickoff = ChatMessage {
+            topic_id: db::chat_topics::for_goal(&conn, &goal)?,
             id: uuid::Uuid::new_v4().to_string(),
             group_id: group.id.clone(),
             sender_type: "system".to_string(),
@@ -1958,6 +2023,7 @@ pub fn trigger_goal_event_wakeup(
         );
 
         let kickoff = ChatMessage {
+            topic_id: db::chat_topics::for_goal(&conn, &goal)?,
             id: uuid::Uuid::new_v4().to_string(),
             group_id: group.id.clone(),
             sender_type: "system".to_string(),
@@ -2051,6 +2117,7 @@ pub fn trigger_goal_plan_revision(
             },
         );
         let kickoff = ChatMessage {
+            topic_id: db::chat_topics::for_goal(&conn, &goal)?,
             id: uuid::Uuid::new_v4().to_string(),
             group_id: group.id.clone(),
             sender_type: "system".to_string(),
@@ -3517,6 +3584,27 @@ impl Drop for RunningSlotGuard {
     }
 }
 
+fn scoped_tool(name: &str, goal: Option<&str>) -> bool {
+    mcp::scope::is_document(name)
+        || matches!(name, "create_subtask" | "get_task_result" | "dispatch_task")
+        || (goal.is_some() && matches!(name, "get_goal_board" | "request_goal_decision"))
+}
+
+fn visible_task(c: &Connection, msg: &ChatMessage, id: &str) -> bool {
+    if !db::chat_topics::partitioned(c) {
+        return true;
+    }
+    db::get_task(c, id).ok().flatten().is_some_and(|t| {
+        t.source_group_id.as_ref() == Some(&msg.group_id)
+            && t.topic_id == msg.topic_id
+            && t.project_id
+                == db::chat_topics::source(c, &msg.group_id, msg.topic_id.as_deref())
+                    .ok()
+                    .flatten()
+                    .map(|topic| topic.project_id)
+    })
+}
+
 async fn run_cloud_llm_reply(
     ctx: &RelayContext,
     employee: &DigitalEmployee,
@@ -3562,7 +3650,15 @@ async fn run_cloud_llm_reply(
         ));
     }
 
-    let query_embedding = if a2a_hop == 0 && bundle.tools.scheduler.auto_context_limit > 0 {
+    let scoped = ctx
+        .db
+        .lock()
+        .map(|c| db::chat_topics::partitioned(&c))
+        .unwrap_or(true);
+    let query_embedding = if !scoped
+        && a2a_hop == 0
+        && bundle.tools.scheduler.auto_context_limit > 0
+    {
         tokio::select! {
             _ = runner::wait_cancel(&cancel) => None,
             _ = relay_cancel.wait() => None,
@@ -3580,10 +3676,16 @@ async fn run_cloud_llm_reply(
         ));
     }
 
-    let (context_md, system_prompt) = {
+    let (context_md, system_prompt, project) = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let history_limit = ctx.group.context_message_limit.clamp(1, 100);
-        let history = db::list_chat_messages(&conn, &ctx.group.id, history_limit)?;
+        db::chat_topics::source(&conn, &ctx.group.id, trigger_msg.topic_id.as_deref())?;
+        let history = db::list_topic_messages(
+            &conn,
+            &ctx.group.id,
+            trigger_msg.topic_id.as_deref(),
+            history_limit,
+        )?;
         let clean_history: Vec<ChatMessage> =
             history.into_iter().filter(|m| m.id != reply_id).collect();
         let all_emps = db::list_employees(&conn, false)?;
@@ -3625,11 +3727,21 @@ async fn run_cloud_llm_reply(
                 - 若任务失败（`failed`）：直接说明失败原因（基于 `recentLog` 或错误信息）和排查建议。\n\
                 - 若任务仍在后台运行（`running`）：明确告知任务已成功派发、当前进度、执行工具与任务 ID，并提示可到任务工作台查看实时进展。"
         );
-        (md, sys)
+        let project =
+            db::chat_topics::source(&conn, &ctx.group.id, trigger_msg.topic_id.as_deref())?
+                .map(|t| t.project_id);
+        (md, sys, project)
     };
 
-    let openai_tools =
+    let mut openai_tools =
         mcp::openai_tool_definitions(&employee.permission_level, &employee.allowed_mcp_tools);
+    if scoped {
+        openai_tools.retain(|def| {
+            def.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| scoped_tool(name, active_goal_id))
+        });
+    }
     let mcp_shared = Arc::new(McpShared {
         db: ctx.db.clone(),
         cfg: ctx.cfg.clone(),
@@ -3810,6 +3922,50 @@ async fn run_cloud_llm_reply(
                 break;
             }
             let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            if !openai_tools.iter().any(|def| {
+                def.pointer("/function/name").and_then(Value::as_str) == Some(tc.name.as_str())
+            }) {
+                return Err("该工具不在当前员工与话题的授权范围内".into());
+            }
+            if scoped {
+                let c = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
+                db::chat_topics::source(&c, &ctx.group.id, trigger_msg.topic_id.as_deref())?;
+                if matches!(tc.name.as_str(), "dispatch_task" | "get_task_result")
+                    && !args["task_id"]
+                        .as_str()
+                        .is_some_and(|id| visible_task(&c, trigger_msg, id))
+                {
+                    return Err("不可访问当前话题以外的任务".into());
+                }
+                if tc.name == "create_subtask" {
+                    let obj = args.as_object_mut().ok_or("建单参数格式错误")?;
+                    for key in [
+                        "goal_id",
+                        "milestone_id",
+                        "work_dir",
+                        "project_id",
+                        "employee_id",
+                        "verify_cmd",
+                        "assigned_tool",
+                        "auto_approve",
+                        "auto_run",
+                    ] {
+                        obj.remove(key);
+                    }
+                    if obj
+                        .get("depends_on")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ids| {
+                            ids.iter().any(|id| {
+                                !id.as_str()
+                                    .is_some_and(|tid| visible_task(&c, trigger_msg, tid))
+                            })
+                        })
+                    {
+                        return Err("无法引用其他话题的前置任务".into());
+                    }
+                }
+            }
             if let (Some(gid), Some(obj)) = (active_goal_id, args.as_object_mut()) {
                 if matches!(
                     tc.name.as_str(),
@@ -3830,10 +3986,8 @@ async fn run_cloud_llm_reply(
                 if let Some(obj) = args.as_object_mut() {
                     obj.entry("employee_id".to_string())
                         .or_insert_with(|| json!(employee.id));
-                    obj.entry("source_group_id".to_string())
-                        .or_insert_with(|| json!(ctx.group.id));
-                    obj.entry("source_message_id".to_string())
-                        .or_insert_with(|| json!(reply_id));
+                    obj.insert("source_group_id".to_string(), json!(ctx.group.id));
+                    obj.insert("source_message_id".to_string(), json!(reply_id));
                     if let Some(gid) = active_goal_id {
                         let missing_ms = obj
                             .get("milestone_id")
@@ -3894,8 +4048,9 @@ async fn run_cloud_llm_reply(
                     cancelled = true;
                     break;
                 }
-                res = mcp::execute_tool_in_process_scoped(
+                res = mcp::scope::execute(
                     &mcp_shared,
+                    project.as_deref(),
                     &tc.name,
                     &args,
                     employee.permission_level == "readonly",
@@ -4281,6 +4436,9 @@ async fn run_cloud_llm_reply(
 
     if let Ok(conn) = ctx.db.lock() {
         for tid in extract_existing_task_ids(&final_reply, &conn) {
+            if !visible_task(&conn, trigger_msg, &tid) {
+                continue;
+            }
             if !discovered_task_ids.iter().any(|x| x == &tid) {
                 discovered_task_ids.push(tid);
             }
@@ -4343,8 +4501,16 @@ async fn execute_chat_cli_attempt(
     let timeout_seconds = tool
         .timeout_seconds
         .unwrap_or(bundle.tools.scheduler.default_timeout_seconds);
-    let (args, mounted_mcp_cfg) =
-        runner::mount_claude_mcp_config(&tool.executable, raw_args, out_dir, mcp_url, true);
+    let (args, mounted_mcp_cfg) = runner::mount_claude_mcp_config(
+        &tool.executable,
+        raw_args,
+        out_dir,
+        mcp_url,
+        ctx.db
+            .lock()
+            .map(|c| !db::chat_topics::partitioned(&c))
+            .unwrap_or(false),
+    );
 
     runner::append_log(
         log_path,
@@ -4630,7 +4796,15 @@ async fn run_cli_agent_reply(
         ));
     }
 
-    let query_embedding = if a2a_hop == 0 && bundle.tools.scheduler.auto_context_limit > 0 {
+    let scoped = ctx
+        .db
+        .lock()
+        .map(|c| db::chat_topics::partitioned(&c))
+        .unwrap_or(true);
+    let query_embedding = if !scoped
+        && a2a_hop == 0
+        && bundle.tools.scheduler.auto_context_limit > 0
+    {
         tokio::select! {
             _ = runner::wait_cancel(&cancel) => None,
             _ = relay_cancel.wait() => None,
@@ -4652,7 +4826,13 @@ async fn run_cli_agent_reply(
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let (tk, td) = resolve_cli_tool(&conn, &bundle, employee)?;
         let history_limit = ctx.group.context_message_limit.clamp(1, 100);
-        let history = db::list_chat_messages(&conn, &ctx.group.id, history_limit)?;
+        db::chat_topics::source(&conn, &ctx.group.id, trigger_msg.topic_id.as_deref())?;
+        let history = db::list_topic_messages(
+            &conn,
+            &ctx.group.id,
+            trigger_msg.topic_id.as_deref(),
+            history_limit,
+        )?;
         let clean_history: Vec<ChatMessage> =
             history.into_iter().filter(|m| m.id != reply_id).collect();
         let all_emps = db::list_employees(&conn, false)?;
@@ -5003,6 +5183,9 @@ async fn run_cli_agent_reply(
     let linked_tasks = {
         let conn = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
         extract_existing_task_ids(&final_text, &conn)
+            .into_iter()
+            .filter(|id| visible_task(&conn, trigger_msg, id))
+            .collect::<Vec<_>>()
     };
 
     attempt_logs.push(ChatToolCallLog {
@@ -5163,6 +5346,7 @@ mod tests {
 
         let now = db::now_string();
         let prev_msg = ChatMessage {
+            topic_id: None,
             id: "m1".to_string(),
             group_id: group.id.clone(),
             sender_type: "employee".to_string(),
@@ -5178,6 +5362,7 @@ mod tests {
             updated_at: now.clone(),
         };
         let user_msg = ChatMessage {
+            topic_id: None,
             id: "m2".to_string(),
             group_id: group.id.clone(),
             sender_type: "user".to_string(),
@@ -5386,6 +5571,7 @@ mod tests {
         let group = db::seed_default_chat_group(&conn).unwrap().unwrap();
         let now = db::now_string();
         let reply = ChatMessage {
+            topic_id: None,
             id: "reply-abort-1".to_string(),
             group_id: group.id.clone(),
             sender_type: "employee".to_string(),
@@ -5400,6 +5586,15 @@ mod tests {
             created_at: now.clone(),
             updated_at: now,
         };
+        let parent = ChatMessage {
+            id: "user-abort-1".into(),
+            sender_type: "user".into(),
+            sender_id: "user".into(),
+            status: "done".into(),
+            reply_to_id: None,
+            ..reply.clone()
+        };
+        db::insert_chat_message(&conn, &parent).unwrap();
         db::insert_chat_message(&conn, &reply).unwrap();
 
         let mut linked_task =
@@ -5874,6 +6069,7 @@ mod tests {
 
         let history: Vec<ChatMessage> = (0..6)
             .map(|i| ChatMessage {
+                topic_id: None,
                 id: format!("h-{i}"),
                 group_id: group.id.clone(),
                 sender_type: "employee".to_string(),
@@ -5891,6 +6087,7 @@ mod tests {
             .collect();
 
         let trigger = ChatMessage {
+            topic_id: None,
             id: "trigger-a2a".to_string(),
             group_id: group.id.clone(),
             sender_type: "employee".to_string(),

@@ -76,6 +76,9 @@ fn release_external_slot(state: &Arc<McpShared>, task_id: &str) {
 }
 
 pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Value) -> Value {
+    if let Some(result) = super::scope::scoped_document(state, None, name, arguments) {
+        return result.map_or_else(tool_error, tool_text);
+    }
     match name {
         "list_pending_tasks" => {
             let limit = arguments
@@ -498,6 +501,7 @@ fn claim_task_impl(state: &Arc<McpShared>, root: &Path, task_id: &str) -> Result
         return Err(format!("任务状态为 {}，无法领取", task.status));
     }
 
+    crate::projects::guard(&conn, &task, None)?;
     crate::goal_engine::policy::admission(&conn, &task)?;
     // 顺序很重要：先用条件更新抢占任务，抢到了才落盘上下文文件。
     // 反过来的话，并发下抢输的客户端会把 AGENTS.md 重写进赢家正在使用的同一产物目录。
@@ -634,8 +638,9 @@ fn complete_task_impl(
             .clone()
             .filter(|key| !key.trim().is_empty())
             .unwrap_or_else(|| "mcp".to_string());
-        let _ = db::add_quota_log(
+        let _ = db::add_run_quota_log(
             &conn,
+            Some(run_id),
             &tool_key,
             Some(&task.id),
             0,
@@ -876,8 +881,11 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
     task.milestone_id = milestone_id;
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    if task.goal_id.is_none() && task.source_message_id.is_none() {
+        crate::projects::bind_source(&conn, &mut task, None)?;
+    }
     // CLI 兜底：若未显式传入 goal_id 但传入了 source_group_id，且该群存在唯一活跃目标，自动继承目标与当前进行中里程碑
-    if task.goal_id.is_none() {
+    if task.goal_id.is_none() && !db::chat_topics::partitioned(&conn) {
         if let Some(ref grp_id) = task.source_group_id {
             if let Ok(goals) = db::list_goals(&conn, Some(grp_id)) {
                 let active: Vec<db::Goal> =
@@ -965,6 +973,9 @@ fn create_subtask_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Valu
             rusqlite::params![id, key, payload, task.id],
         )
         .map_err(|e| e.to_string())?;
+    }
+    if task.source_message_id.is_none() && task.goal_id.is_none() {
+        crate::projects::bind_source(&conn, &mut task, None)?;
     }
     db::insert_task(&conn, &task)?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -1639,7 +1650,47 @@ fn list_tasks_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, S
         (None, None) => None,
     };
 
-    let (total, status_counts, tasks) = if let Some(ref emp_id) = resolved_employee_id {
+    let (total, status_counts, tasks) = if db::chat_topics::partitioned(&conn) {
+        let mut total = 0;
+        let mut counts = db::StatusCounts::default();
+        let mut items = Vec::new();
+        let mut start = 0;
+        loop {
+            let page =
+                db::search_tasks(&conn, keyword, status, work_dir, db::TASK_PAGE_MAX, start)?;
+            start += page.items.len() as i64;
+            if page.items.is_empty() {
+                break;
+            }
+            for task in page.items {
+                if task.project_id.is_some()
+                    || task.blocked.is_some()
+                    || resolved_employee_id
+                        .as_ref()
+                        .is_some_and(|id| task.employee_id.as_ref() != Some(id))
+                {
+                    continue;
+                }
+                counts.all += 1;
+                match task.status.as_str() {
+                    "todo" => counts.todo += 1,
+                    "running" => counts.running += 1,
+                    "failed" => counts.failed += 1,
+                    "waiting_review" => counts.waiting_review += 1,
+                    "done" => counts.closed += 1,
+                    _ => {}
+                }
+                if total >= offset && items.len() < limit as usize {
+                    items.push(task)
+                }
+                total += 1;
+            }
+            if start >= page.total {
+                break;
+            }
+        }
+        (total, counts, items)
+    } else if let Some(ref emp_id) = resolved_employee_id {
         let page = db::search_tasks(&conn, keyword, status, work_dir, db::TASK_PAGE_MAX, 0)?;
         let matched: Vec<_> = page
             .items
@@ -1821,6 +1872,9 @@ async fn reject_and_requeue_task_impl(
         let reviewer = authorize_reviewer_action(&conn, arguments, "reject_and_requeue_task")?;
         let task =
             db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        if task.clarification_question.is_some() {
+            return Err("任务仍在等待澄清，请先回复".into());
+        }
         if task.status != "waiting_review" {
             return Err(format!(
                 "任务状态为 {}，仅 waiting_review 状态可执行打回返工",
@@ -2929,6 +2983,39 @@ mod tests {
         id
     }
 
+    #[tokio::test]
+    async fn external_task_lists_apply_scope_before_limits_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let available = seed_task(&state, "可领取");
+        let private = seed_task(&state, "项目任务");
+        let pending = seed_task(&state, "待归类");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute("INSERT INTO projects(id,name) VALUES('p','项目')", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE tasks SET project_id='p',priority=2 WHERE id=?1",
+                [private],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET blocked='pending_project' WHERE id=?1",
+                [pending],
+            )
+            .unwrap();
+        }
+        let result = call_tool(&state, "list_pending_tasks", &json!({"limit":1})).await;
+        let tasks: Vec<Value> =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], available);
+        let listed = list_tasks_impl(&state, &json!({})).unwrap();
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["statusCounts"]["all"], 1);
+        assert_eq!(listed["tasks"][0]["id"], available);
+    }
+
     #[test]
     fn claim_then_complete_closes_the_loop() {
         let dir = tempfile::tempdir().unwrap();
@@ -2956,6 +3043,37 @@ mod tests {
         assert_eq!(status, "waiting_review");
         let result = root.join("outputs").join(&task_id).join("RESULT.md");
         assert!(result.exists(), "应写入 RESULT.md");
+    }
+
+    #[test]
+    fn existing_claim_survives_restart_and_is_consumed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).unwrap();
+        let old = test_state(root);
+        let id = seed_task(&old, "隔离演练");
+        let claimed = claim_task_impl(&old, root, &id).unwrap();
+        let token = claimed["claimToken"].as_str().unwrap();
+        drop(old);
+        let new = test_state(root);
+        {
+            let c = new.db.lock().unwrap();
+            assert_eq!(db::reset_interrupted_tasks(&c).unwrap(), 0);
+            assert_eq!(db::list_external_runs(&c).unwrap().len(), 1);
+        }
+        assert!(claim_task_impl(&new, root, &id).is_err());
+        complete_task_impl(&new, root, &id, token, "首次回传").unwrap();
+        assert!(complete_task_impl(&new, root, &id, token, "旧回传").is_err());
+        let c = new.db.lock().unwrap();
+        assert_eq!(db::list_task_runs(&c, &id).unwrap().len(), 1);
+        assert!(db::list_external_runs(&c).unwrap().is_empty());
+        assert_eq!(
+            db::get_task(&c, &id).unwrap().unwrap().status,
+            "waiting_review"
+        );
+        let body =
+            std::fs::read_to_string(root.join("outputs").join(id).join("RESULT.md")).unwrap();
+        assert!(body.contains("首次回传") && !body.contains("旧回传"));
     }
 
     #[test]
@@ -4187,6 +4305,7 @@ mod tests {
             db::insert_goal(
                 &conn,
                 &db::GoalInput {
+                    project_id: None,
                     title: "上线目标驱动闭环".to_string(),
                     description: "端到端验证里程碑与子任务强绑定".to_string(),
                     success_criteria: "全部里程碑完成且测试通过".to_string(),

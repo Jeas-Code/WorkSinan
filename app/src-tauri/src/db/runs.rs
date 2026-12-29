@@ -86,7 +86,7 @@ pub struct ExternalRun {
 
 /// 应用启动或切换工作区时，把上次异常退出遗留的本地执行任务复位。
 ///
-/// 只复位本应用自己拉起的 CLI 执行：桌面 AI 与 MCP 客户端在应用退出后仍可能
+/// 只复位本应用自己拉起的 CLI 与云端执行：桌面 AI 与 MCP 客户端在应用退出后仍可能
 /// 继续执行，把它们标成失败会与实际状态不符，还会关闭 run 记录导致 claimToken
 /// 失效，AI 后续无法回传进度或提交完成。外部执行保留 running，由调用方接管。
 pub fn reset_interrupted_tasks(conn: &Connection) -> Result<usize, String> {
@@ -96,7 +96,7 @@ pub fn reset_interrupted_tasks(conn: &Connection) -> Result<usize, String> {
     conn.execute(
         "UPDATE task_runs SET exit_code=-1, finished_at=?1
          WHERE finished_at IS NULL
-           AND (mode='cli' OR task_id NOT IN (SELECT id FROM tasks WHERE status='running'))",
+           AND (mode IN ('cli','cloud','cloud_llm') OR task_id NOT IN (SELECT id FROM tasks WHERE status='running'))",
         params![now],
     )
     .map_err(|e| format!("复位中断执行记录失败: {e}"))?;

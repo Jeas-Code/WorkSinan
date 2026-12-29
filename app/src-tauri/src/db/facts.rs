@@ -271,6 +271,16 @@ pub fn list_conflict_tickets_for_goal(
     status: Option<&str>,
     limit: usize,
 ) -> Result<Vec<ConflictTicket>, String> {
+    conflict_page(conn, goal_id, status, limit, 0)
+}
+
+pub fn conflict_page(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    status: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<ConflictTicket>, String> {
     let safe_limit = limit.clamp(1, 200) as i64;
     let status_filter = status.unwrap_or("open").trim();
     let gid_filter = goal_id.map(str::trim).filter(|s| !s.is_empty());
@@ -284,14 +294,14 @@ pub fn list_conflict_tickets_for_goal(
                AND (?3 IS NULL OR goal_id = ?3)
              ORDER BY
                CASE severity WHEN 'high' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC,
-               created_at DESC
-             LIMIT ?2",
+               created_at DESC,id
+             LIMIT ?2 OFFSET ?4",
         )
         .map_err(|e| format!("准备冲突工单查询失败: {e}"))?;
 
     let rows = stmt
         .query_map(
-            params![status_filter, safe_limit, gid_filter],
+            params![status_filter, safe_limit, gid_filter, offset],
             map_conflict_ticket,
         )
         .map_err(|e| format!("查询冲突工单列表失败: {e}"))?;

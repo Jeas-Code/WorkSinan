@@ -269,7 +269,7 @@ fn load_all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                     COALESCE(retry_count,0), clarification_question, clarification_answer,
                     employee_id, source_group_id, source_message_id,
                     COALESCE(rework_count,0), COALESCE(max_reworks,2),
-                    goal_id, milestone_id
+                    goal_id, milestone_id, project_id, autonomy_mode, revision, blocked, source_key, topic_id, weak_depends_on,scheduled_at
              FROM tasks
              ORDER BY created_at DESC, rowid DESC",
         )
@@ -312,6 +312,15 @@ fn load_all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                 source_message_id: row.get(26)?,
                 goal_id: row.get(29)?,
                 milestone_id: row.get(30)?,
+                scheduled_at: row.get(38)?,
+                project_id: row.get(31)?,
+                autonomy_mode: row.get(32)?,
+                revision: row.get(33)?,
+                blocked: row.get(34)?,
+                source_key: row.get(35)?,
+                topic_id: row.get(36)?,
+                weak_depends_on: serde_json::from_str(&row.get::<_, String>(37)?)
+                    .unwrap_or_default(),
             })
         })
         .map_err(|e| e.to_string())?;

@@ -12,6 +12,9 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { projectsApi } from "../lib/projects";
+import { useSavedDraft } from "../lib/useSavedDraft";
+import { checkCompleted, linkFor, selectTodos, type LinkedTodo } from "../lib/meetingTodos";
 import {
   getCachedDocContent,
   getDocTabCache,
@@ -34,7 +37,7 @@ import type {
   TodoItem,
 } from "../lib/types";
 import { errText, parseTags } from "../lib/utils";
-import { EmptyState, PrimaryButton, SecondaryButton } from "./ui";
+import { EmptyState, Modal, PrimaryButton, SecondaryButton } from "./ui";
 import { useConfirm } from "../lib/confirm";
 import {
   CreateDocModal,
@@ -103,6 +106,11 @@ export default function DocWorkbench({
   const [creating, setCreating] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const [links, setLinks] = useState<LinkedTodo[]>([]);
+  const [loadedPath, setLoadedPath] = useState("");
+  const [readFailure, setReadFailure] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [conflict, setConflict] = useState<{ local: string; disk: string } | null>(null);
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [todoChecked, setTodoChecked] = useState<number[]>([]);
   const [todoTool, setTodoTool] = useState(
@@ -131,6 +139,21 @@ export default function DocWorkbench({
   const [showVersions, setShowVersions] = useState(false);
 
   const dirty = content !== original;
+  const currentPath = useRef(selected?.relPath);
+  currentPath.current = selected?.relPath;
+  const saved = useSavedDraft({
+    kind: docType, scope: selected?.id ?? "", title: selected?.title ?? "",
+    enabled: !!selected && selected.relPath === loadedPath,
+    value: { content, base: original }, empty: !dirty,
+    restore: data => {
+      if (data.content === original) return false;
+      if (data.base !== original) {
+        setConflict({ local: data.content, disk: original });
+        return false;
+      }
+      setContent(data.content);
+    },
+  });
 
   // 持久化当前页签的视图状态（选中项、模式、检索词、标签筛选），切换页面回来零重建
   useEffect(() => {
@@ -199,21 +222,19 @@ export default function DocWorkbench({
     setImportProgress(payload);
   });
 
-  // 只依赖路径：优先命中前端正文缓存，切换文档或切回页面瞬间呈现
   const selectedRelPath = selected?.relPath;
   const selectedUpdatedAt = selected?.updatedAt;
   useEffect(() => {
+    setConflict(null);
+    setLoadedPath("");
+    setReadFailure("");
+    setLinks([]);
     if (!selectedRelPath) {
       setContent("");
       setOriginal("");
       return;
     }
-    const cachedText = getCachedDocContent(selectedRelPath, selectedUpdatedAt);
-    if (cachedText !== null) {
-      setContent(cachedText);
-      setOriginal(cachedText);
-      return;
-    }
+    // 先校验磁盘原文再恢复草稿，避免缓存掩盖外部修改。
     let active = true;
     api
       .readDocumentContent(selectedRelPath)
@@ -222,12 +243,13 @@ export default function DocWorkbench({
         if (!active) return;
         setContent(text);
         setOriginal(text);
+        setLoadedPath(selectedRelPath);
       })
-      .catch((error) => notify(errText(error), "error"));
+      .catch((error) => { if (active) setReadFailure(errText(error)); });
     return () => {
       active = false;
     };
-  }, [selectedRelPath, selectedUpdatedAt, notify]);
+  }, [selectedRelPath, selectedUpdatedAt, retry]);
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
@@ -278,8 +300,8 @@ export default function DocWorkbench({
     if (
       dirty &&
       !(await confirm({
-        title: "放弃未保存修改",
-        message: "当前文档有未保存的修改，确定切换吗？",
+        title: "切换文档",
+        message: "文档有未提交的修改，已成功保存在本机的草稿可在下次打开时恢复。确定切换吗？",
       }))
     ) {
       return;
@@ -288,19 +310,29 @@ export default function DocWorkbench({
   };
 
   const save = async () => {
-    if (!selected || !dirty) return;
+    if (!selected || !dirty || saving || loadedPath !== selected.relPath) return false;
+    const finish = saved.submission();
     setSaving(true);
     try {
+      const disk = await api.readDocumentContent(selected.relPath);
+      if (currentPath.current !== selected.relPath) return false;
+      if (disk !== original) {
+        setConflict({ disk, local: content });
+        return false;
+      }
       const updated = await api.saveDocument(selected.relPath, content);
       upsertDocInCache(docType, updated, content);
+      if (!finish() || currentPath.current !== selected.relPath) return false;
       setOriginal(content);
       setSelected(updated);
       setDocs((prev) =>
         prev.map((doc) => (doc.relPath === updated.relPath ? updated : doc)),
       );
       notify("文档已保存", "success");
+      return true;
     } catch (error) {
       notify(errText(error), "error");
+      return false;
     } finally {
       setSaving(false);
     }
@@ -552,7 +584,7 @@ export default function DocWorkbench({
   const handleSaveTags = async (tags: string[]) => {
     if (!selected) return;
     if (dirty) {
-      await save();
+      if (!(await save())) return;
     }
     const updated = await api.updateDocumentTags(selected.relPath, tags);
     upsertDocInCache(docType, updated);
@@ -589,18 +621,23 @@ export default function DocWorkbench({
     if (!selected) return;
     setExtracting(true);
     try {
-      let selectedText: string | undefined;
       const el = textareaRef.current;
-      if (el && el.selectionStart !== el.selectionEnd) {
-        selectedText = content.slice(el.selectionStart, el.selectionEnd);
-      }
-      const items = await api.extractTodos(selected.relPath, selectedText);
+      const start = el?.selectionStart;
+      const end = el?.selectionEnd;
+      if (dirty && !(await save())) return;
+      const [all, linked] = await Promise.all([
+        api.extractTodos(selected.relPath),
+        projectsApi.meetingTasks(selected.id),
+      ]);
+      if (currentPath.current !== selected.relPath) return;
+      const items = selectTodos(content, all, start, end);
+      setLinks(linked);
       if (items.length === 0) {
         notify("没有识别到 `- [ ]` 形式的待办项", "info");
         return;
       }
       setTodos(items);
-      setTodoChecked(items.map((_, index) => index));
+      setTodoChecked(items.flatMap((item, index) => linkFor(item, linked) ? [] : [index]));
       setShowTodos(true);
     } catch (error) {
       notify(errText(error), "error");
@@ -614,7 +651,7 @@ export default function DocWorkbench({
     setDistilling(true);
     try {
       if (dirty) {
-        await save();
+        if (!(await save())) return;
       }
       const res = await api.distillMeetingDocument(selected.relPath);
       setDistillResult(res);
@@ -631,7 +668,7 @@ export default function DocWorkbench({
     setOcring(true);
     try {
       if (dirty) {
-        await save();
+        if (!(await save())) return;
       }
       const updated = await api.ocrWorkspaceDoc(selected.relPath);
       const text = await api.readDocumentContent(updated.relPath);
@@ -732,18 +769,60 @@ export default function DocWorkbench({
     setContent(`${markdownBlock}\n${content}`);
   };
 
+  const markCompleted = async () => {
+    if (!selected || dirty || todoSubmitting) return;
+    setTodoSubmitting(true);
+    try {
+      const linked = await projectsApi.meetingTasks(selected.id);
+      const disk = await api.readDocumentContent(selected.relPath);
+      if (currentPath.current !== selected.relPath) return;
+      if (disk !== original) {
+        notify("会议原文已变化，请重新打开并核对待办。", "error");
+        return;
+      }
+      const result = checkCompleted(disk, linked);
+      if (result.skipped.length > 0) {
+        notify("已完成任务对应的原文行存在变更，请核对后手动勾选。", "error");
+        return;
+      }
+      if (!result.changed) {
+        notify("没有可以回写的已完成任务。", "info");
+        return;
+      }
+      setContent(result.content);
+      setShowTodos(false);
+      notify(`已在编辑区勾选 ${result.changed} 项，请检查后保存。`, "success");
+    } catch (error) {
+      notify(errText(error), "error");
+    } finally {
+      setTodoSubmitting(false);
+    }
+  };
+
   const createTasksFromTodos = async () => {
     if (!selected) return;
-    const chosen = todos.filter((_, index) => todoChecked.includes(index));
+    if (todoSubmitting) return;
+    const chosen = todos.filter((item, index) => todoChecked.includes(index) && !linkFor(item, links));
     if (chosen.length === 0) {
       notify("请至少勾选一条待办", "error");
       return;
     }
     setTodoSubmitting(true);
     try {
+      const [disk, docs] = await Promise.all([
+        api.readDocumentContent(selected.relPath),
+        projectsApi.documents(),
+      ]);
+      if (currentPath.current !== selected.relPath || disk !== original) {
+        notify("会议原文已变化，请重新提取待办。", "error");
+        return;
+      }
+      const projectId = docs.find(d => d.id === selected.id)?.projectId;
       const created = await api.createTasksFromTodos(
         chosen.map((item) => ({
           title: item.text,
+          todoLine: item.line,
+          projectId: projectId ?? null,
           description: `来自会议《${selected.title}》第 ${item.line} 行的待办项`,
           contextDocIds: [selected.id],
           assignedTool: todoTool || null,
@@ -896,8 +975,9 @@ export default function DocWorkbench({
           onSelect={(doc) => void openDoc(doc)}
         />
 
-        {selected ? (
+        {selected && loadedPath === selected.relPath ? (
           <DocEditorPane
+            draftStatus={saved.status}
             doc={selected}
             docType={docType}
             content={content}
@@ -928,6 +1008,11 @@ export default function DocWorkbench({
             }
             onDelete={() => void handleDelete()}
           />
+        ) : selected ? (
+          <div className="flex flex-1 items-center justify-center gap-3 text-sm text-slate-500">
+            {readFailure ? <><span role="alert">{readFailure}</span>
+              <SecondaryButton onClick={() => setRetry(r => r + 1)}>重新读取</SecondaryButton></> : "正在读取文档…"}
+          </div>
         ) : (
           <div className="flex flex-1 items-center justify-center p-8">
             <EmptyState
@@ -980,7 +1065,26 @@ export default function DocWorkbench({
         onSubmit={() => void handleCreate()}
       />
 
+      <Modal open={!!conflict} title="磁盘原文与草稿不一致" onClose={() => setConflict(null)}
+        description="保存前请核对。使用草稿只会更新编辑区，仍需手动保存。"
+        footer={<>
+          <SecondaryButton onClick={() => {
+            if (conflict) { setContent(conflict.disk); setOriginal(conflict.disk); }
+            setConflict(null);
+          }}>查看磁盘原文</SecondaryButton>
+          <PrimaryButton onClick={() => {
+            if (conflict) { setContent(conflict.local); setOriginal(conflict.disk); }
+            setConflict(null);
+          }}>使用草稿继续编辑</PrimaryButton>
+        </>}>
+        <div className="grid grid-cols-2 gap-3 text-sm">
+          <div>磁盘原文<pre className="mt-2 whitespace-pre-wrap break-all text-xs">{conflict?.disk}</pre></div>
+          <div>本机草稿<pre className="mt-2 whitespace-pre-wrap break-all text-xs">{conflict?.local}</pre></div>
+        </div>
+      </Modal>
       <ExtractTodosModal
+        links={links}
+        onMarkCompleted={() => void markCompleted()}
         open={showTodos}
         bootstrap={bootstrap}
         todos={todos}

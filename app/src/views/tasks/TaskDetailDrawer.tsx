@@ -19,6 +19,7 @@ import { api } from "../../lib/api";
 import type { TaskItem, ToastTone } from "../../lib/types";
 import { cn, errText } from "../../lib/utils";
 import type { DetailTabKey } from "./helpers";
+import { TaskRecoveryPanel } from "./TaskRecoveryPanel";
 import { ArtifactsTab } from "./detail/ArtifactsTab";
 import { AttachmentsTab } from "./detail/AttachmentsTab";
 import { DiffTab } from "./detail/DiffTab";
@@ -218,7 +219,7 @@ export function TaskDetailDrawer({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {task.status === "waiting_review" ? (
+            {task.status === "waiting_review" && !task.clarificationQuestion ? (
               <button
                 type="button"
                 onClick={() => {
@@ -230,7 +231,7 @@ export function TaskDetailDrawer({
                 <CheckCheck size={13} /> 审核
               </button>
             ) : null}
-            {task.status === "done" || task.status === "waiting_review" ? (
+            {task.status === "done" || (task.status === "waiting_review" && !task.clarificationQuestion) ? (
               <button
                 type="button"
                 disabled={archiving}
@@ -288,6 +289,9 @@ export function TaskDetailDrawer({
           </div>
         </div>
 
+        {task.status === "failed" && !task.blocked && (
+          <TaskRecoveryPanel key={`${task.id}:${task.revision}`} task={task} notify={notify} onResolved={requestClose} />
+        )}
         {tab === "artifacts" ? (
           <ArtifactsTab key={`artifacts-${task.id}`} taskId={task.id} notify={notify} />
         ) : null}

@@ -6,6 +6,8 @@ import type {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Check, Loader2, Paperclip, Play, Search, Sparkles, X } from "lucide-react";
 import { api } from "../../lib/api";
+import { projectsApi, type AutonomyMode, type Project } from "../../lib/projects";
+import { useSavedDraft } from "../../lib/useSavedDraft";
 import { employeeSummary, matchesEmployee, recommendEmployees } from "../../lib/employeeDirectory";
 import type {
   Attachment,
@@ -85,6 +87,16 @@ export function TaskFormModal({
   const [autoApprove, setAutoApprove] = useState(false);
   const [maxRetries, setMaxRetries] = useState(0);
   const [dependsOnIds, setDependsOnIds] = useState<string[]>([]);
+  const [projectId, setProjectId] = useState("");
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [allowedDocs, setAllowedDocs] = useState<Set<string> | null>(null);
+  const [visibleDocs, setVisibleDocs] = useState<DocumentItem[]>([]);
+  const [autonomyMode, setMode] = useState<AutonomyMode | null>(null);
+  const [weak, setWeak] = useState<string[]>([]);
+  const [scheduledAt, setScheduledAt] = useState("");
+  const [depPage, setDepPage] = useState(0);
+  const [depTotal, setDepTotal] = useState(0);
+  const [depLoading, setDepLoading] = useState(false);
   const [depQuery, setDepQuery] = useState("");
   const [candidateTasks, setCandidateTasks] = useState<TaskItem[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -94,10 +106,51 @@ export function TaskFormModal({
   const [dragActive, setDragActive] = useState(false);
   const [toolRec, setToolRec] = useState<ToolRecommendation | null>(null);
   /** 新建流程中已落库的任务 ID：附件上传失败后重试时复用，避免重复建任务 */
-  const createdTaskId = useRef<string | null>(null);
+  const [createdTaskId, setCreatedTaskId] = useState<string | null>(null);
+  const [seeded, setSeeded] = useState(false);
+  const submittingRef = useRef(false);
+  const taskRevision = useRef<number>();
+  const project = projects.find(p => p.id === projectId);
+  const effectiveMode = autonomyMode ?? project?.mode ?? "smart";
+  const saved = useSavedDraft({
+    kind: "task", scope: task?.id ?? "new", enabled: open && seeded,
+    title: title.trim() || "新建任务",
+    value: { title, description, workDir, selectedDocs, selectedTags, employeeId, tool, autoRun,
+      priority, verifyCmd, autoApprove, maxRetries, dependsOnIds, weak, projectId, autonomyMode,
+      pendingAttachments, createdTaskId, scheduledAt, base: task?.updatedAt },
+    empty: !task && !scheduledAt && !title && !description && !workDir && !selectedDocs.length && !selectedTags.length &&
+      !employeeId && !dependsOnIds.length && !pendingAttachments.length && !verifyCmd && !projectId &&
+      !autonomyMode && !autoRun && !autoApprove && !priority && !maxRetries && tool === defaultTool,
+    restore: data => {
+      if (task && data.base !== task.updatedAt) {
+        notify("任务已变化，未覆盖新内容。原稿可在草稿箱查看。", "info");
+        return false;
+      }
+      setTitle(data.title);
+      setDescription(data.description);
+      setWorkDir(data.workDir);
+      setSelectedDocs(data.selectedDocs);
+      setSelectedTags(data.selectedTags);
+      setTool(data.tool);
+      setAutoRun(data.autoRun);
+      setEmployeeId(data.employeeId);
+      setPriority(data.priority);
+      setVerifyCmd(data.verifyCmd);
+      setAutoApprove(data.autoApprove);
+      setMaxRetries(data.maxRetries);
+      setDependsOnIds(data.dependsOnIds);
+      setWeak(data.weak);
+      setProjectId(data.projectId);
+      setMode(data.autonomyMode);
+      setPendingAttachments(data.pendingAttachments);
+      setCreatedTaskId(data.createdTaskId);
+      setScheduledAt(data.scheduledAt ?? "");
+      setShowAdvanced(!!(data.scheduledAt || data.priority || data.verifyCmd || data.maxRetries || data.autoApprove || data.dependsOnIds.length));
+    },
+  });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setSeeded(false); return; }
     let cancelled = false;
     api
       .listEmployees(true)
@@ -107,16 +160,14 @@ export function TaskFormModal({
       .catch(() => {
         if (!cancelled) setEmployees([]);
       });
-    api
-      .listTasks({ limit: 80 })
-      .then((page) => {
-        if (!cancelled) {
-          setCandidateTasks(page.items.filter((item) => item.id !== task?.id));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setCandidateTasks([]);
-      });
+    void projectsApi.list().then(list => {
+      if (!cancelled) setProjects(list);
+    }).catch(e => { if (!cancelled) notify(errText(e), "error"); });
+    setProjectId(task?.projectId ?? "");
+    setScheduledAt(task?.scheduledAt ?? "");
+    setMode(task?.autonomyMode ?? null);
+    setWeak(task?.weakDependsOn ?? []);
+    setDepPage(0);
     setDepQuery("");
     setEmployeeQuery("");
     if (task) {
@@ -135,7 +186,7 @@ export function TaskFormModal({
       setDependsOnIds(task.dependsOn ?? []);
       setShowAdvanced(
         Boolean(
-          (task.priority ?? 0) > 0 ||
+          task.scheduledAt || (task.priority ?? 0) > 0 ||
             task.verifyCmd ||
             task.autoApprove ||
             (task.maxRetries ?? 0) > 0 ||
@@ -163,11 +214,55 @@ export function TaskFormModal({
     setSubmitting("");
     setPendingAttachments([]);
     setDragActive(false);
-    createdTaskId.current = null;
+    setCreatedTaskId(null);
+    taskRevision.current = task?.revision;
+    setSeeded(true);
     return () => {
       cancelled = true;
     };
-  }, [open, task, defaultTool]);
+  }, [open, task, defaultTool, notify]);
+
+  useEffect(() => {
+    if (!open || !showAdvanced) return;
+    let live = true;
+    setDepLoading(true);
+    const timer = window.setTimeout(() => {
+      api.listTasks({ limit: 50, offset: depPage * 50, keyword: depQuery.trim() || undefined })
+        .then(page => {
+          if (!live) return;
+          setDepTotal(page.total);
+          setCandidateTasks(page.items.filter(t => t.id !== task?.id && t.id !== createdTaskId &&
+            (t.projectId ?? "") === projectId));
+        })
+        .catch(e => {
+          if (!live) return;
+          setCandidateTasks([]);
+          notify(errText(e), "error");
+        })
+        .finally(() => { if (live) setDepLoading(false); });
+    }, depQuery ? 200 : 0);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [open, showAdvanced, depPage, depQuery, notify, task?.id, createdTaskId, projectId]);
+
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    setVisibleDocs([]);
+    setAllowedDocs(null);
+    void Promise.all([projectsApi.documents(), projectsApi.grants()])
+      .then(([docs, grants]) => {
+        if (!live) return;
+        const shared = new Map(grants.filter(g => g.projectId === projectId).map(g => [g.id, g.mode]));
+        const ids = new Set(docs.filter(d => (d.projectId ?? "") === projectId || shared.has(d.id)).map(d => d.id));
+        setAllowedDocs(ids);
+        setVisibleDocs(documents.filter(doc => ids.has(doc.id)).map(doc => {
+          const mode = shared.get(doc.id);
+          return mode ? { ...doc, title: doc.title + (mode === "fixed" ? " · 固定版本" : " · 跟随更新") } : doc;
+        }));
+      })
+      .catch(e => { if (live) notify(`核对文档权限失败：${errText(e)}`, "error"); });
+    return () => { live = false; };
+  }, [projectId, documents, open, notify]);
 
   // 根据工作目录与标签实时拉取司南工具智能路由推荐
   useEffect(() => {
@@ -296,6 +391,7 @@ export function TaskFormModal({
     }
     try {
       const updated = await api.deleteTaskAttachment(task.id, attachment.id);
+      taskRevision.current = updated.revision;
       setAttachments(updated.attachments ?? []);
       notify("附件已删除", "success");
       onSaved();
@@ -312,8 +408,9 @@ export function TaskFormModal({
         ? { name: item.name, path: item.path }
         : { name: item.name, dataBase64: item.dataBase64 },
     );
-    await api.saveTaskAttachments(taskId, files);
-    setPendingAttachments([]);
+    const result = await api.saveTaskAttachments(taskId, files);
+    taskRevision.current = result.revision;
+    setAttachments(result.attachments ?? []);
   };
 
   const selectedEmployee = employees.find(emp => emp.id === employeeId);
@@ -335,16 +432,25 @@ export function TaskFormModal({
     if (!verifyCmd.trim() && chosen.defaultVerifyCmd) setVerifyCmd(chosen.defaultVerifyCmd);
   };
 
-  const filteredCandidates = useMemo(() => {
-    const q = depQuery.trim().toLowerCase();
-    if (!q) return candidateTasks;
-    return candidateTasks.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) || item.id.toLowerCase().includes(q),
-    );
-  }, [candidateTasks, depQuery]);
+  const toggleDependency = (id: string) => {
+    if (dependsOnIds.includes(id)) {
+      setDependsOnIds(prev => prev.filter(item => item !== id));
+      setWeak(prev => prev.filter(item => item !== id));
+    } else {
+      setDependsOnIds(prev => [...prev, id]);
+    }
+  };
 
   const submit = async (dispatchNow: boolean) => {
+    if (submittingRef.current) return;
+    if (projectId && (!project || project.archived)) {
+      notify("请重新选择可用项目", "error");
+      return;
+    }
+    if (selectedDocs.some(id => !allowedDocs?.has(id))) {
+      notify("请核对项目授权，移除无权使用的资料后再提交", "error");
+      return;
+    }
     if (!title.trim()) {
       notify("请填写任务标题", "error");
       return;
@@ -354,6 +460,11 @@ export function TaskFormModal({
       return;
     }
     if (workDir.trim()) rememberWorkDir(workDir);
+    submittingRef.current = true;
+    const finish = saved.submission();
+    let finalId = task?.id ?? createdTaskId;
+    let recorded = false;
+    let uploaded = false;
     setSubmitting(dispatchNow ? "dispatch" : "create");
     try {
       const input: NewTaskInput = {
@@ -366,25 +477,41 @@ export function TaskFormModal({
         workDir: workDir.trim() || null,
         priority,
         dependsOn: dependsOnIds,
+        scheduledAt: scheduledAt || null,
+        weakDependsOn: weak.filter(id => dependsOnIds.includes(id)),
+        autonomyMode,
+        projectId: projectId || null,
         verifyCmd: verifyCmd.trim() || null,
         autoApprove,
         maxRetries,
         employeeId: employeeId || null,
       };
       const editingId = task?.id;
-      let finalId: string | null = editingId ?? createdTaskId.current ?? null;
-      if (finalId) {
-        await api.updateTask(finalId, input);
-        await uploadPending(finalId);
-      } else {
-        const created = await api.createTask(input);
-        createdTaskId.current = created.id;
-        finalId = created.id;
-        await uploadPending(created.id);
+      // 附件完成前禁止巡检抢跑，所有后续步骤均绑定同一个任务。
+      const safeInput = pendingAttachments.length ? { ...input, autoRun: false } : input;
+      const result = finalId
+        ? await api.updateTask(finalId, { ...safeInput, revision: taskRevision.current })
+        : await api.createTask(safeInput);
+      taskRevision.current = result.revision;
+      finalId = result.id;
+      recorded = true;
+      await uploadPending(finalId);
+      uploaded = true;
+      if (pendingAttachments.length && autoRun) {
+        await api.updateTask(finalId, { ...input, revision: taskRevision.current });
       }
-      if (dispatchNow && !editingId && finalId) {
-        await api.dispatchTask(finalId, tool);
+      if (dispatchNow && !editingId) {
+        try {
+          await api.dispatchTask(finalId, tool);
+        } catch (e) {
+          finish();
+          notify(`待办已保存，派发未确认，请在原任务查看状态：${errText(e)}`, "error");
+          onSaved();
+          onClose();
+          return;
+        }
       }
+      finish();
       notify(
         editingId
           ? "任务已更新"
@@ -396,8 +523,16 @@ export function TaskFormModal({
       onSaved();
       onClose();
     } catch (error) {
-      notify(errText(error), "error");
+      if (finalId && recorded) {
+        if (!task) setCreatedTaskId(finalId);
+        if (uploaded) setPendingAttachments([]);
+        onSaved();
+        notify(`任务已保存，${uploaded ? "自动执行设置" : "附件上传"}失败，请在原单重试：${errText(error)}`, "error");
+      } else {
+        notify(errText(error), "error");
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting("");
     }
   };
@@ -405,13 +540,14 @@ export function TaskFormModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!submittingRef.current) onClose(); }}
       title={task ? "编辑任务" : "新建待办"}
       description="任务描述与勾选的文档会写入上下文文件；选择本地工作目录后，AI 可按任务检索并修改该目录内容"
       width="max-w-3xl"
       footer={
         <>
-          <SecondaryButton onClick={onClose}>取消</SecondaryButton>
+          <span role="status" className="mr-auto text-xs text-slate-500">{saved.status}</span>
+          <SecondaryButton onClick={onClose} disabled={!!submitting}>取消</SecondaryButton>
           {task ? (
             <PrimaryButton
               onClick={() => void submit(false)}
@@ -431,7 +567,7 @@ export function TaskFormModal({
                 {submitting === "create" ? (
                   <Loader2 size={13} className="animate-spin" />
                 ) : null}
-                仅创建
+                {createdTaskId ? "保存原待办" : "仅创建"}
               </SecondaryButton>
               <PrimaryButton
                 onClick={() => void submit(true)}
@@ -442,14 +578,17 @@ export function TaskFormModal({
                 ) : (
                   <Play size={13} />
                 )}
-                创建并派发
+                {createdTaskId ? "保存原待办并派发" : "创建并派发"}
               </PrimaryButton>
             </>
           )}
         </>
       }
     >
-      <div className="space-y-4">
+      <fieldset className="min-w-0 space-y-4" disabled={!!submitting}>
+        {createdTaskId && <p className="rounded-lg bg-amber-50 p-2 text-xs text-amber-800">
+          已保存待办 {createdTaskId}。继续提交将更新原单。
+        </p>}
         <Field label="任务标题">
           <input
             autoFocus
@@ -530,6 +669,34 @@ export function TaskFormModal({
           </p>
         </div>
 
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="所属项目">
+            <select className={inputClass} value={projectId} disabled={!!task?.goalId}
+              onChange={e => {
+                const next = projects.find(p => p.id === e.target.value);
+                if (!workDir || workDir === project?.workDir) setWorkDir(next?.workDir ?? "");
+                setDepPage(0);
+                setProjectId(e.target.value);
+              }}>
+              <option value="">临时任务（未归属）</option>
+              {projects.filter(p => !p.archived || p.id === projectId).map(p =>
+                <option value={p.id} key={p.id} disabled={p.archived}>{p.name}{p.archived ? "（已归档）" : ""}</option>)}
+            </select>
+          </Field>
+          <Field label="自主执行策略">
+            <select className={inputClass} value={autonomyMode ?? ""}
+              onChange={e => setMode((e.target.value || null) as AutonomyMode | null)}>
+              <option value="">继承{project ? "项目" : "默认"}（{{smart:"智能",conservative:"保守",autonomous:"高度自治"}[project?.mode ?? "smart"]}）</option>
+              <option value="conservative">保守</option>
+              <option value="smart">智能</option>
+              <option value="autonomous">高度自治</option>
+            </select>
+          </Field>
+        </div>
+        {saved.status === "已恢复本机草稿" && pendingAttachments.some(a => a.path) &&
+          <p className="text-xs text-amber-700">草稿中含本地文件引用，请在提交前核对文件是否仍然有效。失效项可移除后重新添加。</p>}
+        {effectiveMode === "conservative" && <p className="text-xs text-amber-700">保守模式下，异常重试需人工确认。</p>}
+
         <WorkDirField
           value={workDir}
           onChange={setWorkDir}
@@ -546,8 +713,14 @@ export function TaskFormModal({
           notify={notify}
         />
 
+        {allowedDocs && selectedDocs.some(id => !allowedDocs.has(id)) && (
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">
+            切换项目或文档变更后，部分资料尚未授权。请在项目中共享或分配资料。
+            <SecondaryButton onClick={() => setSelectedDocs(ids => ids.filter(id => allowedDocs.has(id)))}>移除未授权项</SecondaryButton>
+          </div>
+        )}
         <ContextDocsField
-          documents={documents}
+          documents={visibleDocs}
           selectedDocs={selectedDocs}
           onChange={setSelectedDocs}
           onDocumentsChanged={onDocumentsChanged}
@@ -695,7 +868,7 @@ export function TaskFormModal({
                     <option value={2}>紧急（巡检优先派发）</option>
                   </select>
                 </Field>
-                <Field label="失败 / 验收不通过自动重试次数">
+                <Field label="安全自动重试次数" hint="仅在工具未启动或云端限流且未产生副作用时生效。验收失败需在详情核对。">
                   <select
                     value={maxRetries}
                     onChange={(event) => setMaxRetries(Number(event.target.value))}
@@ -708,6 +881,9 @@ export function TaskFormModal({
                   </select>
                 </Field>
               </div>
+              <Field label="计划日期" hint="用于日历与时间轴，留空表示尚未排期">
+                <input type="date" className={inputClass} value={scheduledAt} onChange={e => setScheduledAt(e.target.value)} />
+              </Field>
               <Field label="自动验收门禁命令（可选，CLI 正常退出后在工作目录执行）">
                 <input
                   value={verifyCmd}
@@ -716,7 +892,7 @@ export function TaskFormModal({
                   className={inputClass}
                 />
               </Field>
-              <Field label="前置依赖任务（可选；所选任务全部完成后自动派发并注入其结论）">
+              <Field label="前置任务" hint="默认强依赖。弱依赖未完成时，也需人工确认才能提前执行。">
                 <div className="space-y-2">
                   {dependsOnIds.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5">
@@ -730,11 +906,16 @@ export function TaskFormModal({
                             <span className="max-w-[240px] truncate">
                               {matched ? matched.title : depId}
                             </span>
+                            <select className="rounded bg-white px-1 py-0.5" aria-label={`依赖类型 ${matched?.title ?? depId}`}
+                              value={weak.includes(depId) ? "weak" : "strong"}
+                              onChange={e => setWeak(e.target.value === "weak" ? [...weak, depId] : weak.filter(id => id !== depId))}>
+                              <option value="strong">强依赖</option>
+                              <option value="weak">弱依赖</option>
+                            </select>
                             <button
                               type="button"
-                              onClick={() =>
-                                setDependsOnIds((prev) => prev.filter((id) => id !== depId))
-                              }
+                              aria-label="移除前置任务"
+                              onClick={() => toggleDependency(depId)}
                               className="rounded hover:bg-indigo-100"
                             >
                               <X size={11} />
@@ -751,30 +932,24 @@ export function TaskFormModal({
                     />
                     <input
                       value={depQuery}
-                      onChange={(event) => setDepQuery(event.target.value)}
+                      onChange={(event) => { setDepQuery(event.target.value); setDepPage(0); }}
                       placeholder="搜索已有任务标题或输入任务 ID…"
                       className={cn(inputClass, "pl-7 text-xs")}
                     />
                   </div>
                   <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1.5">
-                    {filteredCandidates.length === 0 ? (
+                    {depLoading ? <p className="p-2 text-xs text-slate-500">搜索中…</p> : candidateTasks.length === 0 ? (
                       <p className="px-2 py-1.5 text-[11px] text-slate-400">
                         没有匹配的可选前置任务
                       </p>
                     ) : (
-                      filteredCandidates.map((item) => {
+                      candidateTasks.map((item) => {
                         const checked = dependsOnIds.includes(item.id);
                         return (
                           <button
                             key={item.id}
                             type="button"
-                            onClick={() =>
-                              setDependsOnIds((prev) =>
-                                prev.includes(item.id)
-                                  ? prev.filter((id) => id !== item.id)
-                                  : [...prev, item.id],
-                              )
-                            }
+                            onClick={() => toggleDependency(item.id)}
                             className={cn(
                               "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11.5px] transition",
                               checked
@@ -803,6 +978,11 @@ export function TaskFormModal({
                       })
                     )}
                   </div>
+                  {(depTotal > 50 || depPage > 0) && <div className="flex items-center justify-end gap-2 text-xs">
+                    <SecondaryButton disabled={!depPage || depLoading} onClick={() => setDepPage(p => p - 1)}>上一页</SecondaryButton>
+                    第 {depPage + 1} 页
+                    <SecondaryButton disabled={(depPage + 1) * 50 >= depTotal || depLoading} onClick={() => setDepPage(p => p + 1)}>下一页</SecondaryButton>
+                  </div>}
                 </div>
               </Field>
               <Toggle
@@ -813,7 +993,7 @@ export function TaskFormModal({
             </div>
           ) : null}
         </div>
-      </div>
+      </fieldset>
     </Modal>
   );
 }

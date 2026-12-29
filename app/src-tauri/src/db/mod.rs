@@ -1,5 +1,6 @@
 mod analytics;
 mod chat;
+pub mod chat_topics;
 mod documents;
 mod employees;
 mod evolution;
@@ -25,7 +26,7 @@ pub use chat::{
     clear_chat_messages, delete_chat_group, delete_chat_message_thread, delete_chat_replies,
     get_chat_group, get_chat_message, insert_chat_group, insert_chat_message, list_chat_groups,
     list_chat_messages, list_group_attachment_message_ids, list_running_replies,
-    list_running_replies_in_group, list_running_tasks_for_chat_message,
+    list_running_replies_in_group, list_running_tasks_for_chat_message, list_topic_messages,
     reset_interrupted_chat_messages, seed_default_chat_group, update_chat_group,
     update_chat_message, update_chat_message_content, ChatGroup, ChatGroupInput, ChatMessage,
     ChatToolCallLog,
@@ -55,7 +56,7 @@ pub use evolution::{
     MemoryConsolidateResult, MemoryItem, ProactiveInsight, ReflectionRun,
 };
 pub use facts::{
-    count_open_conflict_tickets, get_active_canonical_fact, list_canonical_facts,
+    conflict_page, count_open_conflict_tickets, get_active_canonical_fact, list_canonical_facts,
     list_canonical_facts_for_goal, list_conflict_tickets, list_conflict_tickets_for_goal,
     normalize_for_quote_match, normalize_subject_key, resolve_conflict_ticket,
     submit_fact_candidate, submit_fact_candidate_for_goal, verify_source_quote,
@@ -82,23 +83,23 @@ pub use quick_chat::{
     QuickChatSessionFilter, QuickChatSessionPatch,
 };
 pub use quota::{
-    add_quota_log, evaluate_quota, has_quota_log_for_task, list_quota_logs, quota_summary,
-    reset_quota,
+    add_quota_log, add_run_quota_log, evaluate_quota, has_quota_log_for_task, list_quota_logs,
+    quota_summary, reset_quota,
 };
 pub use runs::{
     finish_run, insert_run, latest_open_run, list_external_runs, list_task_runs,
     reset_interrupted_tasks, set_run_pid, ExternalRun,
 };
 pub use tasks::{
-    all_goal_tasks, answer_task_clarification, apply_review, auto_pending, claim_task_for_mcp,
-    create_tag, delete_tag, delete_task, detect_dependency_cycle, escalate_task_rework_limit,
-    get_task, increment_task_retry, insert_task, list_tags, list_tasks_by_goal,
-    list_tasks_for_export, normalize_depends_on, normalize_tag, normalize_tags, pending_tasks,
-    requeue_task_for_rework, search_tasks, set_task_attachments, set_task_clarification_question,
-    set_task_dispatch, set_task_output_dir, set_task_progress, set_task_review_note,
-    set_task_status, task_status_counts, task_work_dir_counts, update_task, StatusCounts, TagInfo,
-    TaskPage, WorkDirCount, DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP, TAG_MAX_LEN, TASK_PAGE_MAX,
-    TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
+    all_goal_tasks, answer_task_clarification, apply_review, auto_complete, auto_pending,
+    claim_task_for_mcp, create_tag, delete_tag, delete_task, detect_dependency_cycle,
+    escalate_task_rework_limit, get_task, increment_task_retry, insert_task, list_tags,
+    list_tasks_by_goal, list_tasks_for_export, normalize_depends_on, normalize_tag, normalize_tags,
+    pending_tasks, requeue_task_for_rework, search_tasks, set_task_attachments,
+    set_task_clarification_question, set_task_dispatch, set_task_output_dir, set_task_progress,
+    set_task_review_note, set_task_status, task_status_counts, task_work_dir_counts, update_task,
+    StatusCounts, TagInfo, TaskPage, WorkDirCount, DEFAULT_MAX_REWORKS, MAX_REWORKS_CAP,
+    TAG_MAX_LEN, TASK_PAGE_MAX, TASK_TAG_MAX, WORK_DIR_UNASSIGNED,
 };
 pub use triggers::{
     compute_next_run, delete_trigger, get_trigger, insert_trigger, list_due_triggers,
@@ -151,6 +152,22 @@ pub struct Attachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(default)]
+    pub scheduled_at: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub autonomy_mode: Option<String>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub blocked: Option<String>,
+    #[serde(default)]
+    pub source_key: Option<String>,
+    #[serde(default)]
+    pub topic_id: Option<String>,
+    #[serde(default)]
+    pub weak_depends_on: Vec<String>,
     pub id: String,
     pub title: String,
     pub description: String,
@@ -267,6 +284,14 @@ impl Task {
             tags: Vec::new(),
             priority: 0,
             depends_on: Vec::new(),
+            scheduled_at: None,
+            weak_depends_on: Vec::new(),
+            project_id: None,
+            autonomy_mode: None,
+            revision: 0,
+            blocked: None,
+            source_key: None,
+            topic_id: None,
             verify_cmd: None,
             auto_approve: false,
             max_retries: 0,

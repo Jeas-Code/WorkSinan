@@ -240,6 +240,19 @@ fn stage_quick_attachments(
     Ok((dir, saved))
 }
 
+fn quick_task_ids(text: &str, c: &Connection) -> Vec<String> {
+    let mut ids = crate::chat_orchestrator::extract_existing_task_ids(text, c);
+    if db::chat_topics::partitioned(c) {
+        ids.retain(|id| {
+            db::get_task(c, id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.project_id.is_none())
+        });
+    }
+    ids
+}
+
 fn effective_work_dir_str<'a>(
     req_work_dir: Option<&'a str>,
     employee: Option<&'a DigitalEmployee>,
@@ -285,6 +298,9 @@ pub(crate) fn build_workspace_context_block(
     work_dir: Option<&str>,
     auto_context_limit: usize,
 ) -> String {
+    if db::chat_topics::partitioned(conn) {
+        return "项目分区已开启。私聊与快记只允许访问未归属文档，禁止读取项目目录、项目记忆与跨项目资料。".into();
+    }
     let mut sections: Vec<String> = Vec::new();
     let mut info = vec![
         format!("- WorkSinan 工作区根目录：`{}`", workspace_root.display()),
@@ -571,14 +587,24 @@ async fn run_cloud_quick_chat(
         return;
     }
 
-    let eff_work_dir =
-        effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref()).map(ToString::to_string);
-    let system_prompt = build_cloud_system_prompt(
+    let partitioned = db_handle
+        .lock()
+        .map(|c| db::chat_topics::partitioned(&c))
+        .unwrap_or(true);
+    let eff_work_dir = effective_work_dir_str(
+        req.work_dir.as_deref(),
+        employee.as_ref().filter(|_| !partitioned),
+    )
+    .map(ToString::to_string);
+    let mut system_prompt = build_cloud_system_prompt(
         employee.as_ref(),
-        enable_workspace_mcp,
+        enable_workspace_mcp && !partitioned,
         &workspace_root,
         eff_work_dir.as_deref(),
     );
+    if enable_workspace_mcp && partitioned {
+        system_prompt.push_str("\n私聊仅可检索、读取未归属项目的知识库文档与会议。请使用当前已授权工具，不推断项目资料。");
+    }
 
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
@@ -603,7 +629,7 @@ async fn run_cloud_quick_chat(
     let mut text_body = req.prompt.trim().to_string();
     if let Some(ref dir) = eff_work_dir {
         text_body.push_str(&format!("\n\n[关联目录] {dir}"));
-        if enable_workspace_mcp {
+        if enable_workspace_mcp && !partitioned {
             let mem = crate::memory::read_project_memory(&workspace_root, dir);
             if !mem.is_empty() {
                 let clipped: String = mem.chars().take(1500).collect();
@@ -644,7 +670,7 @@ async fn run_cloud_quick_chat(
         messages.push(json!({ "role": "user", "content": content_arr }));
     }
 
-    let openai_tools: Vec<Value> = if enable_workspace_mcp {
+    let mut openai_tools: Vec<Value> = if enable_workspace_mcp {
         if let Some(ref emp) = employee {
             mcp::openai_tool_definitions(&emp.permission_level, &emp.allowed_mcp_tools)
         } else {
@@ -654,6 +680,16 @@ async fn run_cloud_quick_chat(
         Vec::new()
     };
 
+    if partitioned {
+        openai_tools.retain(|def| {
+            def.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    mcp::scope::is_document(name)
+                        || matches!(name, "web_search" | "get_app_appearance")
+                })
+        });
+    }
     let mcp_shared = if enable_workspace_mcp {
         Some(Arc::new(McpShared {
             db: db_handle.clone(),
@@ -783,6 +819,12 @@ async fn run_cloud_quick_chat(
             if *cancel_rx.borrow() {
                 cancelled = true;
                 break;
+            }
+            if !openai_tools.iter().any(|def| {
+                def.pointer("/function/name").and_then(Value::as_str) == Some(tc.name.as_str())
+            }) {
+                messages.push(json!({"role":"tool","tool_call_id":tc.id,"content":"该工具不在当前私聊的授权范围内"}));
+                continue;
             }
             let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
             if tc.name == "create_subtask" {
@@ -976,7 +1018,7 @@ async fn run_cloud_quick_chat(
     }
 
     if let Ok(conn) = db_handle.lock() {
-        for tid in crate::chat_orchestrator::extract_existing_task_ids(&final_reply, &conn) {
+        for tid in quick_task_ids(&final_reply, &conn) {
             if !discovered_task_ids.iter().any(|x| x == &tid) {
                 discovered_task_ids.push(tid);
             }
@@ -1484,6 +1526,16 @@ async fn run_cli_quick_chat(
     engine_label: String,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let partitioned = db_handle
+        .lock()
+        .map(|c| db::chat_topics::partitioned(&c))
+        .unwrap_or(true);
+    let mut employee = employee;
+    if partitioned {
+        if let Some(e) = employee.as_mut() {
+            e.default_work_dir = None;
+        }
+    }
     let eff_dir_str = effective_work_dir_str(req.work_dir.as_deref(), employee.as_ref());
     let ws_ctx_block = if enable_workspace_mcp {
         db_handle.lock().ok().map(|conn| {
@@ -1500,6 +1552,7 @@ async fn run_cli_quick_chat(
         None
     };
 
+    let enable_workspace_mcp = enable_workspace_mcp && !partitioned;
     let prompt_text = build_combined_prompt(
         &req.prompt,
         &history,
@@ -1835,7 +1888,7 @@ async fn run_cli_quick_chat(
     {
         let linked_tasks = db_handle
             .lock()
-            .map(|conn| crate::chat_orchestrator::extract_existing_task_ids(&final_reply, &conn))
+            .map(|conn| quick_task_ids(&final_reply, &conn))
             .unwrap_or_default();
         if attempt.exit_code == 0 {
             persist_assistant_outcome(
@@ -1949,6 +2002,17 @@ fn run_desktop_quick_handoff(
 ) {
     use tauri_plugin_clipboard_manager::ClipboardExt;
 
+    let mut scoped_employee = employee.cloned();
+    if db_handle
+        .lock()
+        .map(|c| db::chat_topics::partitioned(&c))
+        .unwrap_or(true)
+    {
+        if let Some(emp) = scoped_employee.as_mut() {
+            emp.default_work_dir = None;
+        }
+    }
+    let employee = scoped_employee.as_ref();
     let eff_dir_str = effective_work_dir_str(req.work_dir.as_deref(), employee);
     let ws_ctx_block = if enable_workspace_mcp {
         db_handle.lock().ok().map(|conn| {

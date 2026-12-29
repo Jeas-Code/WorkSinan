@@ -16,6 +16,14 @@ fn sample_task() -> Task {
         work_dir: None,
         priority: 0,
         depends_on: Vec::new(),
+        weak_depends_on: Vec::new(),
+        project_id: None,
+        autonomy_mode: None,
+        topic_id: None,
+        scheduled_at: None,
+        blocked: None,
+        source_key: None,
+        revision: 0,
         verify_cmd: None,
         auto_approve: false,
         max_retries: 0,
@@ -45,6 +53,8 @@ fn editing_rejected_task_clears_review_state() {
     let conn = db::init(&dir.path().join("work_assistant.db")).expect("初始化数据库");
 
     db::insert_task(&conn, &sample_task()).expect("写入任务");
+    assert!(db::apply_review(&conn, "task-edit-1", false, "过期操作").is_err());
+    db::set_task_status(&conn, "task-edit-1", "waiting_review", Some(100)).unwrap();
     db::apply_review(&conn, "task-edit-1", false, "缺少数据来源").expect("写入驳回结论");
 
     let rejected = db::get_task(&conn, "task-edit-1")

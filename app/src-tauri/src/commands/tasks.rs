@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
@@ -97,6 +98,11 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
         doc_ids,
     );
     task.tags = tags;
+    task.project_id = input.project_id;
+    task.scheduled_at = input.scheduled_at;
+    task.autonomy_mode = input.autonomy_mode;
+    task.revision = input.revision.unwrap_or(0);
+    task.weak_depends_on = input.weak_depends_on.unwrap_or_default();
     let work_dir_input = input.work_dir.or_else(|| {
         assigned_employee
             .as_ref()
@@ -106,6 +112,7 @@ fn make_task(state: &AppState, input: NewTaskDto) -> Result<Task, String> {
     task.priority = input.priority.unwrap_or(0).clamp(0, 2);
     task.depends_on =
         db::normalize_depends_on(&input.depends_on.unwrap_or_default(), Some(&task.id));
+    task.weak_depends_on.retain(|d| task.depends_on.contains(d));
     task.verify_cmd = input
         .verify_cmd
         .map(|s| s.trim().to_string())
@@ -178,15 +185,39 @@ pub fn create_tasks_from_todos(
     if inputs.is_empty() {
         return Err("没有可创建的任务".to_string());
     }
-    let mut tasks = Vec::new();
+    let mut staged = Vec::new();
     for input in inputs {
-        tasks.push(make_task(&state, input)?);
+        let line = input.todo_line.unwrap_or_default();
+        staged.push((line, make_task(&state, input)?));
     }
+    let mut tasks = Vec::new();
     {
-        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        for task in &tasks {
-            db::insert_task(&conn, task)?;
+        let conn = state.db.lock().map_err(|_| "数据库不可用")?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for (line, mut task) in staged {
+            if let Some(id) = task.context_doc_ids.first() {
+                let key = format!("{}:{}", line, task.title.trim());
+                let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM meeting_task_links WHERE document_id=?1 AND todo_key=?2)",rusqlite::params![id,key],|r|r.get(0)).map_err(|e|e.to_string())?;
+                if exists {
+                    continue;
+                }
+                task.project_id = tx
+                    .query_row("SELECT project_id FROM documents WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| e.to_string())?;
+                db::insert_task(&tx, &task)?;
+                tx.execute(
+                    "INSERT INTO meeting_task_links VALUES(?1,?2,?3)",
+                    rusqlite::params![id, key, task.id],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                db::insert_task(&tx, &task)?;
+            }
+            tasks.push(task);
         }
+        tx.commit().map_err(|e| e.to_string())?;
     }
     let _ = app.emit(
         "tasks-changed",
@@ -249,7 +280,15 @@ pub fn update_task(
     if existing.status == "running" {
         return Err("任务正在执行，无法编辑".to_string());
     }
+    if input.revision.is_some_and(|n| n != existing.revision) {
+        return Err("任务已更新，请重新打开".into());
+    }
     let mut updated = make_task(&state, input)?;
+    if updated.project_id != existing.project_id
+        && (existing.goal_id.is_some() || existing.topic_id.is_some() || existing.blocked.is_some())
+    {
+        return Err("请从来源项目处理关联任务".into());
+    }
     updated.goal_id = existing.goal_id.clone();
     updated.milestone_id = existing.milestone_id.clone();
     updated.source_group_id = existing.source_group_id.clone();
@@ -267,6 +306,9 @@ pub fn update_task(
     updated.created_at = existing.created_at.clone();
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if !db::get_task(&conn, &id)?.is_some_and(|t| t.revision == existing.revision) {
+            return Err("任务已更新，请重新打开".into());
+        }
         if db::detect_dependency_cycle(&conn, &updated.id, &updated.depends_on)?.is_some() {
             return Err(
                 "检测到循环依赖：所选前置任务直接或间接依赖当前任务，请调整依赖链".to_string(),
@@ -274,9 +316,7 @@ pub fn update_task(
         }
         db::update_task(&conn, &updated)?;
         // 目标内容变更可能触发重新审批，返回触发器写回的实际状态。
-        if updated.goal_id.is_some() {
-            updated = db::get_task(&conn, &id)?.ok_or("任务不存在")?;
-        }
+        updated = db::get_task(&conn, &id)?.ok_or("任务不存在")?;
     }
     let _ = app.emit(
         "tasks-changed",
@@ -504,7 +544,32 @@ fn archive_task_result_to_knowledge(
     if !tags.iter().any(|t| t == "任务交付") {
         tags.push("任务交付".to_string());
     }
-    let rel_path = workspace::create_document(root, "knowledge", &task.title, &tags)?;
+    if task.clarification_question.is_some() {
+        return Err("请先回复澄清问题".into());
+    }
+    let previous: Option<(String, String)> = conn
+        .query_row(
+            "SELECT rel_path,phase FROM archive_receipts WHERE task_id=?1 AND revision=?2",
+            params![task.id, task.revision],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let rel_path = if let Some((path, phase)) = previous {
+        if phase == "indexed" {
+            return db::get_document_by_rel(conn, &path)?
+                .ok_or_else(|| "归档文档已移除，请核实后重试".to_string());
+        }
+        path
+    } else {
+        let path = workspace::create_document(root, "knowledge", &task.title, &tags)?;
+        conn.execute(
+            "INSERT INTO archive_receipts VALUES(?1,?2,?3,'created')",
+            params![task.id, task.revision, path],
+        )
+        .map_err(|e| e.to_string())?;
+        path
+    };
     let existing_header = workspace::read_document(root, &rel_path)?;
 
     let mut body = String::new();
@@ -538,10 +603,22 @@ fn archive_task_result_to_knowledge(
     }
 
     let full_content = format!("{existing_header}{body}\n");
-    workspace::save_document(root, &rel_path, &full_content)?;
+    if !existing_header.contains(&format!("- 来源任务 ID：`{}`", task.id)) {
+        workspace::save_document(root, &rel_path, &full_content)?;
+    }
     let _ = workspace::sync_specific_documents(conn, root, std::slice::from_ref(&rel_path))?;
-    db::get_document_by_rel(conn, &rel_path)?
-        .ok_or_else(|| "沉淀知识库文档后读取索引失败".to_string())
+    let doc = db::get_document_by_rel(conn, &rel_path)?.ok_or("沉淀知识库文档后读取索引失败")?;
+    conn.execute(
+        "UPDATE documents SET project_id=?1 WHERE id=?2",
+        params![task.project_id, doc.id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE archive_receipts SET phase='indexed' WHERE task_id=?1 AND revision=?2",
+        params![task.id, task.revision],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(doc)
 }
 
 #[tauri::command]
@@ -577,7 +654,9 @@ pub fn review_task(
     approved: bool,
     note: Option<String>,
     archive_to_knowledge: Option<bool>,
-) -> Result<(), String> {
+    revision: Option<i64>,
+) -> Result<Option<String>, String> {
+    let mut warnings = Vec::new();
     let root = state
         .config
         .read()
@@ -589,6 +668,9 @@ pub fn review_task(
     {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        if revision.is_some_and(|r| r != task.revision) {
+            return Err("任务已发生变化，请重新核对".into());
+        }
         if task.status != "waiting_review" {
             return Err(format!("任务状态为 {}，当前不可审核", task.status));
         }
@@ -625,19 +707,14 @@ pub fn review_task(
                 note.as_str()
             }
         );
-        let _ = fs::write(dir.join("REVIEW.md"), content);
+        if let Err(e) = fs::write(dir.join("REVIEW.md"), content) {
+            warnings.push(format!("审核记录文件写入失败：{e}"));
+        }
         if approved && archive_to_knowledge.unwrap_or(false) {
-            if let Ok(doc) = archive_task_result_to_knowledge(
-                &conn,
-                &root,
-                &task,
-                if note.is_empty() {
-                    None
-                } else {
-                    Some(note.as_str())
-                },
-            ) {
-                archived_rel = Some(doc.rel_path);
+            let refreshed = db::get_task(&conn, &id)?.ok_or("任务不存在")?;
+            match archive_task_result_to_knowledge(&conn, &root, &refreshed, Some(&note)) {
+                Ok(doc) => archived_rel = Some(doc.rel_path),
+                Err(e) => warnings.push(format!("知识库归档失败，可在任务详情重试：{e}")),
             }
         }
     }
@@ -652,7 +729,7 @@ pub fn review_task(
         );
         crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     }
-    Ok(())
+    Ok((!warnings.is_empty()).then(|| warnings.join(" · ")))
 }
 
 #[tauri::command]
@@ -723,6 +800,135 @@ pub fn get_task_log(state: State<'_, AppState>, id: String) -> Result<String, St
     Ok(runner::read_task_log(&root, &resolve_task_output(task)))
 }
 
+fn edit_field(
+    conn: &rusqlite::Connection,
+    id: &str,
+    revision: i64,
+    field: &str,
+    value: &str,
+    tools: &HashSet<String>,
+) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let task = db::get_task(&tx, id)?.ok_or("任务不存在")?;
+    if task.revision != revision {
+        return Err("任务已变化，请刷新后重新选择".into());
+    }
+    if task.blocked.is_some() || task.status == "running" {
+        return Err("请先解除任务阻塞或等待执行结束".into());
+    }
+    if let Some(project) = &task.project_id {
+        crate::projects::active(&tx, project)?;
+    }
+
+    let now = db::now_string();
+    // 批量操作只改指定字段，保留既有的重试计数、验收结论、附件及目录。
+    let changed = match field {
+        "employee" => {
+            if !matches!(task.status.as_str(), "todo" | "failed")
+                || task.goal_id.is_some()
+                || task.source_group_id.is_some()
+            {
+                return Err("仅支持调整独立待办或失败任务的执行人".into());
+            }
+            let employee = db::get_employee(&tx, value)?
+                .filter(|e| e.enabled)
+                .ok_or("员工不存在或已停用")?;
+            let tool = if employee.runtime_mode == "cloud_llm" {
+                crate::config::CLOUD_LLM_TOOL_KEY
+            } else {
+                employee.tool_key.as_deref().filter(|key| tools.contains(*key))
+                    .ok_or("员工绑定的工具不可用")?
+            };
+            tx.execute(
+                "UPDATE tasks SET employee_id=?1, assigned_tool=?2, updated_at=?3, revision=revision+1
+                 WHERE id=?4 AND revision=?5 AND status IN ('todo','failed') AND blocked IS NULL",
+                params![value, tool, now, id, revision],
+            )
+        }
+        "addTag" | "removeTag" => {
+            let tag = db::normalize_tag(value)?;
+            let mut tags = task.tags;
+            if field == "addTag" {
+                if tags.contains(&tag) { return Err("已包含此标签".into()); }
+                tags.push(tag);
+                tags = db::normalize_tags(&tags)?;
+            } else {
+                if !tags.contains(&tag) { return Err("未包含此标签".into()); }
+                tags.retain(|name| name != &tag);
+            }
+            let serialized = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE tasks SET tags=?1, updated_at=?2, revision=revision+1
+                 WHERE id=?3 AND revision=?4 AND status<>'running' AND blocked IS NULL",
+                params![serialized, now, id, revision],
+            )
+        }
+        _ => return Err("未知的任务字段".into()),
+    }.map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("任务已变化，请刷新后重新选择".into());
+    }
+    // 只改元数据不会重新产出交付，归档回执沿用原文档。
+    tx.execute(
+        "UPDATE archive_receipts SET revision=revision+1 WHERE task_id=?1 AND revision=?2",
+        params![id, revision],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO task_events(task_id,action,revision,detail,created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![id, field, revision + 1, value.trim(), now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn edit_task_field(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    revision: i64,
+    field: String,
+    value: String,
+) -> Result<(), String> {
+    let tools = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败")?
+        .tools
+        .tools
+        .keys()
+        .cloned()
+        .collect();
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用")?;
+        edit_field(&conn, &id, revision, &field, &value, &tools)?;
+    }
+    let _ = app.emit("tasks-changed", json!({ "reason": field, "taskId": id }));
+    Ok(())
+}
+
+fn selected_tasks(
+    conn: &rusqlite::Connection,
+    selection: &[(String, i64)],
+) -> Result<Vec<Task>, String> {
+    if selection.is_empty() {
+        return Err("未选择导出任务".into());
+    }
+    let mut ids = HashSet::new();
+    selection
+        .iter()
+        .map(|(id, revision)| {
+            if !ids.insert(id) {
+                return Err("选择中有重复任务".into());
+            }
+            db::get_task(conn, id)?
+                .filter(|t| t.revision == *revision)
+                .ok_or_else(|| "任务已删除或已变化，请重新预览导出范围".to_string())
+        })
+        .collect()
+}
+
 /// 导出待办任务到本地文件（支持 JSON / CSV / Markdown）
 #[tauri::command]
 pub fn export_tasks(
@@ -732,6 +938,7 @@ pub fn export_tasks(
     keyword: Option<String>,
     status: Option<String>,
     work_dir: Option<String>,
+    selected: Option<Vec<(String, i64)>>,
 ) -> Result<task_io::TaskExportResult, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -741,12 +948,16 @@ pub fn export_tasks(
     let fmt = task_io::TaskExportFormat::from_hint(format.as_deref(), &target)?;
     let tasks = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::list_tasks_for_export(
-            &conn,
-            keyword.as_deref(),
-            status.as_deref(),
-            work_dir.as_deref(),
-        )?
+        if let Some(selection) = selected {
+            selected_tasks(&conn, &selection)?
+        } else {
+            db::list_tasks_for_export(
+                &conn,
+                keyword.as_deref(),
+                status.as_deref(),
+                work_dir.as_deref(),
+            )?
+        }
     };
     task_io::export_tasks_to_file(&tasks, &target, fmt)
 }
@@ -926,4 +1137,55 @@ pub async fn get_task_git_diff(
         changed_files,
         message,
     })
+}
+
+#[cfg(test)]
+mod batch_field_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_changes_preserve_state_and_check_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("sample.db")).unwrap();
+        let task = Task::new("任务".into(), "正文".into(), None, false, vec![]);
+        db::insert_task(&conn, &task).unwrap();
+        let employee = db::seed_default_employees(&conn, true)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.tool_key.is_some())
+            .unwrap();
+        let tools = HashSet::from([employee.tool_key.clone().unwrap()]);
+        let id = &task.id;
+        edit_field(&conn, id, 0, "employee", &employee.id, &tools).unwrap();
+        assert!(edit_field(&conn, id, 0, "addTag", "复核", &tools).is_err());
+        edit_field(&conn, id, 1, "addTag", "#复核", &tools).unwrap();
+        let changed = db::get_task(&conn, id).unwrap().unwrap();
+        assert_eq!(changed.tags, vec!["复核"]);
+        assert_eq!(changed.status, "todo");
+        assert_eq!(changed.description, "正文");
+        assert_eq!(changed.employee_id.as_deref(), Some(employee.id.as_str()));
+        assert_eq!(changed.assigned_tool, employee.tool_key);
+        assert_eq!(changed.revision, 2);
+        edit_field(&conn, id, 2, "removeTag", "复核", &tools).unwrap();
+        assert!(db::get_task(&conn, id).unwrap().unwrap().tags.is_empty());
+        db::set_task_status(&conn, id, "running", Some(1)).unwrap();
+        let running = db::get_task(&conn, id).unwrap().unwrap();
+        assert!(edit_field(&conn, id, running.revision, "addTag", "复核", &tools).is_err());
+    }
+
+    #[test]
+    fn export_only_the_confirmed_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("sample.db")).unwrap();
+        let a = Task::new("A".into(), String::new(), None, false, vec![]);
+        let b = Task::new("B".into(), String::new(), None, false, vec![]);
+        db::insert_task(&conn, &a).unwrap();
+        db::insert_task(&conn, &b).unwrap();
+        let selected = selected_tasks(&conn, &[(b.id.clone(), 0)]).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].title, "B");
+        assert!(selected_tasks(&conn, &[]).is_err());
+        assert!(selected_tasks(&conn, &[(b.id, 1)]).is_err());
+        assert!(selected_tasks(&conn, &[(a.id.clone(), 0), (a.id, 0)]).is_err());
+    }
 }

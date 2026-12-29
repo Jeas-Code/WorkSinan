@@ -228,10 +228,12 @@ fn v33_preserves_daily_goals_and_existing_meter_entries() {
         let c = db::init(&path).unwrap();
         c.execute_batch("DROP INDEX goal_budget_totals;
             ALTER TABLE goals DROP COLUMN total_token_budget;
-            PRAGMA user_version=32;
             INSERT INTO goals(id,title,group_id,owner_employee_id,daily_turn_budget,daily_token_budget,turns_date,created_at,updated_at)
             VALUES('old','旧目标','g','o',3,1000,'2026-01-01','2026-01-01','2026-01-01');
             UPDATE goals SET turns_used_today=3,tokens_used_today=1000 WHERE id='old';").unwrap();
+        // 此夹具保留新版项目表，只重放被移除的预算迁移。完整旧库升级另由 migrations 模块覆盖。
+        c.execute_batch(include_str!("../src/goal_engine/v33.sql"))
+            .unwrap();
     }
     let c = db::init(&path).unwrap();
     let old = db::get_goal(&c, "old").unwrap().unwrap();

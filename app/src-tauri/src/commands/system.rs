@@ -281,6 +281,7 @@ pub async fn set_workspace(
         return Err("仍有任务正在运行，请先等待完成或手动中止后再切换工作区".to_string());
     }
 
+    crate::upgrade::confirm_and_backup(&app, &new_root)?;
     config::ensure_layout(&new_root)?;
     let bundle = config::load_config(&new_root)?;
     let db_path = new_root.join("data").join("work_assistant.db");

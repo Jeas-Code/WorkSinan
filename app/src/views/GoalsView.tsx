@@ -32,6 +32,9 @@ import {
   X,
 } from "lucide-react";
 import { GoalOversightPanel } from "./goals/GoalOversightPanel";
+import { projectsApi } from "../lib/projects";
+import type { WorkspaceData } from "./workbench/model";
+import { workload } from "./workbench/planning";
 import { api } from "../lib/api";
 import { useConfirm } from "../lib/confirm";
 import { useTauriEvent } from "../lib/useTauriEvent";
@@ -154,7 +157,11 @@ function formatGoalEvent(ev: GoalEvent): { label: string; detail: string; tone: 
 export default function GoalsView({
   notify,
   onOpenGroup,
+  initialTarget,
+  workspace,
 }: {
+  initialTarget?: string;
+  workspace?: WorkspaceData;
   notify: (message: string, tone?: ToastTone) => void;
   onOpenGroup: (groupId: string) => void;
 }) {
@@ -165,6 +172,12 @@ export default function GoalsView({
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [keyword, setKeyword] = useState("");
+  const [project,setProject]=useState(initialTarget?.startsWith("project:")?initialTarget.slice(8)||"none":"");
+  const [focused,setFocused]=useState(initialTarget?.startsWith("project:")?undefined:initialTarget);
+  const [moveGoal,setMoveGoal]=useState<Goal|null>(null);
+  const [assignment,setAssignment]=useState("");
+  const [assigning,setAssigning]=useState(false);
+  const loads=useMemo(()=>workload(workspace?.overview.items??[],project==="none"?"":project),[workspace,project]);
   const [runningGoalId, setRunningGoalId] = useState<string | null>(null);
   const [approvingGoalId, setApprovingGoalId] = useState<string | null>(null);
   const [compilingReportGoalId, setCompilingReportGoalId] = useState<string | null>(null);
@@ -267,6 +280,12 @@ export default function GoalsView({
     [notify],
   );
 
+  useEffect(()=>{
+    if(!initialTarget || initialTarget.startsWith("project:"))return;
+    setExpandedIds({[initialTarget]:true});
+    void loadBoardDetail(initialTarget);
+  },[initialTarget,loadBoardDetail]);
+
   const loadAll = useCallback(async () => {
     try {
       const [gList, grpList, empList] = await Promise.all([
@@ -306,6 +325,7 @@ export default function GoalsView({
   useTauriEvent("chat-groups-changed", () => {
     void loadAll();
   });
+  useTauriEvent("projects-changed",()=>{void loadAll();});
   useTauriEvent("employees-changed", () => {
     void loadAll();
   });
@@ -342,6 +362,8 @@ export default function GoalsView({
     const q = keyword.trim().toLowerCase();
     return goals.filter((g) => {
       if (g.status === "archived") return false;
+      if (focused && g.id!==focused)return false;
+      if (project==="none" ? !!g.projectId : project && g.projectId!==project)return false;
       if (statusFilter !== "all" && g.status !== statusFilter) return false;
       if (!q) return true;
       const grpName = groupMap.get(g.groupId)?.name.toLowerCase() ?? "";
@@ -354,7 +376,7 @@ export default function GoalsView({
         ownerName.includes(q)
       );
     });
-  }, [goals, statusFilter, keyword, groupMap, employeeMap]);
+  }, [goals, statusFilter, keyword, groupMap, employeeMap,focused,project]);
 
   const stats = useMemo(() => summarizeGoalStats(goals), [goals]);
 
@@ -880,6 +902,12 @@ export default function GoalsView({
               </button>
             ))}
           </div>
+          {focused&&<SecondaryButton onClick={()=>setFocused(undefined)}>查看所有目标</SecondaryButton>}
+          <select value={project} onChange={e=>{setProject(e.target.value);setFocused(undefined);}} aria-label="目标所属项目"
+            className="max-w-44 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs">
+            <option value="">全部项目</option><option value="none">未归属目标</option>
+            {workspace?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
           <div className="relative w-64">
             <Search
               size={13}
@@ -982,6 +1010,11 @@ export default function GoalsView({
                             <MessageSquare size={11} />
                             {group?.name ?? "未命名群组"}
                           </button>
+                          {goal.projectId?<span className="max-w-40 truncate text-indigo-600">
+                            {workspace?.projects.find(p=>p.id===goal.projectId)?.name??"已关联项目"}
+                          </span>:<button type="button" className="text-indigo-600 hover:underline"
+                            onClick={()=>{setAssignment("");setMoveGoal(goal);}}>指定项目</button>}
+                          {workspace && owner&&<span>牵头人执行中 {loads.get(owner.id)?.running??0} 项</span>}
                           <span>
                             牵头人：{owner ? `${owner.name} (@${owner.handle})` : "未指定"}
                           </span>
@@ -1576,6 +1609,23 @@ export default function GoalsView({
           }}
         />
       )}
+      {moveGoal&&<Modal open title="确认目标归属" description={moveGoal.title}
+        onClose={()=>{if(!assigning)setMoveGoal(null);}} width="max-w-lg"
+        footer={<PrimaryButton disabled={assigning||!assignment} onClick={async()=>{
+          setAssigning(true);
+          try{
+            await projectsApi.assignGoal(moveGoal.id,assignment);
+            await loadAll();
+            setMoveGoal(null);setProject(assignment);
+            notify("目标与关联工作已归入项目","success");
+          }catch(e){notify(errText(e),"error");}finally{setAssigning(false);}
+        }}>确认归类</PrimaryButton>}>
+        <select className={inputClass} value={assignment} onChange={e=>setAssignment(e.target.value)}>
+          <option value="">选择目标项目</option>
+          {workspace?.projects.filter(p=>!p.archived).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+        <p className="mt-3 text-sm leading-6 text-slate-600">该目标及其关联工作单将整体归类。已有话题、归属冲突或执行中的任务需先处理，资料授权不会自动扩大。</p>
+      </Modal>}
       <Modal
         open={modalOpen && !!editingGoal}
         onClose={() => setModalOpen(false)}

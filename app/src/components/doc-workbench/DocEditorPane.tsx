@@ -34,6 +34,7 @@ interface DocEditorPaneProps {
   content: string;
   onContentChange: (value: string) => void;
   dirty: boolean;
+  draftStatus?: string;
   saving: boolean;
   mode: EditorMode;
   onModeChange: (mode: EditorMode) => void;
@@ -62,6 +63,7 @@ export function DocEditorPane({
   content,
   onContentChange,
   dirty,
+  draftStatus,
   saving,
   mode,
   onModeChange,
@@ -153,7 +155,7 @@ export function DocEditorPane({
             </h2>
             {dirty ? (
               <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-600 ring-1 ring-inset ring-amber-200">
-                未保存
+                {draftStatus || "未保存"}
               </span>
             ) : null}
           </div>
@@ -283,9 +285,11 @@ export function DocEditorPane({
             <textarea
               ref={textareaRef}
               value={content}
+              readOnly={saving}
               onChange={(event) => onContentChange(event.target.value)}
               onPaste={handlePaste}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                 if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
                   event.preventDefault();
                   onSave();

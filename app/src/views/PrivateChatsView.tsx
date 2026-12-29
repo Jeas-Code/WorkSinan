@@ -1,3 +1,4 @@
+import { useSavedDraft } from "../lib/useSavedDraft";
 import {
   useCallback,
   useEffect,
@@ -206,6 +207,16 @@ export default function PrivateChatsView({
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const historyRequest = useRef(0);
+  const composerKey = useRef("");
+  composerKey.current = JSON.stringify([bootstrap?.workspaceRoot, activeSessionId]);
+  const saved = useSavedDraft({
+    kind: "private", scope: activeSessionId ?? "new",
+    title: sessions.find(s => s.id === activeSessionId)?.title ?? "新私聊",
+    value: { draft, attachments }, empty: !draft.trim() && !attachments.length,
+    reset: () => { setDraft(""); setAttachments([]); },
+    restore: data => { setDraft(data.draft); setAttachments(data.attachments); },
+  });
   const skipNextLoadSessionIdRef = useRef<string | null>(null);
   const lastSyncedSessionIdRef = useRef<string | null>(null);
 
@@ -257,7 +268,10 @@ export default function PrivateChatsView({
   const loadMessages = useCallback(
     async (sessionId: string) => {
       try {
+        const request = ++historyRequest.current;
         const rows = await api.getQuickChatMessages(sessionId, 200);
+        if (activeSessionIdRef.current !== sessionId) return;
+        if (request !== historyRequest.current) return;
         setMessages(mapDbMessages(rows));
       } catch (error) {
         notify(`加载会话消息失败：${errText(error)}`, "error");
@@ -287,6 +301,8 @@ export default function PrivateChatsView({
   // 仅在切换会话时加载历史消息，避免流式输出期间因 sessions 刷新覆盖实时进度
   useEffect(() => {
     if (!activeSessionId) {
+      historyRequest.current += 1;
+      setActiveRequestId(null);
       lastSyncedSessionIdRef.current = null;
       setMessages([]);
       return;
@@ -295,6 +311,8 @@ export default function PrivateChatsView({
       skipNextLoadSessionIdRef.current = null;
       return;
     }
+    setMessages([]);
+    setActiveRequestId(null);
     void loadMessages(activeSessionId);
   }, [activeSessionId, loadMessages]);
 
@@ -445,7 +463,7 @@ export default function PrivateChatsView({
     if (!ok) return;
     try {
       await api.deleteQuickChatSession(sess.id);
-      if (activeSessionId === sess.id) {
+      if (activeSessionIdRef.current === sess.id) {
         setActiveSessionId(null);
         setMessages([]);
       }
@@ -480,6 +498,7 @@ export default function PrivateChatsView({
 
   const addFilesFromBrowser = useCallback(
     async (files: FileList | File[]) => {
+      const at = composerKey.current;
       const list = Array.from(files);
       if (list.length === 0) return;
       const added: StagedAttachment[] = [];
@@ -505,6 +524,7 @@ export default function PrivateChatsView({
           notify(errText(err), "error");
         }
       }
+      if (at !== composerKey.current) return;
       if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
     },
     [notify],
@@ -527,8 +547,9 @@ export default function PrivateChatsView({
 
   const pickFiles = async () => {
     try {
+      const targetComposer = composerKey.current;
       const picked = await openDialog({ multiple: true, title: "选择图片或文件附件" });
-      if (!picked) return;
+      if (!picked || targetComposer !== composerKey.current) return;
       const paths = Array.isArray(picked) ? picked : [picked];
       setAttachments((prev) => [
         ...prev,
@@ -550,12 +571,13 @@ export default function PrivateChatsView({
 
   const pickWorkDir = async () => {
     try {
+      const targetComposer = composerKey.current;
       const picked = await openDialog({
         directory: true,
         multiple: false,
         title: "选择绑定项目目录（可选）",
       });
-      if (typeof picked === "string") {
+      if (targetComposer === composerKey.current && typeof picked === "string") {
         setWorkDir(picked);
         if (activeSessionId) {
           await api
@@ -611,10 +633,11 @@ export default function PrivateChatsView({
       createdAt: nowLabel,
     };
 
+    const at = composerKey.current;
+    const finish = saved.submission();
     const stagedInputs = attachments.map((a) => a.input);
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setDraft("");
-    setAttachments([]);
+    historyRequest.current += 1;
     setActiveRequestId(requestId);
 
     try {
@@ -629,6 +652,12 @@ export default function PrivateChatsView({
         attachments: stagedInputs,
         workDir: workDir.trim() || null,
       });
+      const unchanged = finish();
+      if (at !== composerKey.current) return;
+      if (unchanged) {
+        setDraft("");
+        setAttachments([]);
+      }
       skipNextLoadSessionIdRef.current = launched.sessionId;
       lastSyncedSessionIdRef.current = launched.sessionId;
       setActiveSessionId(launched.sessionId);
@@ -646,7 +675,8 @@ export default function PrivateChatsView({
         }),
       );
     } catch (error) {
-      setActiveRequestId(null);
+      if (composerKey.current !== at) return;
+      setActiveRequestId(curr => curr === requestId ? null : curr);
       setMessages((prev) =>
         prev.map((m) =>
           m.requestId === requestId || m.id === requestId
@@ -663,6 +693,7 @@ export default function PrivateChatsView({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
@@ -822,6 +853,7 @@ export default function PrivateChatsView({
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onBlur={() => void handleCommitRename(sess.id)}
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                               if (e.key === "Enter") void handleCommitRename(sess.id);
                               if (e.key === "Escape") setRenamingId(null);
                             }}
@@ -1262,11 +1294,13 @@ export default function PrivateChatsView({
             </div>
           ) : null}
 
+          {saved.status && <p role="status" className="mb-1 text-xs text-slate-500">{saved.status}</p>}
           <div className="flex items-end gap-2">
             <textarea
               ref={inputRef}
               rows={3}
               value={draft}
+              readOnly={!!activeRequestId && !activeSessionId}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}

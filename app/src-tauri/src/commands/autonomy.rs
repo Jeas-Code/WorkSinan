@@ -290,7 +290,8 @@ pub async fn answer_clarification(
     id: String,
     answer: String,
     dispatch_now: Option<bool>,
-) -> Result<(), String> {
+    revision: Option<i64>,
+) -> Result<Option<String>, String> {
     let answer = answer.trim();
     if answer.is_empty() {
         return Err("回复内容不能为空".to_string());
@@ -298,6 +299,9 @@ pub async fn answer_clarification(
     let assigned_tool = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let task = db::get_task(&conn, &id)?.ok_or_else(|| "任务不存在".to_string())?;
+        if revision.is_some_and(|r| r != task.revision) {
+            return Err("问题已变化，请刷新".into());
+        }
         db::answer_task_clarification(&conn, &id, answer)?;
         task.assigned_tool
     };
@@ -307,7 +311,7 @@ pub async fn answer_clarification(
     );
     if dispatch_now.unwrap_or(false) {
         if let Some(tool_key) = assigned_tool {
-            runner::dispatch(
+            return Ok(runner::dispatch(
                 state.db.clone(),
                 state.config.clone(),
                 state.running.clone(),
@@ -315,10 +319,12 @@ pub async fn answer_clarification(
                 Some(tool_key),
                 Arc::new(AppSink { app: app.clone() }),
             )
-            .await?;
+            .await
+            .err());
         }
+        return Ok(Some("尚未选择执行工具".into()));
     }
-    Ok(())
+    Ok(None)
 }
 
 // ------------------------------------------------------------------ Playbook 流水线
@@ -618,6 +624,7 @@ pub fn save_custom_playbook(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunPlaybookInput {
+    pub project_id: Option<String>,
     pub playbook_id: String,
     pub topic: String,
     pub work_dir: Option<String>,
@@ -866,7 +873,7 @@ pub fn run_playbook(
 ) -> Result<Vec<Task>, String> {
     let created = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let tasks = build_playbook_tasks(
+        let mut tasks = build_playbook_tasks(
             &conn,
             &input.playbook_id,
             &input.topic,
@@ -875,9 +882,15 @@ pub fn run_playbook(
             input.verify_cmd,
             input.auto_run.unwrap_or(true),
         )?;
-        for task in &tasks {
-            db::insert_task(&conn, task)?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(id) = &input.project_id {
+            crate::projects::active(&tx, id)?;
         }
+        for task in &mut tasks {
+            task.project_id.clone_from(&input.project_id);
+            db::insert_task(&tx, task)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         tasks
     };
     let _ = app.emit(
@@ -996,18 +1009,19 @@ fn build_daily_digest_goals(
         if g.status == "archived" {
             continue;
         }
-        let group_flagged = *group_needs_human_cache
-            .entry(g.group_id.clone())
-            .or_insert_with(|| {
-                db::list_chat_messages(conn, &g.group_id, 15)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .any(|m| {
-                        m.sender_type == "employee"
-                            && m.created_at.as_str() >= since_24h
-                            && crate::chat_orchestrator::needs_human_attention(&m.content)
-                    })
-            });
+        let group_flagged = !db::chat_topics::partitioned(conn)
+            && *group_needs_human_cache
+                .entry(g.group_id.clone())
+                .or_insert_with(|| {
+                    db::list_chat_messages(conn, &g.group_id, 15)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|m| {
+                            m.sender_type == "employee"
+                                && m.created_at.as_str() >= since_24h
+                                && crate::chat_orchestrator::needs_human_attention(&m.content)
+                        })
+                });
         let needs_human = g.status != "completed"
             && (g.planning_phase == "awaiting_approval"
                 || conn.query_row("SELECT EXISTS(SELECT 1 FROM goal_decisions WHERE goal_id=?1 AND answer IS NULL AND version=(SELECT COALESCE(MAX(version),0) FROM goal_policies WHERE goal_id=?1))",[&g.id],|r|r.get::<_,bool>(0)).unwrap_or(false)
@@ -1256,6 +1270,7 @@ mod tests {
         let g1 = db::insert_goal(
             &conn,
             &GoalInput {
+                project_id: None,
                 title: "冲刺 v0.4 版本".to_string(),
                 description: "完成 Phase 3".to_string(),
                 success_criteria: "测试全绿".to_string(),
@@ -1278,6 +1293,7 @@ mod tests {
         let g2 = db::insert_goal(
             &conn,
             &GoalInput {
+                project_id: None,
                 title: "上线前合规确认".to_string(),
                 description: String::new(),
                 success_criteria: String::new(),
@@ -1302,6 +1318,7 @@ mod tests {
         db::insert_chat_message(
             &conn,
             &ChatMessage {
+                topic_id: None,
                 id: uuid::Uuid::new_v4().to_string(),
                 group_id: group.id.clone(),
                 sender_type: "employee".to_string(),

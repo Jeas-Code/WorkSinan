@@ -88,7 +88,7 @@ export const TaskCard = memo(function TaskCard({
                 meta.badge,
               )}
             >
-              {meta.label}
+              {task.blocked==="cancelled"?"已取消":task.blocked==="pending_project"?"待确认项目":task.clarificationQuestion?"待回复":meta.label}
             </span>
             {employee ? (
               <span
@@ -240,7 +240,7 @@ export const TaskCard = memo(function TaskCard({
                 color={task.status === "waiting_review" ? "bg-violet-500" : "bg-blue-500"}
               />
               <span className="w-32 shrink-0 text-right text-[11px] text-slate-500">
-                {progressStage(task, toolMode)} · {task.progress}%
+                {task.clarificationQuestion ? '等待回复' : progressStage(task, toolMode)} · {running?'参考进度 ':''}{task.progress}%
               </span>
             </div>
           ) : null}
@@ -263,19 +263,22 @@ export const TaskCard = memo(function TaskCard({
                 <Square size={15} />
               </IconAction>
             </>
-          ) : (
-            <IconAction title="派发 / 重新执行" onClick={() => onDispatch(task)}>
-              <Play size={15} />
-            </IconAction>
-          )}
-          {task.status === "waiting_review" ? (
-            <IconAction title="审核产物" onClick={() => onReview(task)}>
-              <CheckCheck size={15} />
-            </IconAction>
+          ) : task.blocked ? null : task.status === "failed" ? (
+            <button type="button" className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white"
+              onClick={event => triggerDetail("artifacts", event)}>核对与恢复</button>
+          ) : task.status === "todo" ? (
+            <button type="button" className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs text-white" onClick={()=>onDispatch(task)}>
+              <Play size={13}/>立即派发
+            </button>
+          ) : null}
+          {task.status === "waiting_review" && !task.clarificationQuestion ? (
+            <button type="button" className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs text-white" onClick={()=>onReview(task)}>
+              <CheckCheck size={14}/>查看并验收
+            </button>
           ) : null}
           <IconAction
             title="编辑任务"
-            disabled={running}
+            disabled={running || Boolean(task.blocked)}
             onClick={() => onEdit(task)}
           >
             <Pencil size={15} />

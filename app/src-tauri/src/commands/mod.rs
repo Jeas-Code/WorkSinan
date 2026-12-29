@@ -2,13 +2,16 @@ pub mod advisor;
 pub mod analytics;
 pub mod autonomy;
 pub mod chat;
+pub mod delivery_export;
 pub mod docs;
 pub mod employees;
 pub mod facts;
 pub mod goals;
 pub mod monitor;
+pub mod recovery;
 pub mod system;
 pub mod tasks;
+pub mod team_report;
 pub mod watch_folders;
 
 use std::path::{Path, PathBuf};
@@ -129,6 +132,12 @@ pub struct McpSnippetDto {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewTaskDto {
+    pub scheduled_at: Option<String>,
+    pub todo_line: Option<usize>,
+    pub project_id: Option<String>,
+    pub autonomy_mode: Option<String>,
+    pub weak_depends_on: Option<Vec<String>>,
+    pub revision: Option<i64>,
     pub title: String,
     pub description: Option<String>,
     pub context_doc_ids: Option<Vec<String>>,

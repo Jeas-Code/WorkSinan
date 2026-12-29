@@ -10,6 +10,70 @@ use crate::db::{self, ChatGroup, ChatGroupInput, ChatMessage, Document};
 use crate::{workspace, AppState};
 
 use super::task_root;
+use crate::db::chat_topics::{self, ChatTopic};
+
+#[tauri::command]
+pub fn preview_chat_forward(
+    state: State<'_, AppState>,
+    message_id: String,
+    group_id: String,
+    topic_id: String,
+) -> Result<chat_topics::forward::Preview, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    chat_topics::forward::preview(&conn, &message_id, &group_id, &topic_id)
+}
+
+#[tauri::command]
+pub fn confirm_chat_forward(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    receipt: String,
+    confirmed: bool,
+) -> Result<ChatMessage, String> {
+    let msg = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        chat_topics::forward::confirm(&conn, &receipt, confirmed)?
+    };
+    let _ = app.emit("chat-message-created", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+pub fn list_chat_topics(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<Vec<ChatTopic>, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    chat_topics::list(&conn, &group_id)
+}
+
+#[tauri::command]
+pub fn create_chat_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    project_id: String,
+    name: String,
+) -> Result<ChatTopic, String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    let t = chat_topics::create(&conn, &group_id, &project_id, &name, None)?;
+    let _ = app.emit("chat-topics-changed", json!({"groupId":group_id}));
+    Ok(t)
+}
+
+#[tauri::command]
+pub fn set_chat_topic_archived(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    topic_id: String,
+    archived: bool,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    chat_topics::archive(&conn, &group_id, &topic_id, archived)?;
+    let _ = app.emit("chat-topics-changed", json!({"groupId":group_id}));
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +178,12 @@ pub fn delete_chat_group(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        if !chat_topics::list(&conn, &id)?.is_empty() {
+            return Err("本群含项目话题，请保留群组以便查阅项目记录".into());
+        }
+    }
     abort_group_running_work(&app, &state, &id)?;
     let att_msg_ids = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -136,9 +206,10 @@ pub fn list_chat_messages(
     state: State<'_, AppState>,
     group_id: String,
     limit: Option<i64>,
+    topic_id: Option<String>,
 ) -> Result<Vec<ChatMessage>, String> {
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    db::list_chat_messages(&conn, &group_id, limit.unwrap_or(100))
+    db::list_topic_messages(&conn, &group_id, topic_id.as_deref(), limit.unwrap_or(100))
 }
 
 #[tauri::command]
@@ -148,6 +219,7 @@ pub fn send_chat_message(
     group_id: String,
     content: String,
     attachments: Option<Vec<AttachmentInput>>,
+    topic_id: Option<String>,
 ) -> Result<SendChatMessageResult, String> {
     let text = content.trim().to_string();
     let raw_attachments = attachments.unwrap_or_default();
@@ -155,6 +227,10 @@ pub fn send_chat_message(
         return Err("消息内容与附件不能同时为空".to_string());
     }
 
+    {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        chat_topics::source(&conn, &group_id, topic_id.as_deref())?;
+    }
     let msg_id = uuid::Uuid::new_v4().to_string();
     let saved_attachments = if raw_attachments.is_empty() {
         Vec::new()
@@ -182,6 +258,7 @@ pub fn send_chat_message(
         let mention_ids: Vec<String> = targets.iter().map(|e| e.id.clone()).collect();
         let now = db::now_string();
         let user_msg = ChatMessage {
+            topic_id,
             id: msg_id,
             group_id: group.id.clone(),
             sender_type: "user".to_string(),
@@ -290,7 +367,11 @@ pub fn delete_chat_message(
 ) -> Result<(), String> {
     let msg = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::get_chat_message(&conn, &message_id)?
+        let item = db::get_chat_message(&conn, &message_id)?;
+        if let Some(msg) = &item {
+            chat_topics::source(&conn, &msg.group_id, msg.topic_id.as_deref())?;
+        }
+        item
     };
     let Some(msg) = msg else {
         return Ok(());
@@ -336,6 +417,7 @@ pub fn edit_chat_message(
         if msg.group_id != group_id {
             return Err("消息不属于当前聊天群组".to_string());
         }
+        chat_topics::source(&conn, &msg.group_id, msg.topic_id.as_deref())?;
         if msg.sender_type != "user" {
             return Err("只能重新编辑自己发送的消息".to_string());
         }
@@ -375,6 +457,7 @@ pub fn edit_chat_message(
         };
         let targets = chat_orchestrator::parse_mentions(&text, &members);
         let mention_ids: Vec<String> = targets.iter().map(|e| e.id.clone()).collect();
+        chat_topics::source(&conn, &group_id, existing.topic_id.as_deref())?;
         let updated = db::update_chat_message_content(&conn, &existing.id, &text, &mention_ids)?
             .ok_or_else(|| "更新消息失败".to_string())?;
         (group, targets, updated)
@@ -403,20 +486,43 @@ pub fn clear_chat_messages(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
+    topic_id: Option<String>,
 ) -> Result<i64, String> {
-    abort_group_running_work(&app, &state, &group_id)?;
-    let (att_msg_ids, deleted) = {
+    let ids = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let ids = db::list_group_attachment_message_ids(&conn, &group_id).unwrap_or_default();
-        let count = db::clear_chat_messages(&conn, &group_id)?;
-        (ids, count)
+        chat_topics::source(&conn, &group_id, topic_id.as_deref())?;
+        let mut query = conn
+            .prepare("SELECT id FROM chat_messages WHERE group_id=?1 AND topic_id IS ?2")
+            .map_err(|e| e.to_string())?;
+        let ids = query
+            .query_map(rusqlite::params![group_id, topic_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(query);
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM chat_messages WHERE group_id=?1 AND topic_id IS ?2 AND status IN ('running','streaming'))",
+            rusqlite::params![group_id,topic_id],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+            return Err("请先中止当前话题运行中的回复".into())
+        }
+        for id in &ids {
+            chat_orchestrator::cancel_user_message_relay(id);
+        }
+        conn.execute(
+            "DELETE FROM chat_messages WHERE group_id=?1 AND topic_id IS ?2",
+            rusqlite::params![group_id, topic_id],
+        )
+        .map_err(|e| e.to_string())?;
+        ids
     };
     if let Ok(root) = task_root(&state) {
-        cleanup_chat_group_files(&root, &group_id, &att_msg_ids);
+        cleanup_chat_message_files(&root, &group_id, &ids);
     }
+    let deleted = ids.len() as i64;
     let _ = app.emit(
         "chat-messages-cleared",
-        json!({ "groupId": group_id, "deleted": deleted }),
+        json!({"groupId":group_id,"topicId":topic_id,"deleted":deleted}),
     );
     Ok(deleted)
 }
@@ -468,6 +574,7 @@ fn save_chat_to_knowledge_inner(
     db_handle: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
     root: &std::path::Path,
     group_id: &str,
+    topic_id: Option<&str>,
     title: &str,
     message_ids: Option<Vec<String>>,
     tags: Option<Vec<String>>,
@@ -491,7 +598,7 @@ fn save_chat_to_knowledge_inner(
                         continue;
                     }
                     if let Some(m) = db::get_chat_message(&conn, trimmed)? {
-                        if m.group_id == group_id {
+                        if m.group_id == group_id && m.topic_id.as_deref() == topic_id {
                             msgs.push(m);
                         }
                     }
@@ -501,7 +608,7 @@ fn save_chat_to_knowledge_inner(
             }
             _ => {
                 let keep = group.context_message_limit.clamp(1, 100);
-                db::list_chat_messages(&conn, group_id, keep)?
+                db::list_topic_messages(&conn, group_id, topic_id, keep)?
             }
         };
         if picked.is_empty() {
@@ -553,13 +660,21 @@ fn save_chat_to_knowledge_inner(
         }
     }
 
+    let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+    let topic = chat_topics::source(&conn, group_id, topic_id)?;
     let rel_path = workspace::create_document(root, "knowledge", &title, &doc_tags)?;
     let existing = workspace::read_document(root, &rel_path)?;
     let full_content = format!("{existing}{body}");
     workspace::save_document(root, &rel_path, &full_content)?;
 
-    let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
     workspace::sync_specific_documents(&conn, root, std::slice::from_ref(&rel_path))?;
+    if let Some(topic) = topic {
+        conn.execute(
+            "UPDATE documents SET project_id=?1 WHERE rel_path=?2",
+            rusqlite::params![topic.project_id, rel_path],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     db::get_document_by_rel(&conn, &rel_path)?.ok_or_else(|| "知识库索引同步失败".to_string())
 }
 
@@ -569,6 +684,7 @@ pub async fn save_chat_to_knowledge(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
+    topic_id: Option<String>,
     title: String,
     message_ids: Option<Vec<String>>,
     tags: Option<Vec<String>>,
@@ -581,6 +697,7 @@ pub async fn save_chat_to_knowledge(
             &db_handle,
             &root_for_task,
             &group_id,
+            topic_id.as_deref(),
             &title,
             message_ids,
             tags,
@@ -610,6 +727,9 @@ pub async fn save_chat_to_project_memory(
     tauri::async_runtime::spawn_blocking(move || {
         let work_dir = {
             let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            if chat_topics::partitioned(&conn) {
+                return Err("项目分区已启用，请将当前话题内容沉淀为项目文档".into());
+            }
             let group = db::get_chat_group(&conn, &group_id)?
                 .ok_or_else(|| format!("聊天群组不存在: {group_id}"))?;
             group
@@ -657,6 +777,7 @@ mod tests {
             db::insert_chat_message(
                 &conn,
                 &ChatMessage {
+                    topic_id: None,
                     id: format!("msg-{i}"),
                     group_id: group.id.clone(),
                     sender_type: if i % 2 == 0 { "user" } else { "employee" }.to_string(),
@@ -680,6 +801,7 @@ mod tests {
             &db_handle,
             root,
             &group.id,
+            None,
             "历史财税问答沉淀",
             Some(vec!["msg-0".to_string(), "msg-1".to_string()]),
             Some(vec!["群聊沉淀".to_string(), "财税咨询组".to_string()]),

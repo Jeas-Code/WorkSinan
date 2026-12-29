@@ -12,7 +12,8 @@ pub(crate) struct ZipEntry {
     pub(super) flags: u16,
     pub(super) method: u16,
     pub(super) compressed_size: usize,
-    pub(super) uncompressed_size: usize,
+    pub(crate) uncompressed_size: usize,
+    pub(crate) crc32: u32,
     pub(super) local_offset: usize,
 }
 
@@ -73,6 +74,7 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
             .map(|slice| String::from_utf8_lossy(slice).to_string())
             .unwrap_or_default();
         entries.push(ZipEntry {
+            crc32: read_u32(bytes, offset + 16).ok_or("zip 目录损坏")?,
             name,
             flags,
             method,
@@ -87,6 +89,9 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
             break;
         };
         offset = next_offset;
+    }
+    if entries.len() != count {
+        return Err("zip 目录条目不完整".into());
     }
     Ok(entries)
 }
@@ -115,7 +120,7 @@ pub(crate) fn read_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, 
     read_zip_entry_limited(bytes, entry, DEFAULT_MAX_ENTRY_BYTES)
 }
 
-pub(super) fn read_zip_entry_limited(
+pub(crate) fn read_zip_entry_limited(
     bytes: &[u8],
     entry: &ZipEntry,
     max_bytes: usize,

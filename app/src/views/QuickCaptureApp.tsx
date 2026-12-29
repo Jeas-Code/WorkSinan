@@ -1,3 +1,4 @@
+import { useSavedDraft } from "../lib/useSavedDraft";
 import {
   useCallback,
   useEffect,
@@ -236,6 +237,18 @@ export default function QuickCaptureApp() {
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
 
+  const historyRequest = useRef(0);
+  const composerKey = useRef("");
+  composerKey.current = JSON.stringify([bootstrap?.workspaceRoot, panelMode, activeSessionId]);
+  const saved = useSavedDraft({
+    kind: "quick", scope: JSON.stringify([panelMode, panelMode === "chat" ? activeSessionId : null]),
+    workspace: bootstrap?.workspaceRoot,
+    title: panelMode === "chat" ? (sessions.find(s => s.id === activeSessionId)?.title ?? "新对话") : "随手记",
+    value: { content, attachments, priority }, empty: !content.trim() && !attachments.length,
+    reset: () => { setContent(""); setAttachments([]); setPriority(1); },
+    restore: data => { setContent(data.content); setAttachments(data.attachments); setPriority(data.priority); },
+  });
+
   const showToast = useCallback(
     (text: string, tone: "info" | "success" | "error" = "info", taskId?: string) => {
       setToast({ text, tone, taskId });
@@ -245,6 +258,9 @@ export default function QuickCaptureApp() {
 
   const selectSession = useCallback(
     async (session: QuickChatSession | null) => {
+      const request = ++historyRequest.current;
+      setMessages([]);
+      setActiveRequestId(null);
       if (!session) {
         setActiveSessionId(null);
         window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -254,9 +270,7 @@ export default function QuickCaptureApp() {
       setActiveSessionId(session.id);
       window.localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, session.id);
       setEnableWorkspaceMcp(session.enableWorkspaceMcp);
-      if (session.workDir) {
-        setWorkDir(session.workDir);
-      }
+      setWorkDir(session.workDir ?? "");
       if (session.targetType === "employee" && session.employeeId) {
         setEngineGroup("employees");
         setSelectedEmployeeId(session.employeeId);
@@ -266,6 +280,7 @@ export default function QuickCaptureApp() {
       }
       try {
         const rows = await api.getQuickChatMessages(session.id, 100);
+        if (request !== historyRequest.current) return;
         setMessages(mapDbMessages(rows));
       } catch (error) {
         showToast(errText(error), "error");
@@ -283,10 +298,12 @@ export default function QuickCaptureApp() {
           const currentId = activeSessionIdRef.current;
           const found = currentId ? list.find((s) => s.id === currentId) : null;
           if (found) {
+            const request = ++historyRequest.current;
             const rows = await api.getQuickChatMessages(found.id, 100);
+            if (request !== historyRequest.current || activeSessionIdRef.current !== found.id) return;
             setMessages(mapDbMessages(rows));
             setEnableWorkspaceMcp(found.enableWorkspaceMcp);
-            if (found.workDir) setWorkDir(found.workDir);
+            setWorkDir(found.workDir ?? "");
           } else if (currentId) {
             setActiveSessionId(null);
             window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -335,6 +352,17 @@ export default function QuickCaptureApp() {
   useEffect(() => {
     void loadContext(true);
   }, [loadContext]);
+
+  useTauriEvent("workspace-changed", () => {
+    historyRequest.current += 1;
+    setMessages([]);
+    setWorkDir("");
+    setActiveRequestId(null);
+    setActiveSessionId(null);
+    setBootstrap(null);
+    window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    void loadContext(false);
+  });
 
   useTauriEvent("quick-capture-opened", () => {
     void loadContext(false);
@@ -414,6 +442,7 @@ export default function QuickCaptureApp() {
 
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         if (showHistory) {
@@ -490,6 +519,7 @@ export default function QuickCaptureApp() {
 
   const addFilesFromBrowser = useCallback(
     async (files: FileList | File[]) => {
+      const at = composerKey.current;
       const list = Array.from(files);
       if (list.length === 0) return;
       setToast(null);
@@ -520,6 +550,7 @@ export default function QuickCaptureApp() {
           showToast(errText(err), "error");
         }
       }
+      if (at !== composerKey.current) return;
       if (added.length > 0) {
         setAttachments((prev) => [...prev, ...added]);
       }
@@ -565,11 +596,12 @@ export default function QuickCaptureApp() {
 
   const pickLocalFiles = async () => {
     try {
+      const targetComposer = composerKey.current;
       const picked = await openDialog({
         multiple: true,
         title: "选择要附加的图片或文件",
       });
-      if (!picked) return;
+      if (!picked || targetComposer !== composerKey.current) return;
       const paths = Array.isArray(picked) ? picked : [picked];
       const next: StagedAttachment[] = paths.map((p) => {
         const name = p.split(/[\\/]/).pop() || p;
@@ -589,12 +621,13 @@ export default function QuickCaptureApp() {
 
   const pickWorkDir = async () => {
     try {
+      const targetComposer = composerKey.current;
       const picked = await openDialog({
         directory: true,
         multiple: false,
         title: "选择绑定工作目录（可选）",
       });
-      if (typeof picked === "string") setWorkDir(picked);
+      if (targetComposer === composerKey.current && typeof picked === "string") setWorkDir(picked);
     } catch (error) {
       showToast(errText(error), "error");
     }
@@ -632,6 +665,7 @@ export default function QuickCaptureApp() {
   };
 
   const handleStartNewSession = () => {
+    historyRequest.current += 1;
     if (activeRequestId) void handleAbort();
     setActiveSessionId(null);
     window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -644,7 +678,8 @@ export default function QuickCaptureApp() {
   const handleDeleteSession = async (session: QuickChatSession) => {
     try {
       await api.deleteQuickChatSession(session.id);
-      if (activeSessionId === session.id) {
+      if (activeSessionIdRef.current === session.id) {
+        historyRequest.current += 1;
         setActiveSessionId(null);
         window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
         setMessages([]);
@@ -693,11 +728,12 @@ export default function QuickCaptureApp() {
       promptForSave: userPrompt,
     };
 
+    const at = composerKey.current;
+    const finish = saved.submission();
     const stagedInputs = attachments.map((a) => a.input);
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setContent("");
-    setAttachments([]);
     setToast(null);
+    historyRequest.current += 1;
     setActiveRequestId(requestId);
 
     try {
@@ -712,6 +748,12 @@ export default function QuickCaptureApp() {
         attachments: stagedInputs,
         workDir: workDir.trim() || null,
       });
+      const unchanged = finish();
+      if (composerKey.current !== at) return;
+      if (unchanged) {
+        setContent("");
+        setAttachments([]);
+      }
       setActiveSessionId(launched.sessionId);
       window.localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, launched.sessionId);
       setMessages((prev) =>
@@ -728,7 +770,8 @@ export default function QuickCaptureApp() {
         }),
       );
     } catch (error) {
-      setActiveRequestId(null);
+      if (composerKey.current !== at) return;
+      setActiveRequestId(curr => curr === requestId ? null : curr);
       setMessages((prev) =>
         prev.map((m) =>
           m.requestId === requestId || m.id === requestId
@@ -750,6 +793,8 @@ export default function QuickCaptureApp() {
       showToast("请输入待办内容或附加文件", "error");
       return;
     }
+    if (savingTodo) return;
+    const finish = saved.submission();
     setSavingTodo(true);
     setToast(null);
     try {
@@ -764,11 +809,17 @@ export default function QuickCaptureApp() {
         tags: ["随手记"],
       });
       if (attachments.length > 0) {
-        await api.saveTaskAttachments(
-          created.id,
-          attachments.map((a) => a.input),
-        );
+        try {
+          await api.saveTaskAttachments(created.id, attachments.map((a) => a.input));
+        } catch (error) {
+          if (!finish()) return;
+          setContent("");
+          setAttachments([]);
+          showToast(`待办已记录，附件上传失败，请编辑原任务补传：${errText(error)}`, "error", created.id);
+          return;
+        }
       }
+      if (!finish()) return;
       setContent("");
       setAttachments([]);
       showToast(`已记录待办「${title}」`, "success", created.id);
@@ -819,6 +870,7 @@ export default function QuickCaptureApp() {
   };
 
   const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       if (panelMode === "chat") {
@@ -1499,12 +1551,14 @@ export default function QuickCaptureApp() {
             </div>
           ) : null}
 
+          {saved.status && <p role="status" className="mb-1 text-xs text-slate-500">{saved.status}</p>}
           {/* 输入框 */}
           <div className="rounded-xl border border-slate-200 bg-white p-2 focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-100 select-text">
             <textarea
               ref={textareaRef}
               autoFocus
               value={content}
+              readOnly={!bootstrap || (!!activeRequestId && !activeSessionId) || savingTodo}
               onChange={(e) => setContent(e.target.value)}
               onPaste={(e) => void handlePaste(e)}
               onKeyDown={handleTextareaKeyDown}

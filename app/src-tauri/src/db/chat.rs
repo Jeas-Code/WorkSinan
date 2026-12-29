@@ -52,6 +52,8 @@ pub struct ChatToolCallLog {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
+    #[serde(default)]
+    pub topic_id: Option<String>,
     pub id: String,
     pub group_id: String,
     /// `user` / `employee` / `system`
@@ -78,7 +80,7 @@ pub struct ChatMessage {
 }
 
 const GROUP_COLUMNS: &str = "id, name, COALESCE(description,''), default_work_dir, COALESCE(member_ids,'[]'), COALESCE(pinned,0), COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(context_message_limit,15)";
-const MESSAGE_COLUMNS: &str = "id, group_id, COALESCE(sender_type,'user'), COALESCE(sender_id,'user'), COALESCE(content,''), COALESCE(mentions,'[]'), reply_to_id, COALESCE(linked_task_ids,'[]'), COALESCE(tool_calls_log,'[]'), COALESCE(status,'done'), COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(attachments,'[]')";
+const MESSAGE_COLUMNS: &str = "id, group_id, COALESCE(sender_type,'user'), COALESCE(sender_id,'user'), COALESCE(content,''), COALESCE(mentions,'[]'), reply_to_id, COALESCE(linked_task_ids,'[]'), COALESCE(tool_calls_log,'[]'), COALESCE(status,'done'), COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(attachments,'[]'), topic_id";
 
 const GROUP_NAME_MAX_LEN: usize = 60;
 
@@ -103,6 +105,7 @@ fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     let tools_json: String = row.get(8)?;
     let attachments_json: String = row.get(12)?;
     Ok(ChatMessage {
+        topic_id: row.get(13)?,
         id: row.get(0)?,
         group_id: row.get(1)?,
         sender_type: row.get(2)?,
@@ -324,11 +327,12 @@ pub fn seed_default_chat_group(conn: &Connection) -> Result<Option<ChatGroup>, S
 // ------------------------------------------------------------------ 群聊消息
 
 pub fn insert_chat_message(conn: &Connection, msg: &ChatMessage) -> Result<(), String> {
+    super::chat_topics::check_message(conn, msg)?;
     conn.execute(
         "INSERT INTO chat_messages (
             id, group_id, sender_type, sender_id, content, mentions,
-            reply_to_id, linked_task_ids, tool_calls_log, attachments, status, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            reply_to_id, linked_task_ids, tool_calls_log, attachments, status, created_at, updated_at, topic_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             msg.id,
             msg.group_id,
@@ -343,6 +347,7 @@ pub fn insert_chat_message(conn: &Connection, msg: &ChatMessage) -> Result<(), S
             msg.status,
             msg.created_at,
             msg.updated_at,
+            msg.topic_id,
         ],
     )
     .map_err(|e| format!("保存群聊消息失败: {e}"))?;
@@ -537,19 +542,28 @@ pub fn list_chat_messages(
     group_id: &str,
     limit: i64,
 ) -> Result<Vec<ChatMessage>, String> {
+    list_topic_messages(conn, group_id, None, limit)
+}
+
+pub fn list_topic_messages(
+    conn: &Connection,
+    group_id: &str,
+    topic_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ChatMessage>, String> {
     let limit = limit.clamp(1, 500);
     let sql = format!(
         "SELECT {MESSAGE_COLUMNS} FROM (
             SELECT *, rowid AS _rid
             FROM chat_messages
-            WHERE group_id = ?1
+            WHERE group_id = ?1 AND topic_id IS ?3
             ORDER BY created_at DESC, rowid DESC
             LIMIT ?2
         ) ORDER BY created_at ASC, _rid ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![group_id, limit], message_from_row)
+        .query_map(params![group_id, limit, topic_id], message_from_row)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取群聊消息列表失败: {e}"))
@@ -616,6 +630,7 @@ mod tests {
 
         let now = now_string();
         let msg = ChatMessage {
+            topic_id: None,
             id: "msg-1".to_string(),
             group_id: group.id.clone(),
             sender_type: "user".to_string(),
@@ -688,6 +703,7 @@ mod tests {
         .unwrap();
         let now = now_string();
         let user_msg = ChatMessage {
+            topic_id: None,
             id: "user-msg".to_string(),
             group_id: group.id.clone(),
             sender_type: "user".to_string(),
@@ -704,6 +720,7 @@ mod tests {
         };
         insert_chat_message(&conn, &user_msg).unwrap();
         let reply = ChatMessage {
+            topic_id: None,
             id: "reply-msg".to_string(),
             group_id: group.id.clone(),
             sender_type: "employee".to_string(),

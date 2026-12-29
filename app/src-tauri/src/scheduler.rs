@@ -501,7 +501,14 @@ pub fn start_scheduler(
                                             if !trigger.context_doc_ids.is_empty() {
                                                 t.context_doc_ids = trigger.context_doc_ids.clone();
                                             }
-                                            if db::insert_task(&conn, t).is_ok() {
+                                            if crate::projects::bind_source(
+                                                &conn,
+                                                t,
+                                                Some(format!("trigger:{}", trigger.id)),
+                                            )
+                                            .is_ok()
+                                                && db::insert_task(&conn, t).is_ok()
+                                            {
                                                 ok_cnt += 1;
                                             }
                                         }
@@ -538,7 +545,15 @@ pub fn start_scheduler(
                                 task.max_retries = trigger.max_retries;
                                 task.priority = trigger.priority;
                                 task.tags = trigger.tags.clone();
-                                usize::from(db::insert_task(&conn, &task).is_ok())
+                                usize::from(
+                                    crate::projects::insert_event(
+                                        &conn,
+                                        &mut task,
+                                        Some(format!("trigger:{}", trigger.id)),
+                                        trigger.next_run_at.as_deref(),
+                                    )
+                                    .is_ok(),
+                                )
                             };
                             if inserted_count > 0 {
                                 fired += inserted_count;
@@ -1115,6 +1130,7 @@ mod tests {
         let goal = db::insert_goal(
             &conn,
             &db::GoalInput {
+                project_id: None,
                 title: "里程碑自动验收测试".to_string(),
                 description: String::new(),
                 success_criteria: String::new(),
@@ -1305,6 +1321,7 @@ mod tests {
         let goal = db::insert_goal(
             &conn,
             &db::GoalInput {
+                project_id: None,
                 title: "语义验收门禁测试".to_string(),
                 description: String::new(),
                 success_criteria: "所有产物经过独立审核".to_string(),
@@ -1401,6 +1418,7 @@ mod tests {
         let goal = db::insert_goal(
             &conn,
             &db::GoalInput {
+                project_id: None,
                 title: "停滞检测测试".to_string(),
                 description: String::new(),
                 success_criteria: String::new(),

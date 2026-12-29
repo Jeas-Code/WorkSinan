@@ -1,8 +1,11 @@
-import { useEffect } from "react";
+import { useId, useLayoutEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "../lib/utils";
+
+const modalStack: HTMLElement[] = [];
+const focusTargets = 'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]';
 
 export function Modal({
   open,
@@ -21,14 +24,47 @@ export function Modal({
   footer?: ReactNode;
   width?: string;
 }) {
-  useEffect(() => {
-    if (!open) return;
+  const titleId = useId();
+  const container = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useLayoutEffect(() => {
+    const dialog = container.current;
+    if (!open || !dialog) return;
+    const previous = document.activeElement;
+    modalStack.push(dialog);
+    const controls = () => [...dialog.querySelectorAll<HTMLElement>(focusTargets)]
+      .filter(item => item.tabIndex >= 0 && item.getClientRects().length);
+    if (!dialog.contains(previous)) {
+      const first = controls().find(item => item.matches("input,textarea,select,[data-autofocus]"));
+      (first ?? dialog).focus({ preventScroll: true });
+    }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (modalStack[modalStack.length - 1] !== dialog || event.isComposing) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close.current();
+      } else if (event.key === "Tab") {
+        const items = controls();
+        const i = items.findIndex(el => el === document.activeElement);
+        if (i < 0 || (event.shiftKey ? i === 0 : i === items.length - 1)) {
+          event.preventDefault();
+          (items[event.shiftKey ? items.length - 1 : 0] ?? dialog).focus();
+        }
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      const index = modalStack.indexOf(dialog);
+      const wasTop = index === modalStack.length - 1;
+      if (index >= 0) modalStack.splice(index, 1);
+      if (wasTop && previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
   return createPortal(
@@ -38,6 +74,11 @@ export function Modal({
         onClick={onClose}
       />
       <div
+        ref={container}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
         className={cn(
           "ws-glass-card relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden rounded-xl border border-white/50 bg-white/95 shadow-2xl ring-1 ring-slate-200/70 backdrop-blur-2xl",
           width,
@@ -45,7 +86,7 @@ export function Modal({
       >
         <div className="flex items-start justify-between border-b border-slate-100/80 px-6 py-5">
           <div>
-            <h3 className="text-base font-semibold text-slate-900">{title}</h3>
+            <h3 id={titleId} className="text-base font-semibold text-slate-900">{title}</h3>
             {description ? (
               <p className="mt-1 text-xs text-slate-500">{description}</p>
             ) : null}
@@ -58,7 +99,7 @@ export function Modal({
             <X size={18} />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
         {footer ? (
           <div className="flex items-center justify-end gap-2 border-t border-slate-100/80 bg-slate-50/60 px-6 py-4">
             {footer}

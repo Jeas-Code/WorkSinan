@@ -144,17 +144,6 @@ pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
         // 桌面工具的执行过程不可观测，派发时只给「已交付、等待接手」的低位进度；
         // 后续由产物监听兜底推进，或由桌面 AI 通过 MCP report_progress 上报真实阶段。
         let _ = db::set_task_status(&conn, &task.id, "running", Some(DESKTOP_PROGRESS_QUEUED));
-        // 桌面工具无法采集用量，标记为“不适用”，不再计入“未取到用量”告警
-        let _ = db::add_quota_log(
-            &conn,
-            tool_key,
-            Some(&task.id),
-            0,
-            0,
-            0.0,
-            1,
-            "not_applicable",
-        );
         if let Ok(run_id) = db::insert_run(
             &conn,
             &task.id,
@@ -165,6 +154,18 @@ pub(crate) fn launch_desktop(ctx: DesktopLaunchCtx<'_>) -> Result<(), String> {
             let _ = db::set_run_pid(&conn, run_id, pid);
             desktop_run_id = Some(run_id);
         }
+        // 桌面工具无法采集用量，标记为“不适用”，不再计入“未取到用量”告警
+        let _ = db::add_run_quota_log(
+            &conn,
+            desktop_run_id,
+            tool_key,
+            Some(&task.id),
+            0,
+            0,
+            0.0,
+            1,
+            "not_applicable",
+        );
     }
 
     // 桌面工具同样要占住 running 位：否则并发上限统计不到它，

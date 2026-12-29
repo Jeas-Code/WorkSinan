@@ -18,9 +18,34 @@ pub fn add_quota_log(
     request_count: i64,
     usage_source: &str,
 ) -> Result<(), String> {
+    add_run_quota_log(
+        conn,
+        None,
+        tool_key,
+        task_id,
+        input_tokens,
+        output_tokens,
+        estimated_cost_usd,
+        request_count,
+        usage_source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_run_quota_log(
+    conn: &Connection,
+    run_id: Option<i64>,
+    tool_key: &str,
+    task_id: Option<&str>,
+    input_tokens: i64,
+    output_tokens: i64,
+    estimated_cost_usd: f64,
+    request_count: i64,
+    usage_source: &str,
+) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO quota_logs (tool_key, task_id, input_tokens, output_tokens, estimated_cost_usd, request_count, usage_source, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO quota_logs (tool_key, task_id, input_tokens, output_tokens, estimated_cost_usd, request_count, usage_source, recorded_at, run_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             tool_key,
             task_id,
@@ -29,7 +54,8 @@ pub fn add_quota_log(
             estimated_cost_usd,
             request_count,
             usage_source,
-            now_string()
+            now_string(),
+            run_id
         ],
     )
     .map_err(|e| format!("写入额度流水失败: {e}"))?;

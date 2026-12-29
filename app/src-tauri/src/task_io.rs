@@ -126,6 +126,8 @@ struct PortableTask {
     priority: i64,
     #[serde(default, alias = "depends_on")]
     depends_on: Vec<String>,
+    #[serde(default)]
+    weak_depends_on: Vec<String>,
     #[serde(default, alias = "verify_cmd")]
     verify_cmd: Option<String>,
     #[serde(default, alias = "auto_approve")]
@@ -155,6 +157,7 @@ impl From<&Task> for PortableTask {
             work_dir: task.work_dir.clone(),
             priority: task.priority,
             depends_on: task.depends_on.clone(),
+            weak_depends_on: task.weak_depends_on.clone(),
             verify_cmd: task.verify_cmd.clone(),
             auto_approve: task.auto_approve,
             max_retries: task.max_retries,
@@ -412,10 +415,12 @@ pub fn import_tasks_from_file(
         doc_ids.dedup();
 
         let mut task = Task::new(title, description, assigned_tool, rec.auto_run, doc_ids);
+        crate::projects::bind_source(conn, &mut task, None)?;
         task.tags = tags;
         task.work_dir = work_dir;
         task.priority = rec.priority.clamp(0, 2);
         task.depends_on = rec.depends_on.clone();
+        task.weak_depends_on = rec.weak_depends_on.clone();
         task.verify_cmd = rec
             .verify_cmd
             .as_deref()
@@ -456,6 +461,13 @@ pub fn import_tasks_from_file(
                 .map(|dep| id_remap.get(dep).cloned().unwrap_or_else(|| dep.clone()))
                 .collect();
             task.depends_on = db::normalize_depends_on(&mapped, Some(&task.id));
+            for dep in &mut task.weak_depends_on {
+                if let Some(next) = id_remap.get(dep) {
+                    dep.clone_from(next);
+                }
+            }
+            task.weak_depends_on
+                .retain(|dep| task.depends_on.contains(dep));
         }
     }
 
@@ -466,6 +478,11 @@ pub fn import_tasks_from_file(
         let tx_res = (|| -> Result<(), String> {
             for task in &staged {
                 db::insert_task(conn, task)?;
+            }
+            for task in &staged {
+                if db::detect_dependency_cycle(conn, &task.id, &task.depends_on)?.is_some() {
+                    return Err("导入包含循环依赖".into());
+                }
             }
             Ok(())
         })();
@@ -788,6 +805,7 @@ fn parse_csv_tasks(text: &str) -> Result<Vec<PortableTask>, String> {
             work_dir,
             priority: parse_priority_str(&cell(row, col_priority)),
             depends_on: Vec::new(),
+            weak_depends_on: Vec::new(),
             verify_cmd,
             auto_approve: parse_bool_str(&cell(row, col_autoapprove)),
             max_retries,
@@ -834,6 +852,7 @@ fn parse_markdown_tasks(text: &str) -> Vec<PortableTask> {
                     work_dir: None,
                     priority: 0,
                     depends_on: Vec::new(),
+                    weak_depends_on: Vec::new(),
                     verify_cmd: None,
                     auto_approve: false,
                     max_retries: 0,

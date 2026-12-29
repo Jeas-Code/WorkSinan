@@ -43,9 +43,15 @@ pub fn list_conflict_tickets(
     state: State<'_, AppState>,
     status: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
 ) -> Result<Vec<ConflictTicket>, String> {
     let conn = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-    db::list_conflict_tickets(&conn, status.as_deref(), limit.unwrap_or(100))
+    match offset {
+        None => db::list_conflict_tickets(&conn, status.as_deref(), limit.unwrap_or(100)),
+        Some(start) => {
+            db::conflict_page(&conn, None, status.as_deref(), limit.unwrap_or(100), start)
+        }
+    }
 }
 
 #[tauri::command]

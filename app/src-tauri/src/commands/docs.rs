@@ -141,24 +141,26 @@ pub async fn rename_document(
     let root = task_root(&state)?;
     let db = state.db.clone();
     let doc = tokio::task::spawn_blocking(move || {
-        // 重命名会走「新建文件 + 重新索引」，文档 ID 会变化；先记下旧 ID，
-        // 索引完成后把任务里的引用替换成新 ID，避免知识库 / 会议纪要上下文丢失。
-        let old_id = {
-            let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
-            db::get_document_by_rel(&conn, &rel_path)?.map(|doc| doc.id)
-        };
-        let new_rel = workspace::rename_document(&root, &rel_path, &title)?;
+        // 保留文档 ID，使项目归属、版本授权及会议来源不会因文件改名而失联。
         let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let new_rel = workspace::rename_document(&root, &rel_path, &title)?;
         if new_rel != rel_path {
-            db::delete_document_by_rel(&conn, &rel_path)?;
+            conn.execute(
+                "UPDATE documents SET rel_path=?1 WHERE rel_path=?2",
+                rusqlite::params![new_rel, rel_path],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE archive_receipts SET rel_path=?1 WHERE rel_path=?2",
+                rusqlite::params![new_rel, rel_path],
+            )
+            .map_err(|e| e.to_string())?;
         }
         workspace::sync_specific_documents(&conn, &root, std::slice::from_ref(&new_rel))?;
         let doc = db::get_document_by_rel(&conn, &new_rel)
             .or_else(|_| db::get_document_by_rel(&conn, &rel_path))?
             .ok_or_else(|| "重命名后文档索引更新失败".to_string())?;
-        if let Some(old_id) = old_id {
-            db::replace_context_doc_id(&conn, &old_id, &doc.id)?;
-        }
+
         Ok::<Document, String>(doc)
     })
     .await

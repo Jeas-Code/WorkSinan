@@ -111,7 +111,10 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Ok(root) => root,
                 Err(e) => return tool_error(e),
             };
-            match workspace::read_document(&root, rel_path) {
+            let read=||{let conn=state.db.lock().map_err(|_|"数据库不可用".to_string())?;
+ let d=db::get_document_by_rel(&conn,rel_path)?.ok_or("文档不可用")?;
+ crate::knowledge::scoped(&conn,&root,&d.id,None)};
+ match read() {
                 Ok(content) => tool_text(content),
                 Err(e) => tool_error(e),
             }
@@ -400,6 +403,20 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Err(e) => tool_error(e),
             }
         }
+        "distill_sop_draft" => {
+            let root = match workspace_root(state) {
+                Ok(root) => root,
+                Err(e) => return tool_error(e),
+            };
+            match distill_sop_draft_impl(state, &root, arguments).await {
+                Ok(value) => tool_text(value.to_string()),
+                Err(e) => tool_error(e),
+            }
+        }
+        "propose_playbook_sop" => match propose_playbook_sop_impl(state, arguments) {
+            Ok(value) => tool_text(value.to_string()),
+            Err(e) => tool_error(e),
+        },
         other if super::client::parse_external_tool_name(other).is_some() => {
             super::client::global_external_registry()
                 .call_qualified_tool(other, arguments)
@@ -452,8 +469,7 @@ async fn search_workspace_docs_impl(
         .unwrap_or(10)
         .clamp(1, 30) as usize;
 
-    let root = workspace_root(state)?;
-    let query_embedding = crate::advisor::try_embed_query(&root, query).await;
+    let query_embedding:Option<(String,Vec<f32>)>=None;
     let used_hybrid = query_embedding.is_some();
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -472,14 +488,15 @@ async fn search_workspace_docs_impl(
     let items: Vec<Value> = hits
         .into_iter()
         .map(|hit| {
+            let safe=crate::knowledge::view(&conn,&hit.id).map(|v|v.context().chars().take(220).collect::<String>()).unwrap_or_default();
             json!({
                 "relPath": hit.rel_path,
                 "docType": hit.doc_type,
                 "title": hit.title,
                 "tags": hit.tags,
-                "summary": hit.summary,
+                "summary": safe,
                 "updatedAt": hit.updated_at,
-                "snippet": hit.snippet
+                "snippet": safe
             })
         })
         .collect();
@@ -1040,7 +1057,6 @@ fn write_workspace_doc_impl(
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
     let _ = workspace::sync_documents(&conn, root)?;
     drop(conn);
-    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root.to_path_buf());
 
     state
         .sink
@@ -1467,7 +1483,6 @@ fn import_workspace_docs_impl(
     };
 
     if !result.imported.is_empty() {
-        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root.to_path_buf());
         let label = if doc_type == "meeting" {
             "会议中心"
         } else {
@@ -1543,7 +1558,9 @@ fn list_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Result
 
     let docs = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        db::list_documents(&conn, doc_type)?
+        let mut docs=db::list_documents(&conn,doc_type)?;
+ for d in &mut docs{d.summary=crate::knowledge::view(&conn,&d.id)?.context().chars().take(180).collect();}
+ docs
     };
 
     let filtered: Vec<_> = docs
@@ -2279,6 +2296,7 @@ fn submit_fact_candidate_impl(
     let res = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let source_doc_id = db::get_document_by_rel(&conn, source_rel_path)?.map(|doc| doc.id);
+        let auto_promote_if_new=auto_promote_if_new && !crate::knowledge::critical(&format!("{subject_key} {predicate} {fact_value} {source_quote}")) && source_quote.contains(fact_value) && source_doc_id.as_ref().is_some_and(|id|crate::knowledge::view(&conn,id).is_ok_and(|v|db::verify_source_quote(&v.usable(),source_quote)));
         db::submit_fact_candidate_for_goal(
             &conn,
             subject_key,
@@ -2396,14 +2414,11 @@ fn resolve_conflict_ticket_impl(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let resolved_by = arguments
-        .get("resolved_by")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("human");
+    let resolved_by="external";
     let (ticket, canonical_fact) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        let (old,new,sev):(String,String,String)=conn.query_row("SELECT existing_value,candidate_value,severity FROM conflict_tickets WHERE id=?",[ticket_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
+        if sev=="high"||crate::knowledge::critical(&format!("{old} {new}")) {return Err("关键事实请在桌面审核收件箱由用户确认".into())}
         db::resolve_conflict_ticket(&conn, ticket_id, decision, resolution_note, resolved_by)?
     };
     state.sink.notify(
@@ -2933,6 +2948,130 @@ fn compile_goal_report_impl(
     let dto =
         crate::commands::goals::compile_goal_final_report_inner(&conn, workspace_root, goal_id)?;
     serde_json::to_value(dto).map_err(|e| format!("序列化交付报告失败: {e}"))
+}
+
+async fn distill_sop_draft_impl(
+    state: &Arc<McpShared>,
+    workspace_root: &Path,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let source_kind = arguments
+        .get("source_kind")
+        .or_else(|| arguments.get("sourceKind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let source = match source_kind {
+        "task" => {
+            let task_id = arguments
+                .get("task_id")
+                .or_else(|| arguments.get("taskId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if task_id.is_empty() {
+                return Err("source_kind=task 时必须提供 task_id".to_string());
+            }
+            crate::sop_distill::DistillSource::Task { task_id }
+        }
+        "pipeline_batch" => {
+            let task_ids: Vec<String> = arguments
+                .get("task_ids")
+                .or_else(|| arguments.get("taskIds"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let root_task_id = arguments
+                .get("root_task_id")
+                .or_else(|| arguments.get("rootTaskId"))
+                .or_else(|| arguments.get("batch_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            crate::sop_distill::DistillSource::PipelineBatch {
+                task_ids,
+                root_task_id,
+            }
+        }
+        "chat_group" => {
+            let group_id = arguments
+                .get("group_id")
+                .or_else(|| arguments.get("groupId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if group_id.is_empty() {
+                return Err("source_kind=chat_group 时必须提供 group_id".to_string());
+            }
+            let limit_messages = arguments
+                .get("limit_messages")
+                .or_else(|| arguments.get("limitMessages"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            crate::sop_distill::DistillSource::ChatGroup {
+                group_id,
+                limit_messages,
+            }
+        }
+        _ => {
+            return Err(
+                "source_kind 仅支持 task / pipeline_batch / chat_group".to_string(),
+            )
+        }
+    };
+    let req = crate::sop_distill::SopDistillRequest {
+        source,
+        hint_name: arguments
+            .get("hint_name")
+            .or_else(|| arguments.get("hintName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        include_anti_patterns: arguments
+            .get("include_anti_patterns")
+            .or_else(|| arguments.get("includeAntiPatterns"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        include_verify_cmd: arguments
+            .get("include_verify_cmd")
+            .or_else(|| arguments.get("includeVerifyCmd"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    let evidence = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        crate::sop_distill::collect_source_evidence(&conn, workspace_root, &req.source)?
+    };
+    let draft = crate::sop_distill::distill_from_evidence(workspace_root, &req, &evidence).await?;
+    serde_json::to_value(draft).map_err(|e| format!("序列化 SOP 草案失败: {e}"))
+}
+
+fn propose_playbook_sop_impl(state: &Arc<McpShared>, arguments: &Value) -> Result<Value, String> {
+    let req: crate::sop_distill::ProposeSopRequest = serde_json::from_value(arguments.clone())
+        .map_err(|e| format!("propose_playbook_sop 参数格式错误: {e}"))?;
+    let sop_name = req.draft.name.clone();
+    let res = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        crate::sop_distill::propose_playbook_sop(&conn, req)?
+    };
+    if res.accepted {
+        state.sink.notify(
+            "收到新的 SOP 沉淀提案",
+            &format!("「{sop_name}」已进入参谋收件箱，等待确认采纳"),
+        );
+    }
+    serde_json::to_value(res).map_err(|e| format!("序列化 SOP 提案结果失败: {e}"))
 }
 
 #[cfg(test)]
@@ -4239,8 +4378,8 @@ mod tests {
         assert_eq!(unverified["outcome"], "unverified_pending");
         assert_eq!(unverified["quoteVerified"], false);
 
-        // 2. 真实引用 -> 自动晋升 L1 v1
-        let promoted = submit_fact_candidate_impl(
+        // 2. 真实引用但含金额数字关键事实 -> v39 护栏要求人工审批，先落 pending_verified，再经审批晋升 L1 v1
+        let pending = submit_fact_candidate_impl(
             &state,
             root,
             &json!({
@@ -4251,9 +4390,33 @@ mod tests {
                 "source_quote": "尾差容忍阈值为 0.01 元"
             }),
         )
-        .expect("核验通过的新事实应晋升");
-        assert_eq!(promoted["outcome"], "promoted_new");
-        assert_eq!(promoted["canonicalFact"]["version"], 1);
+        .expect("核验通过的关键事实应进入待审批 L2 候选");
+        assert_eq!(pending["outcome"], "pending_verified");
+        assert_eq!(pending["quoteVerified"], true);
+        let candidate_id = pending["candidate"]["id"].as_str().unwrap().to_string();
+        {
+            let conn = state.db.lock().unwrap();
+            let doc = db::get_document_by_rel(&conn, "meetings/2026-12-20.md")
+                .unwrap()
+                .expect("会议纪要应已入库");
+            let version = crate::knowledge::current(&conn, &doc.id).unwrap();
+            crate::knowledge::run(
+                &conn,
+                root,
+                "candidate",
+                &json!({
+                    "doc": doc.id,
+                    "version": version,
+                    "candidate": candidate_id,
+                    "note": "财务确认尾差阈值"
+                }),
+            )
+            .expect("人工审批关键候选事实应晋升为 L1 v1");
+        }
+        let promoted_facts =
+            list_canonical_facts_impl(&state, &json!({ "query": "tolerance" })).unwrap();
+        assert_eq!(promoted_facts["total"], 1);
+        assert_eq!(promoted_facts["facts"][0]["version"], 1);
 
         // 3. 新会议出现异值且引用命中 -> 创建冲突工单
         let conflict = submit_fact_candidate_impl(
@@ -4278,15 +4441,29 @@ mod tests {
         let listed = list_conflict_tickets_impl(&state, &json!({ "status": "open" })).unwrap();
         assert_eq!(listed["openCount"], 1);
 
-        // 4. 人工裁决 accept_new -> L1 升至 v2
-        let resolved = resolve_conflict_ticket_impl(
+        // 4. 高严重度/金额关键冲突工单禁止 MCP 直接裁决，需桌面用户确认后 L1 升至 v2
+        let mcp_blocked = resolve_conflict_ticket_impl(
             &state,
             &json!({ "ticket_id": ticket_id, "decision": "accept_new", "resolution_note": "财务确认" }),
         )
-        .unwrap();
-        assert_eq!(resolved["ticket"]["status"], "accepted_new");
-        assert_eq!(resolved["canonicalFact"]["version"], 2);
-        assert_eq!(resolved["canonicalFact"]["factValue"], "0.05 元");
+        .expect_err("高严重度/关键事实冲突工单应禁止 MCP 直接裁决");
+        assert!(mcp_blocked.contains("桌面审核收件箱"));
+
+        let (ticket, canonical_fact) = {
+            let conn = state.db.lock().unwrap();
+            db::resolve_conflict_ticket(
+                &conn,
+                &ticket_id,
+                "accept_new",
+                Some("财务确认"),
+                "desktop_user",
+            )
+            .unwrap()
+        };
+        assert_eq!(ticket.status, "accepted_new");
+        let canonical = canonical_fact.expect("accept_new 应返回更新后的 L1 事实");
+        assert_eq!(canonical.version, 2);
+        assert_eq!(canonical.fact_value, "0.05 元");
 
         let facts = list_canonical_facts_impl(&state, &json!({ "query": "tolerance" })).unwrap();
         assert_eq!(facts["total"], 1);
@@ -4377,5 +4554,62 @@ mod tests {
         assert_eq!(board["taskSummary"]["total"], 1);
         assert_eq!(board["taskSummary"]["todo"], 1);
         assert_eq!(board["tasks"][0]["milestoneId"], m1_id);
+    }
+
+    #[tokio::test]
+    async fn sop_distill_and_propose_mcp_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        config::ensure_layout(root).expect("创建工作区");
+        let state = test_state(root);
+        let archivist_id = {
+            let conn = state.db.lock().unwrap();
+            let emps = db::seed_default_employees(&conn, true).unwrap();
+            emps.into_iter().find(|e| e.handle == "资料官").unwrap().id
+        };
+        let task_id = seed_task(&state, "财务月度对账与尾差修复");
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_task_status(&conn, &task_id, "done", Some(100)).unwrap();
+            db::set_task_review_note(&conn, &task_id, "首轮漏掉跨月税率边界").unwrap();
+        }
+
+        // 1. 通过 MCP distill_sop_draft 提炼草案（离线自动走启发式兜底）
+        let draft = distill_sop_draft_impl(
+            &state,
+            root,
+            &json!({
+                "source_kind": "task",
+                "task_id": task_id,
+                "hint_name": "月度对账标准 SOP"
+            }),
+        )
+        .await
+        .expect("distill_sop_draft 应成功");
+        assert_eq!(draft["name"], "月度对账标准 SOP");
+        assert_eq!(draft["sourceKind"], "task");
+        assert!(!draft["steps"].as_array().unwrap().is_empty());
+
+        // 2. 通过 MCP propose_playbook_sop 提交受控提案
+        let proposed = propose_playbook_sop_impl(
+            &state,
+            &json!({
+                "draft": draft,
+                "rationale": "连续三个月重复执行，建议沉淀为可复用 SOP",
+                "proposer_employee_id": archivist_id
+            }),
+        )
+        .expect("propose_playbook_sop 应成功");
+        assert_eq!(proposed["accepted"], true);
+        assert_eq!(proposed["deduplicated"], false);
+        assert!(proposed["insightId"].as_str().is_some());
+
+        // 3. 验证提案落入 proactive_insights，而 custom_playbooks 在人工采纳前保持为空
+        let conn = state.db.lock().unwrap();
+        assert!(db::list_custom_playbooks(&conn).unwrap().is_empty());
+        let insights = db::list_insights(&conn, Some("new"), 20).unwrap();
+        assert_eq!(insights.len(), 1);
+        assert_eq!(insights[0].kind, "playbook_sop_proposal");
+        assert_eq!(insights[0].action_type, "create_playbook");
     }
 }

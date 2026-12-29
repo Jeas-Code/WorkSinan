@@ -160,7 +160,7 @@ pub(crate) fn validate_url_syntax_and_policy(
 }
 
 /// 解析目标主机 DNS 并校验全部解析 IP 均为公网地址（返回已校验地址供 reqwest 固定解析，防 DNS Rebinding）
-async fn resolve_and_verify_public_dns(url: &Url) -> Result<(String, Vec<SocketAddr>), String> {
+pub(crate) async fn resolve_and_verify_public_dns(url: &Url) -> Result<(String, Vec<SocketAddr>), String> {
     let Some(host) = url.host_str() else {
         return Err("URL 缺少主机名".to_string());
     };

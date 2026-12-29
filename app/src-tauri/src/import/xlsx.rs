@@ -1,6 +1,6 @@
 use super::zip::{read_zip_entries, read_zip_entry_prefix, unescape_xml, ZipEntry};
 
-const MAX_XLSX_SHEETS: usize = 20;
+const MAX_XLSX_SHEETS: usize = 64;
 const MAX_SHARED_STRINGS_XML_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SHEET_XML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_XLSX_OUTPUT_BYTES: usize = 450_000;
@@ -30,7 +30,7 @@ fn column_index(reference: &str) -> usize {
     let mut index = 0usize;
     for ch in reference.chars() {
         if ch.is_ascii_alphabetic() {
-            index = index * 26 + (ch.to_ascii_uppercase() as usize - 'A' as usize + 1);
+            index = index.saturating_mul(26).saturating_add(ch.to_ascii_uppercase() as usize - 'A' as usize + 1);
         } else {
             break;
         }
@@ -38,7 +38,7 @@ fn column_index(reference: &str) -> usize {
     index.saturating_sub(1)
 }
 
-fn sheet_rows(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
+fn sheet_rows(xml: &str, shared: &[String], gaps:&mut Vec<String>) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for row_xml in xml.split("<row").skip(1) {
         // 先看行标签本身：<row .../> 是空行，不能把后面行当成自己的内容
@@ -52,6 +52,7 @@ fn sheet_rows(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
             continue;
         };
         let body = &row_xml[row_open_end + 1..row_end];
+        let number=row_xml[..row_open_end].split_once("r=\"").and_then(|(_,n)|n.split('"').next()).and_then(|n|n.parse::<usize>().ok());
         let mut row: Vec<String> = Vec::new();
         for cell in body.split("<c ").skip(1) {
             let Some(open_end) = cell.find('>') else {
@@ -106,18 +107,28 @@ fn sheet_rows(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
                     unescape_xml(raw)
                 }
             };
+            let mut value=value;
+            if let Some((_,f))=inner.split_once("<f").filter(|(_,f)|f.starts_with(['>', ' ', '/'])) {
+              let formula=f.split_once('>').and_then(|(_,v)|v.split_once("</f>")).map(|(expr,_)|unescape_xml(expr)).unwrap_or_default();
+              if formula.is_empty() || value.is_empty() || formula.contains(['!', '[']) {
+                 gaps.push(format!("{reference} 公式或缓存值缺失或跨表"));
+              }
+              value.push_str(&format!(" 〔公式 {reference}={formula}〕"));
+            }
             let column = column_index(reference);
-            if column >= 30 {
+            if column >= 256 { gaps.push(format!("超出列范围 {reference}"));
                 continue;
             }
             while row.len() < column {
                 row.push(String::new());
             }
+            if column<row.len(){gaps.push(format!("异常列顺序 {reference}"));continue;}
             row.push(value);
         }
         if row.iter().any(|cell| !cell.trim().is_empty()) {
+            row.insert(0,number.map(|n|n.to_string()).unwrap_or_else(||"?".into()));
             rows.push(row);
-            if rows.len() >= 400 {
+            if rows.len() >= 4096 { gaps.push("达到 4096 行上限".into());
                 break;
             }
         }
@@ -129,7 +140,7 @@ fn rows_to_markdown(rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return String::new();
     }
-    let cols = rows.iter().map(|row| row.len()).max().unwrap_or(0).min(24);
+    let cols = rows.iter().map(|row| row.len()).max().unwrap_or(0).min(257);
     if cols == 0 {
         return String::new();
     }
@@ -209,21 +220,24 @@ pub(super) fn xlsx_to_markdown(bytes: &[u8]) -> Result<String, String> {
         .unwrap_or_default();
 
     let total_sheets = sheets.len();
-    let mut truncated_notice = total_sheets > MAX_XLSX_SHEETS;
+    let mut truncated_notice = total_sheets > MAX_XLSX_SHEETS || entries.iter().any(|e|e.name=="xl/sharedStrings.xml" && e.uncompressed_size>MAX_SHARED_STRINGS_XML_BYTES);
     let mut out = String::new();
     for (index, entry) in sheets.iter().take(MAX_XLSX_SHEETS).enumerate() {
         let xml = read_zip_entry_prefix(bytes, entry, MAX_SHEET_XML_BYTES)?;
-        let rows = sheet_rows(&String::from_utf8_lossy(&xml), &shared);
+        let mut gaps=Vec::new();
+        if entry.uncompressed_size>MAX_SHEET_XML_BYTES{gaps.push("工作表 XML 未读取完整".into());}
+        let rows = sheet_rows(&String::from_utf8_lossy(&xml), &shared,&mut gaps);
+        if !gaps.is_empty(){out.push_str(&format!("> 未完整读取 {}：{}\n",entry.name,gaps.iter().take(6).cloned().collect::<Vec<_>>().join("、")));}
         let table = rows_to_markdown(&rows);
         if table.trim().is_empty() {
             continue;
         }
-        if total_sheets > 1 {
+        {
             let name = names
                 .get(index)
                 .cloned()
                 .unwrap_or_else(|| format!("工作表 {}", index + 1));
-            out.push_str(&format!("## {name}\n\n"));
+            out.push_str(&format!("## {name}（首列为原行号，后续从 A 列起）\n\n"));
         }
         out.push_str(&table);
         out.push('\n');

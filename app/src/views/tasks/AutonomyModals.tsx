@@ -36,15 +36,19 @@ import type {
   Bootstrap,
   DailyDigest,
   DigitalEmployee,
+  PlaybookInputVar,
   PlaybookItem,
   PlaybookStep,
   ProactiveInsight,
+  SopDistillDraft,
   TaskItem,
   ToastTone,
 } from "../../lib/types";
 import { cn, errText } from "../../lib/utils";
 import {
   normalizePlaybookDraftSteps,
+  normalizePlaybookInputVars,
+  parsePlaybookLines,
   reorderPlaybookSteps,
 } from "./autonomyHelpers";
 import type { DraftPlaybookStep } from "./autonomyHelpers";
@@ -63,8 +67,17 @@ const INSIGHT_KIND_LABELS: Record<string, string> = {
   task_optimize: "任务优化",
   tool_routing: "工具路由",
   playbook_suggest: "流程沉淀",
+  playbook_sop_proposal: "SOP 提案",
   knowledge_conflict: "知识治理",
   work_rhythm: "节奏复盘",
+};
+
+const SOURCE_KIND_LABELS: Record<string, string> = {
+  task: "单任务提炼",
+  pipeline_batch: "流水线提炼",
+  chat_group: "群聊提炼",
+  mcp_proposal: "员工提案",
+  manual: "手动编排",
 };
 
 const INSIGHT_ACTION_LABELS: Record<string, string> = {
@@ -566,6 +579,8 @@ function emptyDraftStep(index: number): DraftPlaybookStep {
     verifyCmd: "",
     assignedTool: "",
     employeeId: "",
+    checklistText: "",
+    antiPatternsText: "",
   };
 }
 
@@ -579,6 +594,8 @@ function toDraftSteps(steps: PlaybookStep[]): DraftPlaybookStep[] {
     verifyCmd: s.verifyCmd ?? "",
     assignedTool: s.assignedTool ?? "",
     employeeId: s.employeeId ?? "",
+    checklistText: (s.checklist ?? []).join("\n"),
+    antiPatternsText: (s.antiPatterns ?? []).join("\n"),
   }));
 }
 
@@ -588,14 +605,18 @@ export function PlaybookModal({
   bootstrap,
   notify,
   onCreated,
+  initialDraft,
 }: {
   open: boolean;
   onClose: () => void;
-  bootstrap: Bootstrap;
+  bootstrap?: Bootstrap;
   notify: (message: string, tone?: ToastTone) => void;
   onCreated: () => void;
+  initialDraft?: SopDistillDraft | null;
 }) {
   const confirm = useConfirm();
+  const [fallbackBootstrap, setFallbackBootstrap] = useState<Bootstrap | null>(null);
+  const effectiveBootstrap = bootstrap ?? fallbackBootstrap;
   const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
@@ -603,22 +624,35 @@ export function PlaybookModal({
   const [employees, setEmployees] = useState<DigitalEmployee[]>([]);
   const [selectedId, setSelectedId] = useState("code_fix_pipeline");
   const [topic, setTopic] = useState("");
+  const [varValues, setVarValues] = useState<Record<string, string>>({});
   const [workDir, setWorkDir] = useState("");
   const [tool, setTool] = useState("");
   const [verifyCmd, setVerifyCmd] = useState("");
   const [autoRun, setAutoRun] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
-  // 编排模式：新建 / 编辑 / 复制自定义流水线
+  // 编排模式：新建 / 编辑 / 复制 / SOP 提炼保存
   const [mode, setMode] = useState<"run" | "edit">("run");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftDesc, setDraftDesc] = useState("");
   const [draftTagsText, setDraftTagsText] = useState("");
+  const [draftInputVars, setDraftInputVars] = useState<PlaybookInputVar[]>([]);
+  const [draftChecklistText, setDraftChecklistText] = useState("");
+  const [draftAntiPatternsText, setDraftAntiPatternsText] = useState("");
+  const [draftSourceKind, setDraftSourceKind] = useState<string | null>(null);
+  const [draftSourceRefs, setDraftSourceRefs] = useState<string[]>([]);
+  const [distillMeta, setDistillMeta] = useState<{
+    mode: string;
+    evidenceSummary: string;
+    tokensUsed: number;
+  } | null>(null);
   const [draftSteps, setDraftSteps] = useState<DraftPlaybookStep[]>([]);
   const [savingDraft, setSavingDraft] = useState(false);
 
-  const cliTools = bootstrap.tools.filter((t) => t.mode === "cli");
+  const cliTools = (effectiveBootstrap?.tools ?? []).filter((t) => t.mode === "cli");
+  const selectedPlaybook = playbooks.find((p) => p.id === selectedId) ?? null;
+  const extraInputVars = (selectedPlaybook?.inputVars ?? []).filter((v) => v.key !== "topic");
 
   const loadPlaybooks = useCallback(async (preferId?: string) => {
     try {
@@ -636,9 +670,35 @@ export function PlaybookModal({
 
   useEffect(() => {
     if (!open) return;
-    setMode("run");
+    if (initialDraft) {
+      setEditingId(null);
+      setDraftName(initialDraft.name);
+      setDraftDesc(initialDraft.description);
+      setDraftTagsText((initialDraft.tags ?? []).join(", "));
+      setDraftInputVars(initialDraft.inputVars ?? []);
+      setDraftChecklistText((initialDraft.checklist ?? []).join("\n"));
+      setDraftAntiPatternsText((initialDraft.antiPatterns ?? []).join("\n"));
+      setDraftSourceKind(initialDraft.sourceKind || null);
+      setDraftSourceRefs(initialDraft.sourceRefs ?? []);
+      setDistillMeta({
+        mode: initialDraft.mode,
+        evidenceSummary: initialDraft.evidenceSummary,
+        tokensUsed: initialDraft.tokensUsed,
+      });
+      setDraftSteps(toDraftSteps(initialDraft.steps));
+      setMode("edit");
+    } else {
+      setDistillMeta(null);
+      setMode("run");
+    }
     void loadPlaybooks();
     let active = true;
+    if (!bootstrap) {
+      api
+        .getBootstrap()
+        .then((b) => { if (active) setFallbackBootstrap(b); })
+        .catch(() => {});
+    }
     void projectsApi.list().then(items => {
       if (active) setProjects(items.filter(p => !p.archived));
     }).catch(e => { if (active) notify(errText(e), "error"); });
@@ -647,13 +707,28 @@ export function PlaybookModal({
       .then(list => { if (active) setEmployees(list); })
       .catch(() => { if (active) setEmployees([]); });
     return () => { active = false; };
-  }, [open, loadPlaybooks, notify]);
+  }, [open, initialDraft, bootstrap, loadPlaybooks, notify]);
+
+  useEffect(() => {
+    const next: Record<string, string> = {};
+    for (const v of selectedPlaybook?.inputVars ?? []) {
+      if (v.key === "topic") continue;
+      next[v.key] = v.defaultValue ?? "";
+    }
+    setVarValues(next);
+  }, [selectedId, selectedPlaybook]);
 
   const openCreateEditor = () => {
     setEditingId(null);
     setDraftName("");
     setDraftDesc("");
     setDraftTagsText("");
+    setDraftInputVars([{ key: "topic", label: "目标主题", defaultValue: null, required: true }]);
+    setDraftChecklistText("");
+    setDraftAntiPatternsText("");
+    setDraftSourceKind("manual");
+    setDraftSourceRefs([]);
+    setDistillMeta(null);
     setDraftSteps([emptyDraftStep(0), emptyDraftStep(1)]);
     setMode("edit");
   };
@@ -663,8 +738,31 @@ export function PlaybookModal({
     setDraftName(cloneAsNew ? `${pb.name}（自定义）` : pb.name);
     setDraftDesc(pb.description);
     setDraftTagsText((pb.tags ?? []).join(", "));
+    setDraftInputVars(pb.inputVars ?? []);
+    setDraftChecklistText((pb.checklist ?? []).join("\n"));
+    setDraftAntiPatternsText((pb.antiPatterns ?? []).join("\n"));
+    setDraftSourceKind(cloneAsNew ? "manual" : (pb.sourceKind ?? "manual"));
+    setDraftSourceRefs(cloneAsNew ? [] : (pb.sourceRefs ?? []));
+    setDistillMeta(null);
     setDraftSteps(toDraftSteps(pb.steps));
     setMode("edit");
+  };
+
+  const updateInputVar = (idx: number, patch: Partial<PlaybookInputVar>) => {
+    setDraftInputVars((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+    );
+  };
+
+  const addInputVar = () => {
+    setDraftInputVars((prev) => [
+      ...prev,
+      { key: "", label: "", defaultValue: null, required: false },
+    ]);
+  };
+
+  const removeInputVar = (idx: number) => {
+    setDraftInputVars((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const updateStep = (idx: number, patch: Partial<DraftPlaybookStep>) => {
@@ -711,9 +809,15 @@ export function PlaybookModal({
         description: draftDesc.trim(),
         steps: validSteps,
         tags,
+        inputVars: normalizePlaybookInputVars(draftInputVars),
+        checklist: parsePlaybookLines(draftChecklistText),
+        antiPatterns: parsePlaybookLines(draftAntiPatternsText),
+        sourceKind: draftSourceKind,
+        sourceRefs: draftSourceRefs,
       });
-      notify(editingId ? `已更新流水线「${saved.name}」` : `已创建流水线「${saved.name}」`, "success");
+      notify(editingId ? `已更新 SOP 流水线「${saved.name}」` : `已保存 SOP 流水线「${saved.name}」`, "success");
       await loadPlaybooks(saved.id);
+      setDistillMeta(null);
       setMode("run");
     } catch (error) {
       notify(errText(error), "error");
@@ -743,9 +847,20 @@ export function PlaybookModal({
       notify("请填写流水线目标或主题", "error");
       return;
     }
+    for (const v of extraInputVars) {
+      if (v.required && !(varValues[v.key] ?? "").trim()) {
+        notify(`请填写必填变量「${v.label || v.key}」`, "error");
+        return;
+      }
+    }
     if (projectId && !project) {
       notify("原项目已失效，请重新选择。", "error");
       return;
+    }
+    const variables: Record<string, string> = {};
+    for (const v of extraInputVars) {
+      const val = (varValues[v.key] ?? "").trim();
+      if (val) variables[v.key] = val;
     }
     setSubmitting(true);
     try {
@@ -757,6 +872,7 @@ export function PlaybookModal({
         assignedTool: tool || null,
         verifyCmd: verifyCmd.trim() || null,
         autoRun,
+        variables: Object.keys(variables).length > 0 ? variables : null,
       });
       notify(`已创建 ${tasks.length} 个串联流水线任务`, "success");
       setTopic("");
@@ -774,8 +890,14 @@ export function PlaybookModal({
       <Modal
         open={open}
         onClose={onClose}
-        title={editingId ? "编辑自定义流水线" : "新建自定义流水线"}
-        description="自由增删子任务步骤并调整执行顺序，保存后可随时一键拉起并自动按依赖链传递上下文"
+        title={
+          distillMeta
+            ? "审校并保存反向提炼的 SOP"
+            : editingId
+              ? "编辑自定义 SOP 流水线"
+              : "新建自定义 SOP 流水线"
+        }
+        description="配置输入变量、子任务步骤、验收清单与反例库，保存后可随时一键复用并自动传递上下文"
         width="max-w-3xl"
         footer={
           <>
@@ -784,14 +906,40 @@ export function PlaybookModal({
             </SecondaryButton>
             <PrimaryButton onClick={() => void handleSaveDraft()} disabled={savingDraft}>
               {savingDraft ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-              保存流水线
+              保存为 SOP 流水线
             </PrimaryButton>
           </>
         }
       >
         <div className="space-y-4">
+          {distillMeta ? (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-900">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                  <Sparkles size={10} />
+                  {distillMeta.mode === "cloud_llm" ? "云端模型提炼" : "离线启发式提炼"}
+                </span>
+                {draftSourceKind ? (
+                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200">
+                    {SOURCE_KIND_LABELS[draftSourceKind] ?? draftSourceKind}
+                  </span>
+                ) : null}
+                {distillMeta.tokensUsed > 0 ? (
+                  <span className="text-[10.5px] text-indigo-600">
+                    消耗 {distillMeta.tokensUsed.toLocaleString()} tokens
+                  </span>
+                ) : null}
+              </div>
+              {distillMeta.evidenceSummary ? (
+                <p className="mt-1.5 text-[11px] leading-5 text-indigo-800">
+                  {distillMeta.evidenceSummary}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-2 gap-3">
-            <Field label="流水线名称">
+            <Field label="SOP / 流水线名称">
               <input
                 autoFocus
                 value={draftName}
@@ -804,20 +952,102 @@ export function PlaybookModal({
               <input
                 value={draftTagsText}
                 onChange={(e) => setDraftTagsText(e.target.value)}
-                placeholder="例如：研发, 前端"
+                placeholder="例如：研发, SOP, 前端"
                 className={inputClass}
               />
             </Field>
           </div>
 
-          <Field label="流水线说明（可选）">
+          <Field label="适用场景与说明（可选）">
             <input
               value={draftDesc}
               onChange={(e) => setDraftDesc(e.target.value)}
-              placeholder="简述各阶段接力目标，方便后续快速识别"
+              placeholder="简述适用范围与各阶段接力目标，方便后续快速识别"
               className={inputClass}
             />
           </Field>
+
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">
+                  输入变量（{draftInputVars.length}）
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  可在提示词模板中用 <code className="rounded bg-white px-1">{"{变量key}"}</code> 引用，启动时自动渲染表单
+                </p>
+              </div>
+              <SecondaryButton onClick={addInputVar} className="px-2 py-1 text-[11px]">
+                <Plus size={12} /> 添加变量
+              </SecondaryButton>
+            </div>
+            {draftInputVars.length > 0 ? (
+              <div className="space-y-1.5">
+                {draftInputVars.map((v, idx) => (
+                  <div key={idx} className="grid grid-cols-12 items-center gap-2">
+                    <input
+                      value={v.key}
+                      onChange={(e) => updateInputVar(idx, { key: e.target.value })}
+                      placeholder="key 如 module"
+                      className={cn(inputClass, "col-span-3 font-mono text-[11px]")}
+                    />
+                    <input
+                      value={v.label}
+                      onChange={(e) => updateInputVar(idx, { label: e.target.value })}
+                      placeholder="展示名 如 目标模块"
+                      className={cn(inputClass, "col-span-4 text-[11px]")}
+                    />
+                    <input
+                      value={v.defaultValue ?? ""}
+                      onChange={(e) =>
+                        updateInputVar(idx, { defaultValue: e.target.value || null })
+                      }
+                      placeholder="默认值（可选）"
+                      className={cn(inputClass, "col-span-3 text-[11px]")}
+                    />
+                    <label className="col-span-1 flex items-center justify-center gap-1 text-[11px] text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={v.required}
+                        onChange={(e) => updateInputVar(idx, { required: e.target.checked })}
+                        className="rounded border-slate-300 text-indigo-600"
+                      />
+                      必填
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => removeInputVar(idx)}
+                      title="移除变量"
+                      className="col-span-1 flex justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="全局验收清单（每行一条，自动注入各步提示词）">
+              <textarea
+                rows={3}
+                value={draftChecklistText}
+                onChange={(e) => setDraftChecklistText(e.target.value)}
+                placeholder={"例如：\n所有新增逻辑均附带单元测试\n变更文档已同步更新"}
+                className={textareaClass}
+              />
+            </Field>
+            <Field label="全局反例库 / 避坑清单（每行一条，防止重复踩坑）">
+              <textarea
+                rows={3}
+                value={draftAntiPatternsText}
+                onChange={(e) => setDraftAntiPatternsText(e.target.value)}
+                placeholder={"例如：\n不要跳过离线模式校验直接提交\n避免修改未授权的公共接口签名"}
+                className={textareaClass}
+              />
+            </Field>
+          </div>
 
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -929,6 +1159,27 @@ export function PlaybookModal({
                     />
                   </Field>
 
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <Field label="本步验收清单（可选，每行一条）">
+                      <textarea
+                        rows={2}
+                        value={step.checklistText ?? ""}
+                        onChange={(e) => updateStep(idx, { checklistText: e.target.value })}
+                        placeholder="本阶段必须核对的要点"
+                        className={textareaClass}
+                      />
+                    </Field>
+                    <Field label="本步反例 / 避坑（可选，每行一条）">
+                      <textarea
+                        rows={2}
+                        value={step.antiPatternsText ?? ""}
+                        onChange={(e) => updateStep(idx, { antiPatternsText: e.target.value })}
+                        placeholder="本阶段历史踩坑或禁止事项"
+                        className={textareaClass}
+                      />
+                    </Field>
+                  </div>
+
                   <div className="grid grid-cols-3 gap-2.5">
                     <Field label="指派数字员工（可选）">
                       <select
@@ -1024,6 +1275,10 @@ export function PlaybookModal({
         <div className="grid gap-2">
           {playbooks.map((pb) => {
             const selected = selectedId === pb.id;
+            const sourceLabel =
+              pb.sourceKind && pb.sourceKind !== "manual"
+                ? (SOURCE_KIND_LABELS[pb.sourceKind] ?? pb.sourceKind)
+                : null;
             return (
               <div
                 key={pb.id}
@@ -1045,11 +1300,31 @@ export function PlaybookModal({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-xs font-semibold text-slate-800">{pb.name}</span>
                       {pb.custom ? (
                         <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
                           自定义
+                        </span>
+                      ) : null}
+                      {sourceLabel ? (
+                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200">
+                          {sourceLabel}
+                        </span>
+                      ) : null}
+                      {(pb.runCount ?? 0) > 0 ? (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                          复用 {pb.runCount} 次 · 通过 {pb.passCount ?? 0}
+                        </span>
+                      ) : null}
+                      {(pb.checklist?.length ?? 0) > 0 ? (
+                        <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-700">
+                          验收 {pb.checklist!.length} 项
+                        </span>
+                      ) : null}
+                      {(pb.antiPatterns?.length ?? 0) > 0 ? (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                          反例 {pb.antiPatterns!.length} 条
                         </span>
                       ) : null}
                     </div>
@@ -1135,6 +1410,27 @@ export function PlaybookModal({
             className={inputClass}
           />
         </Field>
+
+        {extraInputVars.length > 0 ? (
+          <div className="grid grid-cols-2 gap-3 rounded-xl border border-indigo-100 bg-indigo-50/40 p-3">
+            {extraInputVars.map((v) => (
+              <Field
+                key={v.key}
+                label={`${v.label || v.key}${v.required ? " *" : ""}`}
+                hint={`占位符 {${v.key}}`}
+              >
+                <input
+                  value={varValues[v.key] ?? ""}
+                  onChange={(e) =>
+                    setVarValues((prev) => ({ ...prev, [v.key]: e.target.value }))
+                  }
+                  placeholder={v.defaultValue || `填写 ${v.label || v.key}`}
+                  className={inputClass}
+                />
+              </Field>
+            ))}
+          </div>
+        ) : null}
 
         <div className="grid grid-cols-2 gap-3">
           <Field label="指定 CLI 工具（留空自动路由）">

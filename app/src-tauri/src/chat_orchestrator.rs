@@ -16,7 +16,7 @@ use crate::config::{self, ConfigBundle, ToolDef};
 use crate::db::{self, ChatGroup, ChatMessage, ChatToolCallLog, DigitalEmployee};
 use crate::mcp::{self, McpShared};
 use crate::runner::{self, EventSink, RunningProc};
-use crate::{workspace, AppSink};
+use crate::AppSink;
 
 const RUNNING_KEY_PREFIX: &str = "chat:";
 const MAX_RECALLED_DOCS: usize = 3;
@@ -406,8 +406,7 @@ pub fn build_chat_context_md_for_hop(
                 out.push_str("\n## 相关知识库 / 会议文档\n\n");
                 for hit in hits {
                     out.push_str(&format!("### {}（{}）\n\n", hit.title, hit.rel_path));
-                    let body = workspace::read_document(workspace_root, &hit.rel_path)
-                        .unwrap_or_else(|_| hit.summary.clone());
+                    let Ok(body)=crate::knowledge::context(conn,workspace_root,&hit.id) else{continue};
                     let clipped: String = body.chars().take(3000).collect();
                     out.push_str(clipped.trim());
                     if body.chars().count() > 3000 {

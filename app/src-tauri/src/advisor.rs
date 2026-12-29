@@ -915,6 +915,8 @@ pub fn execute_insight_action(
                             verify_cmd: None,
                             assigned_tool: None,
                             employee_id: None,
+                            checklist: Vec::new(),
+                            anti_patterns: Vec::new(),
                         },
                         db::CustomPlaybookStep {
                             title: "阶段 2：执行与交付".to_string(),
@@ -924,11 +926,54 @@ pub fn execute_insight_action(
                             verify_cmd: None,
                             assigned_tool: None,
                             employee_id: None,
+                            checklist: Vec::new(),
+                            anti_patterns: Vec::new(),
                         },
                     ]
                 });
             let tags: Vec<String> = payload
                 .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let input_vars: Vec<db::PlaybookInputVar> = payload
+                .get("inputVars")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let checklist: Vec<String> = payload
+                .get("checklist")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let anti_patterns: Vec<String> = payload
+                .get("antiPatterns")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let source_kind = payload
+                .get("sourceKind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let source_refs: Vec<String> = payload
+                .get("sourceRefs")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
@@ -944,6 +989,13 @@ pub fn execute_insight_action(
                 description,
                 steps,
                 tags,
+                input_vars,
+                checklist,
+                anti_patterns,
+                source_kind,
+                source_refs,
+                run_count: 0,
+                pass_count: 0,
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -2119,54 +2171,6 @@ pub async fn try_embed_query(workspace_root: &Path, query: &str) -> Option<(Stri
     } else {
         Some((model, vec))
     }
-}
-
-static EMBEDDING_SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 在后台静默增量同步文档向量索引（同一时刻仅允许一个同步任务在途，避免文件连续保存时并发刷接口）。
-/// 未配置云端向量模型时直接空转返回，零网络与性能开销。
-pub fn spawn_background_embedding_sync(
-    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
-    workspace_root: std::path::PathBuf,
-) {
-    let cfg = crate::cloud_llm::load_config(&workspace_root);
-    if !cfg.is_embedding_ready() {
-        return;
-    }
-    if EMBEDDING_SYNC_IN_FLIGHT
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        )
-        .is_err()
-    {
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        let res = sync_doc_embeddings(db_handle, &workspace_root, &cfg).await;
-        EMBEDDING_SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
-        match res {
-            Ok(stats) if stats.newly_indexed > 0 => {
-                crate::logging::append_app_log(
-                    &workspace_root,
-                    &format!(
-                        "[embedding] 后台增量同步完成：新增 {} 篇向量索引（共 {}/{} 篇，模型 {}）",
-                        stats.newly_indexed, stats.total_indexed, stats.total_docs, stats.model
-                    ),
-                );
-            }
-            Err(e) => {
-                crate::logging::append_app_log(
-                    &workspace_root,
-                    &format!("[embedding] 后台增量同步失败（已忽略，不影响 FTS5 检索）: {e}"),
-                );
-            }
-            _ => {}
-        }
-    });
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

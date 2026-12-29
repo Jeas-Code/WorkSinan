@@ -1096,6 +1096,35 @@ pub fn hybrid_search_documents(
 
 // ------------------------------------------------------------------ Phase 3: 自定义 Playbook 沉淀
 
+pub const VALID_PLAYBOOK_SOURCE_KINDS: &[&str] = &[
+    "task",
+    "pipeline_batch",
+    "chat_group",
+    "manual",
+    "mcp_proposal",
+];
+
+fn default_true() -> bool {
+    true
+}
+
+fn sanitize_playbook_source_kind(kind: Option<&str>) -> Option<String> {
+    kind.map(str::trim)
+        .filter(|s| !s.is_empty() && VALID_PLAYBOOK_SOURCE_KINDS.contains(s))
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybookInputVar {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default = "default_true")]
+    pub required: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomPlaybookStep {
@@ -1111,6 +1140,10 @@ pub struct CustomPlaybookStep {
     pub assigned_tool: Option<String>,
     #[serde(default)]
     pub employee_id: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    #[serde(default)]
+    pub anti_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1121,22 +1154,80 @@ pub struct CustomPlaybook {
     pub description: String,
     pub steps: Vec<CustomPlaybookStep>,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub input_vars: Vec<PlaybookInputVar>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    #[serde(default)]
+    pub anti_patterns: Vec<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub source_refs: Vec<String>,
+    #[serde(default)]
+    pub run_count: i64,
+    #[serde(default)]
+    pub pass_count: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn row_to_custom_playbook(row: &rusqlite::Row) -> rusqlite::Result<CustomPlaybook> {
+    let steps_raw: String = row.get(3)?;
+    let tags_raw: String = row.get(4)?;
+    let input_vars_raw: String = row.get(5)?;
+    let checklist_raw: String = row.get(6)?;
+    let anti_patterns_raw: String = row.get(7)?;
+    let source_kind: Option<String> = row.get(8)?;
+    let source_refs_raw: String = row.get(9)?;
+    Ok(CustomPlaybook {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        steps: serde_json::from_str(&steps_raw).unwrap_or_default(),
+        tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+        input_vars: serde_json::from_str(&input_vars_raw).unwrap_or_default(),
+        checklist: serde_json::from_str(&checklist_raw).unwrap_or_default(),
+        anti_patterns: serde_json::from_str(&anti_patterns_raw).unwrap_or_default(),
+        source_kind,
+        source_refs: serde_json::from_str(&source_refs_raw).unwrap_or_default(),
+        run_count: row.get(10)?,
+        pass_count: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
 }
 
 pub fn insert_custom_playbook(conn: &Connection, pb: &CustomPlaybook) -> Result<(), String> {
     let steps_json = serde_json::to_string(&pb.steps).unwrap_or_else(|_| "[]".into());
     let tags_json = serde_json::to_string(&pb.tags).unwrap_or_else(|_| "[]".into());
+    let input_vars_json = serde_json::to_string(&pb.input_vars).unwrap_or_else(|_| "[]".into());
+    let checklist_json = serde_json::to_string(&pb.checklist).unwrap_or_else(|_| "[]".into());
+    let anti_patterns_json =
+        serde_json::to_string(&pb.anti_patterns).unwrap_or_else(|_| "[]".into());
+    let source_kind = sanitize_playbook_source_kind(pb.source_kind.as_deref());
+    let source_refs_json = serde_json::to_string(&pb.source_refs).unwrap_or_else(|_| "[]".into());
     conn.execute(
-        "INSERT INTO custom_playbooks (id, name, description, steps_json, tags, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO custom_playbooks (
+             id, name, description, steps_json, tags,
+             input_vars_json, checklist_json, anti_patterns_json,
+             source_kind, source_refs_json, run_count, pass_count,
+             created_at, updated_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             pb.id,
             pb.name.trim(),
             pb.description.trim(),
             steps_json,
             tags_json,
+            input_vars_json,
+            checklist_json,
+            anti_patterns_json,
+            source_kind,
+            source_refs_json,
+            pb.run_count.max(0),
+            pb.pass_count.max(0),
             pb.created_at,
             pb.updated_at,
         ],
@@ -1148,16 +1239,29 @@ pub fn insert_custom_playbook(conn: &Connection, pb: &CustomPlaybook) -> Result<
 pub fn update_custom_playbook(conn: &Connection, pb: &CustomPlaybook) -> Result<(), String> {
     let steps_json = serde_json::to_string(&pb.steps).unwrap_or_else(|_| "[]".into());
     let tags_json = serde_json::to_string(&pb.tags).unwrap_or_else(|_| "[]".into());
+    let input_vars_json = serde_json::to_string(&pb.input_vars).unwrap_or_else(|_| "[]".into());
+    let checklist_json = serde_json::to_string(&pb.checklist).unwrap_or_else(|_| "[]".into());
+    let anti_patterns_json =
+        serde_json::to_string(&pb.anti_patterns).unwrap_or_else(|_| "[]".into());
+    let source_kind = sanitize_playbook_source_kind(pb.source_kind.as_deref());
+    let source_refs_json = serde_json::to_string(&pb.source_refs).unwrap_or_else(|_| "[]".into());
     let changed = conn
         .execute(
             "UPDATE custom_playbooks
-             SET name = ?1, description = ?2, steps_json = ?3, tags = ?4, updated_at = ?5
-             WHERE id = ?6",
+             SET name = ?1, description = ?2, steps_json = ?3, tags = ?4,
+                 input_vars_json = ?5, checklist_json = ?6, anti_patterns_json = ?7,
+                 source_kind = ?8, source_refs_json = ?9, updated_at = ?10
+             WHERE id = ?11",
             params![
                 pb.name.trim(),
                 pb.description.trim(),
                 steps_json,
                 tags_json,
+                input_vars_json,
+                checklist_json,
+                anti_patterns_json,
+                source_kind,
+                source_refs_json,
                 pb.updated_at,
                 pb.id,
             ],
@@ -1172,24 +1276,15 @@ pub fn update_custom_playbook(conn: &Connection, pb: &CustomPlaybook) -> Result<
 pub fn list_custom_playbooks(conn: &Connection) -> Result<Vec<CustomPlaybook>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, description, steps_json, tags, created_at, updated_at
+            "SELECT id, name, description, steps_json, tags,
+                    input_vars_json, checklist_json, anti_patterns_json,
+                    source_kind, source_refs_json, run_count, pass_count,
+                    created_at, updated_at
              FROM custom_playbooks ORDER BY updated_at DESC",
         )
         .map_err(|e| format!("查询自定义 Playbook 失败: {e}"))?;
     let rows = stmt
-        .query_map([], |row| {
-            let steps_raw: String = row.get(3)?;
-            let tags_raw: String = row.get(4)?;
-            Ok(CustomPlaybook {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                steps: serde_json::from_str(&steps_raw).unwrap_or_default(),
-                tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })
+        .query_map([], row_to_custom_playbook)
         .map_err(|e| format!("读取自定义 Playbook 失败: {e}"))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("解析自定义 Playbook 失败: {e}"))
@@ -1197,25 +1292,36 @@ pub fn list_custom_playbooks(conn: &Connection) -> Result<Vec<CustomPlaybook>, S
 
 pub fn get_custom_playbook(conn: &Connection, id: &str) -> Result<Option<CustomPlaybook>, String> {
     conn.query_row(
-        "SELECT id, name, description, steps_json, tags, created_at, updated_at
+        "SELECT id, name, description, steps_json, tags,
+                input_vars_json, checklist_json, anti_patterns_json,
+                source_kind, source_refs_json, run_count, pass_count,
+                created_at, updated_at
          FROM custom_playbooks WHERE id = ?1",
         params![id],
-        |row| {
-            let steps_raw: String = row.get(3)?;
-            let tags_raw: String = row.get(4)?;
-            Ok(CustomPlaybook {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                steps: serde_json::from_str(&steps_raw).unwrap_or_default(),
-                tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        },
+        row_to_custom_playbook,
     )
     .optional()
     .map_err(|e| format!("读取自定义 Playbook 失败: {e}"))
+}
+
+pub fn record_custom_playbook_run(conn: &Connection, id: &str) -> Result<(), String> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE custom_playbooks SET run_count = run_count + 1, updated_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )
+    .map_err(|e| format!("记录 Playbook 复用次数失败: {e}"))?;
+    Ok(())
+}
+
+pub fn record_custom_playbook_pass(conn: &Connection, id: &str) -> Result<(), String> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE custom_playbooks SET pass_count = pass_count + 1, updated_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )
+    .map_err(|e| format!("记录 Playbook 验收通过次数失败: {e}"))?;
+    Ok(())
 }
 
 pub fn delete_custom_playbook(conn: &Connection, id: &str) -> Result<(), String> {
@@ -1319,6 +1425,8 @@ mod tests {
                     verify_cmd: None,
                     assigned_tool: Some("claude_cli".to_string()),
                     employee_id: Some("emp-jase".to_string()),
+                    checklist: vec!["输出接口契约与数据模型".to_string()],
+                    anti_patterns: vec!["不要跳过边界条件分析".to_string()],
                 },
                 CustomPlaybookStep {
                     title: "编码与自测".to_string(),
@@ -1328,9 +1436,23 @@ mod tests {
                     verify_cmd: Some("cargo test".to_string()),
                     assigned_tool: None,
                     employee_id: None,
+                    checklist: vec![],
+                    anti_patterns: vec![],
                 },
             ],
             tags: vec!["研发".to_string()],
+            input_vars: vec![PlaybookInputVar {
+                key: "topic".to_string(),
+                label: "需求主题".to_string(),
+                default_value: None,
+                required: true,
+            }],
+            checklist: vec!["所有单元测试通过".to_string()],
+            anti_patterns: vec!["禁止硬编码测试路径".to_string()],
+            source_kind: Some("task".to_string()),
+            source_refs: vec!["task-101".to_string()],
+            run_count: 0,
+            pass_count: 0,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -1338,20 +1460,82 @@ mod tests {
         let loaded = get_custom_playbook(&conn, &pb.id).unwrap().unwrap();
         assert_eq!(loaded.steps.len(), 2);
         assert_eq!(loaded.steps[0].assigned_tool.as_deref(), Some("claude_cli"));
+        assert_eq!(loaded.steps[0].checklist, vec!["输出接口契约与数据模型"]);
+        assert_eq!(loaded.steps[0].anti_patterns, vec!["不要跳过边界条件分析"]);
         assert_eq!(loaded.steps[1].verify_cmd.as_deref(), Some("cargo test"));
+        assert_eq!(loaded.input_vars.len(), 1);
+        assert_eq!(loaded.input_vars[0].key, "topic");
+        assert_eq!(loaded.checklist, vec!["所有单元测试通过"]);
+        assert_eq!(loaded.anti_patterns, vec!["禁止硬编码测试路径"]);
+        assert_eq!(loaded.source_kind.as_deref(), Some("task"));
+        assert_eq!(loaded.source_refs, vec!["task-101"]);
+        assert_eq!(loaded.run_count, 0);
+        assert_eq!(loaded.pass_count, 0);
 
-        let mut updated = loaded.clone();
+        record_custom_playbook_run(&conn, &pb.id).unwrap();
+        record_custom_playbook_run(&conn, &pb.id).unwrap();
+        record_custom_playbook_pass(&conn, &pb.id).unwrap();
+        let with_stats = get_custom_playbook(&conn, &pb.id).unwrap().unwrap();
+        assert_eq!(with_stats.run_count, 2);
+        assert_eq!(with_stats.pass_count, 1);
+
+        let mut updated = with_stats.clone();
         updated.name = "需求拆解到单测（新版）".to_string();
         updated.steps.pop();
+        updated.source_kind = Some("mcp_proposal".to_string());
         updated.updated_at = now_string();
         update_custom_playbook(&conn, &updated).unwrap();
 
         let reloaded = get_custom_playbook(&conn, &pb.id).unwrap().unwrap();
         assert_eq!(reloaded.name, "需求拆解到单测（新版）");
         assert_eq!(reloaded.steps.len(), 1);
+        assert_eq!(reloaded.source_kind.as_deref(), Some("mcp_proposal"));
+        // 更新元数据时保留既有复用统计
+        assert_eq!(reloaded.run_count, 2);
+        assert_eq!(reloaded.pass_count, 1);
+
+        let listed = list_custom_playbooks(&conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].input_vars.len(), 1);
+        assert_eq!(listed[0].run_count, 2);
 
         delete_custom_playbook(&conn, &pb.id).unwrap();
         assert!(get_custom_playbook(&conn, &pb.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn custom_playbook_legacy_json_and_source_kind_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("pb_legacy.db")).unwrap();
+
+        // 兼容旧版未包含 checklist / antiPatterns 的 step JSON 与非法 source_kind 清洗
+        let legacy_step: CustomPlaybookStep = serde_json::from_str(
+            r#"{"title":"旧步骤","role":"执行","promptTemplate":"运行 {topic}"}"#,
+        )
+        .unwrap();
+        assert!(legacy_step.checklist.is_empty());
+        assert!(legacy_step.anti_patterns.is_empty());
+
+        let now = now_string();
+        let pb = CustomPlaybook {
+            id: "custom_legacy01".to_string(),
+            name: "旧版兼容测试".to_string(),
+            description: "验证非法 source_kind 自动清洗为 None".to_string(),
+            steps: vec![legacy_step],
+            tags: vec![],
+            input_vars: vec![],
+            checklist: vec![],
+            anti_patterns: vec![],
+            source_kind: Some("unknown_origin".to_string()),
+            source_refs: vec![],
+            run_count: 0,
+            pass_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        insert_custom_playbook(&conn, &pb).unwrap();
+        let loaded = get_custom_playbook(&conn, &pb.id).unwrap().unwrap();
+        assert_eq!(loaded.source_kind, None);
     }
 
     #[test]

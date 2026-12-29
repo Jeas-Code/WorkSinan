@@ -1,4 +1,4 @@
-import type { PlaybookStep, TaskItem } from "../../lib/types";
+import type { PlaybookInputVar, PlaybookStep, TaskItem } from "../../lib/types";
 
 export interface DependencySummary {
   state: "none" | "ready" | "waiting" | "blocked_failed";
@@ -64,6 +64,37 @@ export interface DraftPlaybookStep {
   verifyCmd: string;
   assignedTool: string;
   employeeId: string;
+  checklistText?: string;
+  antiPatternsText?: string;
+}
+
+/** 将多行文本拆分为清洗后的条目列表（自动剥离常见列表前缀） */
+export function parsePlaybookLines(text?: string | null): string[] {
+  if (!text) return [];
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^[-*•]\s+/, "").trim())
+    .filter(Boolean);
+}
+
+/** 规范化并按 key 去重自定义 Playbook 输入变量 */
+export function normalizePlaybookInputVars(vars: PlaybookInputVar[]): PlaybookInputVar[] {
+  const seen = new Set<string>();
+  const out: PlaybookInputVar[] = [];
+  for (const item of vars) {
+    const key = item.key.trim().replace(/[^a-zA-Z0-9_]/g, "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const label = item.label.trim() || key;
+    const defaultValue = item.defaultValue?.trim() || null;
+    out.push({
+      key,
+      label,
+      defaultValue,
+      required: Boolean(item.required),
+    });
+  }
+  return out;
 }
 
 /** 按偏移量移动流水线子步骤（越界时返回原数组） */
@@ -82,15 +113,21 @@ export function reorderPlaybookSteps<T>(steps: T[], index: number, delta: -1 | 1
 export function normalizePlaybookDraftSteps(steps: DraftPlaybookStep[]): PlaybookStep[] {
   return steps
     .filter((s) => s.title.trim().length > 0)
-    .map((s) => ({
-      title: s.title.trim(),
-      role: s.role.trim(),
-      promptTemplate: s.promptTemplate.trim(),
-      autoApprove: s.autoApprove,
-      verifyCmd: s.verifyCmd.trim() || null,
-      assignedTool: s.assignedTool || null,
-      employeeId: s.employeeId || null,
-    }));
+    .map((s) => {
+      const checklist = parsePlaybookLines(s.checklistText);
+      const antiPatterns = parsePlaybookLines(s.antiPatternsText);
+      return {
+        title: s.title.trim(),
+        role: s.role.trim(),
+        promptTemplate: s.promptTemplate.trim(),
+        autoApprove: s.autoApprove,
+        verifyCmd: s.verifyCmd.trim() || null,
+        assignedTool: s.assignedTool || null,
+        employeeId: s.employeeId || null,
+        ...(checklist.length > 0 ? { checklist } : {}),
+        ...(antiPatterns.length > 0 ? { antiPatterns } : {}),
+      };
+    });
 }
 
 export type PipelineOverallStatus = "failed" | "running" | "waiting_review" | "done" | "todo";

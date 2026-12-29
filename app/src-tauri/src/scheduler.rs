@@ -1106,7 +1106,6 @@ pub fn start_meeting_watcher(
                     }
                     let _ = app.emit("documents-changed", json!({}));
                     drop(conn);
-                    crate::advisor::spawn_background_embedding_sync(db.clone(), root.clone());
                 }
                 Err(e) => {
                     logging::append_app_log(&root, &format!("[watcher] 同步文档失败: {e}"));

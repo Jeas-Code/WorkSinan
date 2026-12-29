@@ -88,7 +88,6 @@ pub async fn create_document(
     })
     .await
     .map_err(|e| format!("创建文档失败: {e}"))??;
-    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit(
         "documents-changed",
         json!({ "reason": "created", "docType": doc.doc_type, "relPath": doc.rel_path }),
@@ -123,7 +122,6 @@ pub async fn save_document(
     })
     .await
     .map_err(|e| format!("保存文档失败: {e}"))??;
-    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit(
         "documents-changed",
         json!({ "reason": "saved", "docType": doc.doc_type, "relPath": doc.rel_path }),
@@ -435,7 +433,6 @@ pub async fn import_documents(
     .map_err(|e| format!("导入任务执行失败: {e}"))??;
 
     if !result.imported.is_empty() {
-        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
         let _ = app.emit(
             "documents-changed",
             json!({ "reason": "imported", "docType": doc_type, "count": result.imported.len() }),
@@ -476,29 +473,10 @@ pub async fn search_documents(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let root = task_root(&state)?;
-    let query_embedding = crate::advisor::try_embed_query(&root, &trimmed).await;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
         let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
-        if let Some((ref model, ref vec)) = query_embedding {
-            let opts = db::DocumentSearchOptions {
-                doc_type: doc_type.as_deref(),
-                tag: None,
-                updated_after: None,
-                updated_before: None,
-                limit: Some(50),
-            };
-            db::hybrid_search_documents_with_options(
-                &conn,
-                &trimmed,
-                Some(vec.as_slice()),
-                model,
-                &opts,
-            )
-        } else {
-            db::search_documents(&conn, &trimmed, doc_type.as_deref())
-        }
+        db::search_documents(&conn, &trimmed, doc_type.as_deref())
     })
     .await
     .map_err(|e| format!("搜索文档失败: {e}"))?
@@ -871,7 +849,6 @@ pub async fn ocr_workspace_doc(
     .await
     .map_err(|e| format!("保存 OCR 结果失败: {e}"))??;
 
-    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit(
         "documents-changed",
         json!({ "reason": "ocr", "docType": doc.doc_type, "relPath": doc.rel_path }),
@@ -974,7 +951,6 @@ pub async fn extract_archive_document(
     .map_err(|e| format!("解压压缩包文档失败: {e}"))??;
 
     if !result.imported.is_empty() || should_remove {
-        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
         let _ = app.emit(
             "documents-changed",
             json!({
@@ -997,6 +973,7 @@ pub struct KnowledgeCitationDto {
     pub rel_path: String,
     pub tags: String,
     pub excerpt: String,
+    pub version:i64, pub location:String, pub line:usize,
 }
 
 #[derive(serde::Serialize)]
@@ -1019,17 +996,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
-}
-
-fn strip_frontmatter_for_qa(raw: &str) -> &str {
-    let trimmed = raw.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some(end) = rest.find("\n---") {
-            let after = &rest[end + 4..];
-            return after.trim_start();
-        }
-    }
-    trimmed
 }
 
 /// 知识库跨文档问答：按当前筛选文档 / 标签 / 文档类型进行混合检索，
@@ -1122,39 +1088,6 @@ pub async fn ask_knowledge_base(
             }
         }
 
-        // 若混合检索结果为空但用户限定了 doc_ids 或标签，兜底直接读取限定范围内的最新文档
-        if selected.is_empty() {
-            let docs = db::list_documents(&conn, effective_type)?;
-            for doc in docs {
-                if let Some(set) = &id_set {
-                    if !set.contains(&doc.id) {
-                        continue;
-                    }
-                }
-                if let Some(t) = &tag_filter {
-                    let has_tag = doc
-                        .tags
-                        .split([',', '，', ';', '；'])
-                        .any(|item| item.trim().to_lowercase() == *t);
-                    if !has_tag {
-                        continue;
-                    }
-                }
-                selected.push(db::DocumentHit {
-                    snippet: doc.summary.clone(),
-                    id: doc.id,
-                    doc_type: doc.doc_type,
-                    title: doc.title,
-                    rel_path: doc.rel_path,
-                    tags: doc.tags,
-                    summary: doc.summary,
-                    updated_at: doc.updated_at,
-                });
-                if selected.len() >= top_k {
-                    break;
-                }
-            }
-        }
         selected
     };
 
@@ -1172,17 +1105,18 @@ pub async fn ask_knowledge_base(
     let mut citations = Vec::with_capacity(candidates.len());
     let mut context_blocks = Vec::with_capacity(candidates.len());
 
-    for (idx, doc) in candidates.iter().enumerate() {
-        let num = idx + 1;
-        let full_text = workspace::read_document(&root, &doc.rel_path).unwrap_or_default();
-        let body = strip_frontmatter_for_qa(&full_text);
-        let excerpt_src = if !doc.snippet.trim().is_empty() {
-            doc.snippet.trim().to_string()
-        } else {
-            truncate_chars(body, 220)
-        };
-        let prompt_body = truncate_chars(body, 1800);
-
+    for doc in &candidates {
+        let conn=state.db.lock().map_err(|_|"数据库不可用")?;
+        if crate::knowledge::context(&conn,&root,&doc.id).is_err(){continue}
+        let v=crate::knowledge::view(&conn,&doc.id)?;
+        let terms=q.to_lowercase();
+        let Some((line,matched,_))=v.lines.iter().filter(|(_,s,status)|*status=="confirmed"&&!s.starts_with('#'))
+         .filter(|(_,s,_)|terms.split_whitespace().any(|w|s.to_lowercase().contains(w)))
+         .max_by_key(|(_,s,_)|terms.split_whitespace().filter(|w|s.to_lowercase().contains(w)).count()) else{continue};
+        let num=citations.len()+1;
+        let location=crate::knowledge::location(&v.lines,*line);
+        let prompt_body=truncate_chars(matched,1800);
+        let excerpt_src=prompt_body.clone();
         citations.push(KnowledgeCitationDto {
             index: num,
             doc_id: doc.id.clone(),
@@ -1190,31 +1124,24 @@ pub async fn ask_knowledge_base(
             title: doc.title.clone(),
             rel_path: doc.rel_path.clone(),
             tags: doc.tags.clone(),
-            excerpt: excerpt_src,
+            excerpt: excerpt_src,version:v.version,line:*line,location:location.clone(),
         });
 
-        context_blocks.push(format!(
-            "[{num}] 标题：{}\n路径：{}\n标签：{}\n正文节选：\n{}\n",
-            doc.title,
-            doc.rel_path,
-            if doc.tags.trim().is_empty() {
-                "无"
-            } else {
-                doc.tags.trim()
-            },
-            prompt_body
-        ));
+        context_blocks.push(format!("[{num}] 版本 {} {location}\n{prompt_body}",v.version));
     }
-
-    let searched_count = citations.len();
-
+    let searched_count=citations.len();
+    if searched_count==0{return Ok(KnowledgeQaResultDto{answer:"未找到可正式引用的匹配原文，请在健康检查中核实资料或调整关键词。".into(),mode:"local_extract".into(),model:None,citations,searched_count})}
     if cfg.is_chat_ready() {
         let system_prompt = "你是 WorkSinan 知识库问答助手。请严格基于下方提供的参考文档片段回答用户问题，并在每个关键结论后使用方括号标注原文引用编号（例如 [1]、[2]）。如果参考资料中找不到足够依据，请明确说明缺失部分，不要编造未出现的事实。请使用清晰简洁的中文 Markdown 输出。";
         let user_prompt = format!(
             "用户问题：{q}\n\n参考文档片段（共 {searched_count} 篇）：\n\n{}",
             context_blocks.join("\n---\n")
         );
-        match crate::cloud_llm::chat_text(&cfg, system_prompt, &user_prompt).await {
+        let answer_result=crate::cloud_llm::chat_text(&cfg, system_prompt, &user_prompt).await;
+        {let c=state.db.lock().map_err(|_|"数据库不可用")?;
+        for cit in &citations{let v=crate::knowledge::view(&c,&cit.doc_id)?;
+        if v.version!=cit.version||!v.lines.iter().any(|l|l.0==cit.line&&l.2=="confirmed"){return Err("原文或权限已变化，请重新提问".into())}}}
+        match answer_result {
             Ok((answer, _tokens)) => {
                 return Ok(KnowledgeQaResultDto {
                     answer,

@@ -36,7 +36,7 @@ fn documents(
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or("资料未授权或已失效")?;
-        return projects::read_document(c, root, project, &id);
+        return crate::knowledge::scoped(c,root,&id,project);
     }
     let search = name == "search_workspace_docs";
     let query = param("query").to_lowercase();
@@ -82,7 +82,7 @@ fn documents(
         {
             continue;
         }
-        let body = field(6)?;
+        let body=if title.is_empty(){crate::knowledge::snapshot_context(&field(6)?)}else{crate::knowledge::view(c,&field(0)?)?.context()};
         if title.is_empty() {
             title = "共享文档（固定版本）".into()
         }
@@ -180,7 +180,9 @@ pub(super) fn check_external(
         | "get_goal_board"
         | "compile_goal_report"
         | "upsert_goal_milestones"
-        | "request_goal_decision" => return Err(denied()),
+        | "request_goal_decision"
+        | "distill_sop_draft"
+        | "propose_playbook_sop" => return Err(denied()),
         "create_subtask"
             if [
                 "source_message_id",

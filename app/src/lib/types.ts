@@ -813,6 +813,13 @@ export interface TriggerInput {
   employeeId?: string | null;
 }
 
+export interface PlaybookInputVar {
+  key: string;
+  label: string;
+  defaultValue?: string | null;
+  required: boolean;
+}
+
 export interface PlaybookStep {
   title: string;
   role: string;
@@ -821,6 +828,8 @@ export interface PlaybookStep {
   verifyCmd?: string | null;
   assignedTool?: string | null;
   employeeId?: string | null;
+  checklist?: string[];
+  antiPatterns?: string[];
 }
 
 export interface PlaybookItem {
@@ -830,6 +839,13 @@ export interface PlaybookItem {
   steps: PlaybookStep[];
   tags?: string[];
   custom?: boolean;
+  inputVars?: PlaybookInputVar[];
+  checklist?: string[];
+  antiPatterns?: string[];
+  sourceKind?: string | null;
+  sourceRefs?: string[];
+  runCount?: number;
+  passCount?: number;
 }
 
 export interface SaveCustomPlaybookInput {
@@ -838,6 +854,11 @@ export interface SaveCustomPlaybookInput {
   description?: string;
   steps: PlaybookStep[];
   tags?: string[];
+  inputVars?: PlaybookInputVar[];
+  checklist?: string[];
+  antiPatterns?: string[];
+  sourceKind?: string | null;
+  sourceRefs?: string[];
 }
 
 export interface RunPlaybookInput {
@@ -848,6 +869,34 @@ export interface RunPlaybookInput {
   assignedTool?: string | null;
   verifyCmd?: string | null;
   autoRun?: boolean;
+  variables?: Record<string, string> | null;
+}
+
+export type DistillSource =
+  | { kind: "task"; task_id: string }
+  | { kind: "pipeline_batch"; task_ids?: string[]; root_task_id?: string | null }
+  | { kind: "chat_group"; group_id: string; limit_messages?: number | null };
+
+export interface SopDistillRequest {
+  source: DistillSource;
+  hintName?: string | null;
+  includeAntiPatterns?: boolean;
+  includeVerifyCmd?: boolean;
+}
+
+export interface SopDistillDraft {
+  name: string;
+  description: string;
+  tags: string[];
+  inputVars: PlaybookInputVar[];
+  steps: PlaybookStep[];
+  checklist: string[];
+  antiPatterns: string[];
+  sourceKind: string;
+  sourceRefs: string[];
+  evidenceSummary: string;
+  mode: "cloud_llm" | "heuristic_fallback" | string;
+  tokensUsed: number;
 }
 
 export interface DigestTaskItem {

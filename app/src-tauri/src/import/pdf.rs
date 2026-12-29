@@ -40,7 +40,7 @@ pub(super) fn pdf_to_markdown_with_timeout(
     std::thread::spawn(move || {
         // pdf-extract 在遇到极端畸形 PDF 时可能内部 panic，用 catch_unwind 兜底隔离
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            pdf_extract::extract_text_from_mem(&owned_bytes)
+            pdf_extract::extract_text_from_mem_by_pages(&owned_bytes)
         }))
         .map_err(|_| "PDF 结构异常，解析器未能处理该文件".to_string())
         .and_then(|inner| inner.map_err(|e| format!("解析 PDF 失败（可能已加密或格式受损）: {e}")));
@@ -85,11 +85,19 @@ pub(super) fn pdf_to_markdown_with_timeout(
         }
     };
 
-    let normalized = clean_pdf_text(&extracted);
+    let normalized = pages(&extracted);
     if normalized.is_empty() {
         return Err("未从 PDF 中提取到可读文本（可能是扫描件图片型 PDF 或已加密）".to_string());
     }
     Ok(normalized)
+}
+
+fn pages(input:&[String])->String{
+  if input.iter().all(|s|clean_pdf_text(s).is_empty()){return String::new()}
+  input.iter().enumerate().map(|(i,raw)|{
+    let text=clean_pdf_text(raw);
+    format!("### 第 {} 页\n\n{}",i+1,if text.is_empty(){"> 未完整读取：本页需要本地 OCR"}else{&text})
+  }).collect::<Vec<_>>().join("\n\n")
 }
 
 fn clean_pdf_text(raw: &str) -> String {

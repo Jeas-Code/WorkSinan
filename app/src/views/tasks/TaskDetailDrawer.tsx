@@ -12,6 +12,7 @@ import {
   Minimize2,
   Package,
   Paperclip,
+  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
@@ -44,6 +45,8 @@ export interface TaskDetailDrawerProps {
   onClose: () => void;
   onReview: (task: TaskItem) => void;
   onCopyAttachments: (task: TaskItem) => void;
+  onDistillSop?: (task: TaskItem) => void;
+  distillingSop?: boolean;
   notify: (message: string, tone?: ToastTone) => void;
 }
 
@@ -54,6 +57,8 @@ export function TaskDetailDrawer({
   onClose,
   onReview,
   onCopyAttachments,
+  onDistillSop,
+  distillingSop = false,
   notify,
 }: TaskDetailDrawerProps) {
   const [tab, setTab] = useState<DetailTabKey>(initialTab);
@@ -232,20 +237,38 @@ export function TaskDetailDrawer({
               </button>
             ) : null}
             {task.status === "done" || (task.status === "waiting_review" && !task.clarificationQuestion) ? (
-              <button
-                type="button"
-                disabled={archiving}
-                onClick={() => void handleArchiveToKnowledge()}
-                title="将本任务的 RESULT.md 交付结论沉淀为知识库文档，供后续同类任务自动召回"
-                className="flex items-center gap-1 rounded-md bg-teal-500/20 px-2 py-1 text-[11px] text-teal-200 transition hover:bg-teal-500/30 disabled:opacity-50"
-              >
-                {archiving ? (
-                  <Loader2 size={13} className="animate-spin" />
-                ) : (
-                  <BookPlus size={13} />
-                )}
-                沉淀知识库
-              </button>
+              <>
+                {onDistillSop ? (
+                  <button
+                    type="button"
+                    disabled={distillingSop}
+                    onClick={() => onDistillSop(task)}
+                    title="基于本任务描述、交付产物与验收记录，反向提炼为可复用的 SOP 流水线"
+                    className="flex items-center gap-1 rounded-md bg-indigo-500/25 px-2 py-1 text-[11px] text-indigo-200 transition hover:bg-indigo-500/35 disabled:opacity-50"
+                  >
+                    {distillingSop ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Sparkles size={13} />
+                    )}
+                    提炼 SOP
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={archiving}
+                  onClick={() => void handleArchiveToKnowledge()}
+                  title="将本任务的 RESULT.md 交付结论沉淀为知识库文档，供后续同类任务自动召回"
+                  className="flex items-center gap-1 rounded-md bg-teal-500/20 px-2 py-1 text-[11px] text-teal-200 transition hover:bg-teal-500/30 disabled:opacity-50"
+                >
+                  {archiving ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <BookPlus size={13} />
+                  )}
+                  沉淀知识库
+                </button>
+              </>
             ) : null}
             {task.attachments.length > 0 ? (
               <button

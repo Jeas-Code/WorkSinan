@@ -417,30 +417,8 @@ pub async fn hybrid_search_documents(
     doc_type: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<db::DocumentHit>, String> {
-    let root = state
-        .config
-        .read()
-        .map_err(|_| "读取配置失败".to_string())?
-        .workspace_root
-        .clone();
-    let cfg = crate::cloud_llm::load_config(&root);
-    let query_vec = if cfg.is_embedding_ready() && !keyword.trim().is_empty() {
-        crate::cloud_llm::embed_texts(&cfg, &[keyword.trim().to_string()])
-            .await
-            .ok()
-            .and_then(|mut v| v.pop())
-    } else {
-        None
-    };
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    db::hybrid_search_documents(
-        &conn,
-        &keyword,
-        query_vec.as_deref(),
-        &cfg.embedding_model,
-        doc_type.as_deref(),
-        limit.unwrap_or(20),
-    )
+    db::search_documents_with_options(&conn, keyword.trim(), &db::DocumentSearchOptions{doc_type:doc_type.as_deref(),limit:Some(limit.unwrap_or(20)),..Default::default()})
 }
 
 #[tauri::command]

@@ -705,7 +705,6 @@ pub async fn save_chat_to_knowledge(
     })
     .await
     .map_err(|e| format!("沉淀知识库任务执行异常: {e}"))??;
-    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     let _ = app.emit("documents-changed", json!({ "reason": "chat-saved" }));
     Ok(doc)
 }

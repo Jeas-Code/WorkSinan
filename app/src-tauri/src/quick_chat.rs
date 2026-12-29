@@ -24,7 +24,7 @@ use crate::db::{
 };
 use crate::mcp::{self, McpShared};
 use crate::runner::{self, context, process, RunningProc};
-use crate::{workspace, AppSink};
+use crate::AppSink;
 
 const QUICK_CLOUD_TOOL_MAX_ROUNDS: usize = 8;
 const QUICK_CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
@@ -335,8 +335,7 @@ pub(crate) fn build_workspace_context_block(
                 if !seen_paths.insert(doc.rel_path.clone()) {
                     continue;
                 }
-                let body = workspace::read_document(workspace_root, &doc.rel_path)
-                    .unwrap_or_else(|_| doc.summary.clone());
+                let Ok(body)=crate::knowledge::context(conn,workspace_root,&doc.id) else{continue};
                 let clipped: String = body.chars().take(2200).collect();
                 recalled_blocks.push(format!(
                     "### [会议纪要] {}（{} · 更新于 {}）\n{}",
@@ -358,8 +357,7 @@ pub(crate) fn build_workspace_context_block(
             if !seen_paths.insert(hit.rel_path.clone()) {
                 continue;
             }
-            let body = workspace::read_document(workspace_root, &hit.rel_path)
-                .unwrap_or_else(|_| hit.summary.clone());
+            let Ok(body)=crate::knowledge::context(conn,workspace_root,&hit.id) else{continue};
             let clipped: String = body.chars().take(2200).collect();
             recalled_blocks.push(format!(
                 "### [{}] {}（{} · 更新于 {}）\n{}",
@@ -2610,7 +2608,7 @@ mod tests {
         let rel = "meetings/2026-12-11-vn.md";
         fs::write(
             dir.path().join("data").join(rel),
-            "# 越南提效工具使用说明\n\n讨论了异常处理规则与替票冲减逻辑。",
+            "---\ntitle: 越南提效工具使用说明\n---\n\n讨论了异常处理规则与替票冲减逻辑。",
         )
         .unwrap();
 

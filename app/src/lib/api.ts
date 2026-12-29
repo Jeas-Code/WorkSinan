@@ -69,6 +69,8 @@ import type {
   SendChatMessageResult,
   SnapshotExportResult,
   SnapshotImportResult,
+  SopDistillDraft,
+  SopDistillRequest,
   TagInfo,
   TaskBoardData,
   TaskBoardFilter,
@@ -373,6 +375,8 @@ export const api = {
   saveCustomPlaybook: (input: SaveCustomPlaybookInput) =>
     invoke<PlaybookItem>("save_custom_playbook", { input }),
   runPlaybook: (input: RunPlaybookInput) => invoke<TaskItem[]>("run_playbook", { input }),
+  distillSopDraft: (input: SopDistillRequest) =>
+    invoke<SopDistillDraft>("distill_sop_draft", { input }),
   getDailyDigest: () => invoke<DailyDigest>("get_daily_digest"),
   rotateWebhookToken: (clear = false) =>
     invoke<Bootstrap>("rotate_webhook_token", { clear }),

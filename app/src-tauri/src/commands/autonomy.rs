@@ -344,6 +344,10 @@ pub struct PlaybookStepDto {
     pub assigned_tool: Option<String>,
     #[serde(default)]
     pub employee_id: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    #[serde(default)]
+    pub anti_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -355,6 +359,13 @@ pub struct PlaybookDto {
     pub steps: Vec<PlaybookStepDto>,
     pub tags: Vec<String>,
     pub custom: bool,
+    pub input_vars: Vec<db::PlaybookInputVar>,
+    pub checklist: Vec<String>,
+    pub anti_patterns: Vec<String>,
+    pub source_kind: Option<String>,
+    pub source_refs: Vec<String>,
+    pub run_count: i64,
+    pub pass_count: i64,
 }
 
 #[derive(Deserialize)]
@@ -365,157 +376,188 @@ pub struct SaveCustomPlaybookInput {
     pub description: Option<String>,
     pub steps: Vec<PlaybookStepDto>,
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub input_vars: Option<Vec<db::PlaybookInputVar>>,
+    #[serde(default)]
+    pub checklist: Option<Vec<String>>,
+    #[serde(default)]
+    pub anti_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub source_refs: Option<Vec<String>>,
+}
+
+fn clean_string_list(items: Vec<String>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn step_dto_from_custom(s: db::CustomPlaybookStep) -> PlaybookStepDto {
+    PlaybookStepDto {
+        title: s.title,
+        role: s.role,
+        prompt_template: s.prompt_template,
+        auto_approve: s.auto_approve,
+        verify_cmd: s.verify_cmd,
+        assigned_tool: s.assigned_tool,
+        employee_id: s.employee_id,
+        checklist: s.checklist,
+        anti_patterns: s.anti_patterns,
+    }
+}
+
+fn playbook_dto_from_custom(pb: db::CustomPlaybook) -> PlaybookDto {
+    PlaybookDto {
+        id: pb.id,
+        name: pb.name,
+        description: pb.description,
+        steps: pb.steps.into_iter().map(step_dto_from_custom).collect(),
+        tags: pb.tags,
+        custom: true,
+        input_vars: pb.input_vars,
+        checklist: pb.checklist,
+        anti_patterns: pb.anti_patterns,
+        source_kind: pb.source_kind,
+        source_refs: pb.source_refs,
+        run_count: pb.run_count,
+        pass_count: pb.pass_count,
+    }
+}
+
+fn builtin_step(title: &str, role: &str, prompt_template: &str, auto_approve: bool) -> PlaybookStepDto {
+    PlaybookStepDto {
+        title: title.to_string(),
+        role: role.to_string(),
+        prompt_template: prompt_template.to_string(),
+        auto_approve,
+        verify_cmd: None,
+        assigned_tool: None,
+        employee_id: None,
+        checklist: Vec::new(),
+        anti_patterns: Vec::new(),
+    }
+}
+
+fn builtin_playbook(
+    id: &str,
+    name: &str,
+    description: &str,
+    steps: Vec<PlaybookStepDto>,
+    tags: Vec<&str>,
+) -> PlaybookDto {
+    PlaybookDto {
+        id: id.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+        steps,
+        tags: tags.into_iter().map(ToString::to_string).collect(),
+        custom: false,
+        input_vars: Vec::new(),
+        checklist: Vec::new(),
+        anti_patterns: Vec::new(),
+        source_kind: None,
+        source_refs: Vec::new(),
+        run_count: 0,
+        pass_count: 0,
+    }
 }
 
 #[tauri::command]
 pub fn list_playbooks(state: State<'_, AppState>) -> Vec<PlaybookDto> {
     let mut list = vec![
-        PlaybookDto {
-            id: "code_fix_pipeline".to_string(),
-            name: "代码修复与单测流水线".to_string(),
-            description:
-                "三步自动接力：复现定位根因 → 编写修复与单测（带自动验收与重试）→ 变更审查与说明"
-                    .to_string(),
-            steps: vec![
-                PlaybookStepDto {
-                    title: "步骤 1：复现问题并定位根因".to_string(),
-                    role: "分析与方案设计".to_string(),
-                    prompt_template: "围绕目标「{topic}」定位根因与影响范围，给出清晰修复方案并写入 RESULT.md（本步只分析，不改核心业务代码）。".to_string(),
-                    auto_approve: true,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
-                PlaybookStepDto {
-                    title: "步骤 2：编写修复代码与单元测试".to_string(),
-                    role: "编码实现 + 验收门禁".to_string(),
-                    prompt_template: "严格按照前置任务给出的根因与修复方案，完成「{topic}」的代码修改与单元测试，确保验收命令通过。".to_string(),
-                    auto_approve: true,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
-                PlaybookStepDto {
-                    title: "步骤 3：变更审查与总结说明".to_string(),
-                    role: "Diff Review + 交付摘要".to_string(),
-                    prompt_template: "检查前置任务针对「{topic}」的全部代码变更与测试结果：若发现 Blocker/Major 缺陷或测试未通过，调用 MCP reject_and_requeue_task 自动打回前置实现任务返工；全部通过后调用 post_task_review_note(decision=\"approve\") 放行，并输出审查结论、潜在风险与变更摘要到 RESULT.md。".to_string(),
-                    auto_approve: false,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
+        builtin_playbook(
+            "code_fix_pipeline",
+            "代码修复与单测流水线",
+            "三步自动接力：复现定位根因 → 编写修复与单测（带自动验收与重试）→ 变更审查与说明",
+            vec![
+                builtin_step(
+                    "步骤 1：复现问题并定位根因",
+                    "分析与方案设计",
+                    "围绕目标「{topic}」定位根因与影响范围，给出清晰修复方案并写入 RESULT.md（本步只分析，不改核心业务代码）。",
+                    true,
+                ),
+                builtin_step(
+                    "步骤 2：编写修复代码与单元测试",
+                    "编码实现 + 验收门禁",
+                    "严格按照前置任务给出的根因与修复方案，完成「{topic}」的代码修改与单元测试，确保验收命令通过。",
+                    true,
+                ),
+                builtin_step(
+                    "步骤 3：变更审查与总结说明",
+                    "Diff Review + 交付摘要",
+                    "检查前置任务针对「{topic}」的全部代码变更与测试结果：若发现 Blocker/Major 缺陷或测试未通过，调用 MCP reject_and_requeue_task 自动打回前置实现任务返工；全部通过后调用 post_task_review_note(decision=\"approve\") 放行，并输出审查结论、潜在风险与变更摘要到 RESULT.md。",
+                    false,
+                ),
             ],
-            tags: vec!["代码修复".to_string()],
-            custom: false,
-        },
-        PlaybookDto {
-            id: "deep_research_pipeline".to_string(),
-            name: "深度调研与知识沉淀流水线".to_string(),
-            description:
-                "两步自动接力：检索本地知识与外部资料梳理大纲 → 撰写完整调研报告并写入知识库"
-                    .to_string(),
-            steps: vec![
-                PlaybookStepDto {
-                    title: "步骤 1：资料收集与核心大纲".to_string(),
-                    role: "信息检索与结构化".to_string(),
-                    prompt_template: "围绕「{topic}」检索本地知识库、会议纪要与相关资料，提炼关键事实与对比维度，输出结构化大纲到 RESULT.md。".to_string(),
-                    auto_approve: true,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
-                PlaybookStepDto {
-                    title: "步骤 2：撰写完整报告并沉淀知识库".to_string(),
-                    role: "报告交付 + 知识反哺".to_string(),
-                    prompt_template: "基于前置调研大纲撰写完整的「{topic}」分析报告写入产物目录，并将核心结论通过 MCP write_workspace_doc 沉淀至知识库。".to_string(),
-                    auto_approve: false,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
+            vec!["代码修复"],
+        ),
+        builtin_playbook(
+            "deep_research_pipeline",
+            "深度调研与知识沉淀流水线",
+            "两步自动接力：检索本地知识与外部资料梳理大纲 → 撰写完整调研报告并写入知识库",
+            vec![
+                builtin_step(
+                    "步骤 1：资料收集与核心大纲",
+                    "信息检索与结构化",
+                    "围绕「{topic}」检索本地知识库、会议纪要与相关资料，提炼关键事实与对比维度，输出结构化大纲到 RESULT.md。",
+                    true,
+                ),
+                builtin_step(
+                    "步骤 2：撰写完整报告并沉淀知识库",
+                    "报告交付 + 知识反哺",
+                    "基于前置调研大纲撰写完整的「{topic}」分析报告写入产物目录，并将核心结论通过 MCP write_workspace_doc 沉淀至知识库。",
+                    false,
+                ),
             ],
-            tags: vec!["调研".to_string()],
-            custom: false,
-        },
-        PlaybookDto {
-            id: "daily_digest_pipeline".to_string(),
-            name: "项目进度与日报整理".to_string(),
-            description: "扫描工作目录近期变更与会议纪要，输出当日进度、风险点与明日建议"
-                .to_string(),
-            steps: vec![PlaybookStepDto {
-                title: "汇总当日变更与会议待办并输出日报".to_string(),
-                role: "自动巡检 + 汇总交付".to_string(),
-                prompt_template: "扫描工作目录近期 Git 提交与会议纪要，围绕「{topic}」生成今日进展、阻塞项与明日优先事项，写入 RESULT.md。".to_string(),
-                auto_approve: true,
-                verify_cmd: None,
-                assigned_tool: None,
-                employee_id: None,
-            }],
-            tags: vec!["日报".to_string()],
-            custom: false,
-        },
-        PlaybookDto {
-            id: "video_production_pipeline".to_string(),
-            name: "视频生产与多模态抽帧质检流水线".to_string(),
-            description:
-                "三步自动接力：分镜脚本与素材规划 → 调用媒体 MCP 生成配音/画面并 ffmpeg 合成 → 多模态模型抽帧质检与验收交付"
-                    .to_string(),
-            steps: vec![
-                PlaybookStepDto {
-                    title: "步骤 1：撰写分镜脚本与口播文案".to_string(),
-                    role: "编剧与分镜规划".to_string(),
-                    prompt_template: "围绕主题「{topic}」设计完整视频分镜脚本，包含口播文案、镜头画面提示词、单镜时长、字幕清单与预期验收标准，输出结构化脚本到 RESULT.md。".to_string(),
-                    auto_approve: true,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
-                PlaybookStepDto {
-                    title: "步骤 2：生成配音/画面并 ffmpeg 合成成片".to_string(),
-                    role: "媒体生成 + 合成 + 门禁".to_string(),
-                    prompt_template: "严格按前置分镜脚本，调用外部媒体 MCP 工具（ext__media__synthesize_speech、ext__media__generate_image / ext__media__generate_video_clip、ext__media__compose_video）生成音频与视觉素材并合成为标准 MP4 成片，确保通过验收门禁，并将成片路径与参数摘要写入 RESULT.md。".to_string(),
-                    auto_approve: true,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
-                PlaybookStepDto {
-                    title: "步骤 3：多模态模型抽帧质检与交付验收".to_string(),
-                    role: "抽帧质检 + 自动打回/放行".to_string(),
-                    prompt_template: "调用 ext__media__inspect_video_frames 对前置生成的「{topic}」成片视频执行技术参数校验、均匀抽帧与多模态模型视觉打分，生成 video-qa-report.md：若发现黑帧、花屏、字幕乱码或内容偏离脚本等未达标问题，调用 MCP reject_and_requeue_task 自动打回前置合成任务返工；全部达标后调用 post_task_review_note(decision=\"approve\") 放行并输出验收结论到 RESULT.md。".to_string(),
-                    auto_approve: false,
-                    verify_cmd: None,
-                    assigned_tool: None,
-                    employee_id: None,
-                },
+            vec!["调研"],
+        ),
+        builtin_playbook(
+            "daily_digest_pipeline",
+            "项目进度与日报整理",
+            "扫描工作目录近期变更与会议纪要，输出当日进度、风险点与明日建议",
+            vec![builtin_step(
+                "汇总当日变更与会议待办并输出日报",
+                "自动巡检 + 汇总交付",
+                "扫描工作目录近期 Git 提交与会议纪要，围绕「{topic}」生成今日进展、阻塞项与明日优先事项，写入 RESULT.md。",
+                true,
+            )],
+            vec!["日报"],
+        ),
+        builtin_playbook(
+            "video_production_pipeline",
+            "视频生产与多模态抽帧质检流水线",
+            "三步自动接力：分镜脚本与素材规划 → 调用媒体 MCP 生成配音/画面并 ffmpeg 合成 → 多模态模型抽帧质检与验收交付",
+            vec![
+                builtin_step(
+                    "步骤 1：撰写分镜脚本与口播文案",
+                    "编剧与分镜规划",
+                    "围绕主题「{topic}」设计完整视频分镜脚本，包含口播文案、镜头画面提示词、单镜时长、字幕清单与预期验收标准，输出结构化脚本到 RESULT.md。",
+                    true,
+                ),
+                builtin_step(
+                    "步骤 2：生成配音/画面并 ffmpeg 合成成片",
+                    "媒体生成 + 合成 + 门禁",
+                    "严格按前置分镜脚本，调用外部媒体 MCP 工具（ext__media__synthesize_speech、ext__media__generate_image / ext__media__generate_video_clip、ext__media__compose_video）生成音频与视觉素材并合成为标准 MP4 成片，确保通过验收门禁，并将成片路径与参数摘要写入 RESULT.md。",
+                    true,
+                ),
+                builtin_step(
+                    "步骤 3：多模态模型抽帧质检与交付验收",
+                    "抽帧质检 + 自动打回/放行",
+                    "调用 ext__media__inspect_video_frames 对前置生成的「{topic}」成片视频执行技术参数校验、均匀抽帧与多模态模型视觉打分，生成 video-qa-report.md：若发现黑帧、花屏、字幕乱码或内容偏离脚本等未达标问题，调用 MCP reject_and_requeue_task 自动打回前置合成任务返工；全部达标后调用 post_task_review_note(decision=\"approve\") 放行并输出验收结论到 RESULT.md。",
+                    false,
+                ),
             ],
-            tags: vec!["视频生产".to_string(), "多模态".to_string()],
-            custom: false,
-        },
+            vec!["视频生产", "多模态"],
+        ),
     ];
     if let Ok(conn) = state.db.lock() {
         if let Ok(customs) = db::list_custom_playbooks(&conn) {
             for pb in customs {
-                list.push(PlaybookDto {
-                    id: pb.id,
-                    name: pb.name,
-                    description: pb.description,
-                    steps: pb
-                        .steps
-                        .into_iter()
-                        .map(|s| PlaybookStepDto {
-                            title: s.title,
-                            role: s.role,
-                            prompt_template: s.prompt_template,
-                            auto_approve: s.auto_approve,
-                            verify_cmd: s.verify_cmd,
-                            assigned_tool: s.assigned_tool,
-                            employee_id: s.employee_id,
-                        })
-                        .collect(),
-                    tags: pb.tags,
-                    custom: true,
-                });
+                list.push(playbook_dto_from_custom(pb));
             }
         }
     }
@@ -556,6 +598,8 @@ pub fn save_custom_playbook(
                     .employee_id
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty()),
+                checklist: clean_string_list(s.checklist),
+                anti_patterns: clean_string_list(s.anti_patterns),
             })
         })
         .collect();
@@ -564,6 +608,26 @@ pub fn save_custom_playbook(
     }
     let description = input.description.unwrap_or_default().trim().to_string();
     let tags = db::normalize_tags(&input.tags.unwrap_or_default()).unwrap_or_default();
+    let clean_vars = |vars: Vec<db::PlaybookInputVar>| -> Vec<db::PlaybookInputVar> {
+        vars.into_iter()
+            .filter_map(|v| {
+                let key = v.key.trim().to_string();
+                let label = v.label.trim().to_string();
+                if key.is_empty() || label.is_empty() {
+                    return None;
+                }
+                Some(db::PlaybookInputVar {
+                    key,
+                    label,
+                    default_value: v
+                        .default_value
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty()),
+                    required: v.required,
+                })
+            })
+            .collect()
+    };
     let now = db::now_string();
     let existing_id = input
         .id
@@ -580,6 +644,29 @@ pub fn save_custom_playbook(
             description,
             steps,
             tags,
+            input_vars: input
+                .input_vars
+                .map(&clean_vars)
+                .unwrap_or(existing.input_vars),
+            checklist: input
+                .checklist
+                .map(clean_string_list)
+                .unwrap_or(existing.checklist),
+            anti_patterns: input
+                .anti_patterns
+                .map(clean_string_list)
+                .unwrap_or(existing.anti_patterns),
+            source_kind: input
+                .source_kind
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or(existing.source_kind),
+            source_refs: input
+                .source_refs
+                .map(clean_string_list)
+                .unwrap_or(existing.source_refs),
+            run_count: existing.run_count,
+            pass_count: existing.pass_count,
             created_at: existing.created_at,
             updated_at: now,
         };
@@ -592,6 +679,20 @@ pub fn save_custom_playbook(
             description,
             steps,
             tags,
+            input_vars: input.input_vars.map(&clean_vars).unwrap_or_default(),
+            checklist: input.checklist.map(clean_string_list).unwrap_or_default(),
+            anti_patterns: input
+                .anti_patterns
+                .map(clean_string_list)
+                .unwrap_or_default(),
+            source_kind: input
+                .source_kind
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some("manual".to_string())),
+            source_refs: input.source_refs.map(clean_string_list).unwrap_or_default(),
+            run_count: 0,
+            pass_count: 0,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -599,26 +700,26 @@ pub fn save_custom_playbook(
         created
     };
 
-    Ok(PlaybookDto {
-        id: pb.id,
-        name: pb.name,
-        description: pb.description,
-        steps: pb
-            .steps
-            .into_iter()
-            .map(|s| PlaybookStepDto {
-                title: s.title,
-                role: s.role,
-                prompt_template: s.prompt_template,
-                auto_approve: s.auto_approve,
-                verify_cmd: s.verify_cmd,
-                assigned_tool: s.assigned_tool,
-                employee_id: s.employee_id,
-            })
-            .collect(),
-        tags: pb.tags,
-        custom: true,
-    })
+    Ok(playbook_dto_from_custom(pb))
+}
+
+/// 从已完成任务、流水线批次或群聊记录反向提炼可复用 SOP 草案（只读，不落库）
+#[tauri::command]
+pub async fn distill_sop_draft(
+    state: State<'_, AppState>,
+    input: crate::sop_distill::SopDistillRequest,
+) -> Result<crate::sop_distill::SopDistillDraft, String> {
+    let workspace_root = state
+        .config
+        .read()
+        .map_err(|_| "读取配置失败".to_string())?
+        .workspace_root
+        .clone();
+    let evidence = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+        crate::sop_distill::collect_source_evidence(&conn, &workspace_root, &input.source)?
+    };
+    crate::sop_distill::distill_from_evidence(&workspace_root, &input, &evidence).await
 }
 
 #[derive(Deserialize)]
@@ -631,6 +732,8 @@ pub struct RunPlaybookInput {
     pub assigned_tool: Option<String>,
     pub verify_cmd: Option<String>,
     pub auto_run: Option<bool>,
+    #[serde(default)]
+    pub variables: Option<std::collections::HashMap<String, String>>,
 }
 
 /// 根据 Playbook ID 展开生成带 `depends_on` 依赖链的一组串联任务（供手动拉起与定时触发器共用）
@@ -642,6 +745,29 @@ pub(crate) fn build_playbook_tasks(
     assigned_tool: Option<String>,
     verify_cmd: Option<String>,
     auto_run: bool,
+) -> Result<Vec<Task>, String> {
+    build_playbook_tasks_with_vars(
+        conn,
+        playbook_id,
+        topic,
+        work_dir,
+        assigned_tool,
+        verify_cmd,
+        auto_run,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_playbook_tasks_with_vars(
+    conn: &rusqlite::Connection,
+    playbook_id: &str,
+    topic: &str,
+    work_dir: Option<String>,
+    assigned_tool: Option<String>,
+    verify_cmd: Option<String>,
+    auto_run: bool,
+    variables: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<Vec<Task>, String> {
     let topic = topic.trim();
     if topic.is_empty() {
@@ -792,6 +918,22 @@ pub(crate) fn build_playbook_tasks(
         other => {
             let custom_pb = db::get_custom_playbook(conn, other)?
                 .ok_or_else(|| format!("未知 Playbook 模板: {other}"))?;
+            let mut vars_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for v in &custom_pb.input_vars {
+                if let Some(ref dv) = v.default_value {
+                    if !dv.trim().is_empty() {
+                        vars_map.insert(v.key.clone(), dv.trim().to_string());
+                    }
+                }
+            }
+            if let Some(provided) = variables {
+                for (k, v) in provided {
+                    if !k.trim().is_empty() && !v.trim().is_empty() {
+                        vars_map.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                }
+            }
             let total = custom_pb.steps.len().max(1);
             let any_step_verify = custom_pb.steps.iter().any(|s| {
                 s.verify_cmd
@@ -801,19 +943,58 @@ pub(crate) fn build_playbook_tasks(
             });
             let mut prev_id: Option<String> = None;
             for (idx, step) in custom_pb.steps.iter().enumerate() {
-                let step_title = if step.title.contains("{topic}") {
-                    step.title.replace("{topic}", topic)
-                } else {
-                    format!("[{}/{} {}] {topic}", idx + 1, total, step.title)
-                };
-                let desc = if step.prompt_template.trim().is_empty() {
+                let rendered_title = crate::sop_distill::render_template_vars(
+                    &step.title,
+                    topic,
+                    Some(&vars_map),
+                );
+                let step_title =
+                    if step.title.contains("{topic}") || rendered_title != step.title {
+                        rendered_title
+                    } else {
+                        format!("[{}/{} {}] {topic}", idx + 1, total, rendered_title)
+                    };
+                let mut desc = if step.prompt_template.trim().is_empty() {
                     format!(
                         "围绕「{topic}」完成阶段「{}」（{}），将结论写入 RESULT.md。",
                         step.title, step.role
                     )
                 } else {
-                    step.prompt_template.replace("{topic}", topic)
+                    crate::sop_distill::render_template_vars(
+                        &step.prompt_template,
+                        topic,
+                        Some(&vars_map),
+                    )
                 };
+
+                let mut step_checklist: Vec<String> = step.checklist.clone();
+                if idx + 1 == total {
+                    for item in &custom_pb.checklist {
+                        if !step_checklist.contains(item) {
+                            step_checklist.push(item.clone());
+                        }
+                    }
+                }
+                if !step_checklist.is_empty() {
+                    desc.push_str("\n\n### 验收清单\n");
+                    for item in &step_checklist {
+                        desc.push_str(&format!("- [ ] {item}\n"));
+                    }
+                }
+
+                let mut step_anti: Vec<String> = step.anti_patterns.clone();
+                for item in &custom_pb.anti_patterns {
+                    if !step_anti.contains(item) {
+                        step_anti.push(item.clone());
+                    }
+                }
+                if !step_anti.is_empty() {
+                    desc.push_str("\n\n### 历史反例与避坑提醒\n");
+                    for item in &step_anti {
+                        desc.push_str(&format!("- {item}\n"));
+                    }
+                }
+
                 let emp = step
                     .employee_id
                     .as_deref()
@@ -873,7 +1054,7 @@ pub fn run_playbook(
 ) -> Result<Vec<Task>, String> {
     let created = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let mut tasks = build_playbook_tasks(
+        let mut tasks = build_playbook_tasks_with_vars(
             &conn,
             &input.playbook_id,
             &input.topic,
@@ -881,14 +1062,26 @@ pub fn run_playbook(
             input.assigned_tool,
             input.verify_cmd,
             input.auto_run.unwrap_or(true),
+            input.variables.as_ref(),
         )?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         if let Some(id) = &input.project_id {
             crate::projects::active(&tx, id)?;
         }
+        let is_custom = db::get_custom_playbook(&tx, &input.playbook_id)?.is_some();
         for task in &mut tasks {
             task.project_id.clone_from(&input.project_id);
             db::insert_task(&tx, task)?;
+            if is_custom {
+                tx.execute(
+                    "UPDATE tasks SET source_playbook_id = ?1 WHERE id = ?2",
+                    rusqlite::params![&input.playbook_id, &task.id],
+                )
+                .map_err(|e| format!("回写任务来源 Playbook 失败: {e}"))?;
+            }
+        }
+        if is_custom {
+            db::record_custom_playbook_run(&tx, &input.playbook_id)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         tasks
@@ -1373,5 +1566,94 @@ mod tests {
         assert_eq!(tasks[1].max_retries, 2);
         assert_eq!(tasks[2].depends_on, vec![tasks[1].id.clone()]);
         assert!(!tasks[2].auto_approve);
+    }
+
+    #[test]
+    fn build_playbook_tasks_expands_variables_checklist_and_anti_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("custom_sop_playbook.db")).unwrap();
+        let now = db::now_string();
+        let pb = db::CustomPlaybook {
+            id: "custom_sop_01".to_string(),
+            name: "月度对账 SOP".to_string(),
+            description: "按账期核对账单".to_string(),
+            steps: vec![
+                db::CustomPlaybookStep {
+                    title: "拉取 {period} 原始账单".to_string(),
+                    role: "数据采集".to_string(),
+                    prompt_template: "针对「{topic}」拉取 {period} 账期（币种 {currency}）原始数据".to_string(),
+                    auto_approve: true,
+                    verify_cmd: None,
+                    assigned_tool: None,
+                    employee_id: None,
+                    checklist: vec!["账单行数 > 0".to_string()],
+                    anti_patterns: vec!["不要混入上月已结账数据".to_string()],
+                },
+                db::CustomPlaybookStep {
+                    title: "输出差异报告".to_string(),
+                    role: "验收交付".to_string(),
+                    prompt_template: "汇总「{topic}」的 {period} 差异项".to_string(),
+                    auto_approve: false,
+                    verify_cmd: Some("cargo test".to_string()),
+                    assigned_tool: None,
+                    employee_id: None,
+                    checklist: vec!["差异率 <= 0.01%".to_string()],
+                    anti_patterns: Vec::new(),
+                },
+            ],
+            tags: vec!["财务".to_string()],
+            input_vars: vec![
+                db::PlaybookInputVar {
+                    key: "period".to_string(),
+                    label: "账期".to_string(),
+                    default_value: Some("2026-01".to_string()),
+                    required: true,
+                },
+                db::PlaybookInputVar {
+                    key: "currency".to_string(),
+                    label: "币种".to_string(),
+                    default_value: Some("CNY".to_string()),
+                    required: false,
+                },
+            ],
+            checklist: vec!["完整结论写入 RESULT.md".to_string()],
+            anti_patterns: vec!["禁止使用 float 累加金额".to_string()],
+            source_kind: Some("task".to_string()),
+            source_refs: vec!["task-seed-1".to_string()],
+            run_count: 0,
+            pass_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db::insert_custom_playbook(&conn, &pb).unwrap();
+
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("period".to_string(), "2026-12".to_string());
+
+        let tasks = super::build_playbook_tasks_with_vars(
+            &conn,
+            "custom_sop_01",
+            "华东区年末对账",
+            None,
+            None,
+            None,
+            true,
+            Some(&vars),
+        )
+        .unwrap();
+
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].title, "拉取 2026-12 原始账单");
+        assert!(tasks[0].description.contains("2026-12 账期（币种 CNY）"));
+        assert!(tasks[0].description.contains("### 验收清单"));
+        assert!(tasks[0].description.contains("账单行数 > 0"));
+        assert!(tasks[0].description.contains("### 历史反例与避坑提醒"));
+        assert!(tasks[0].description.contains("不要混入上月已结账数据"));
+        assert!(tasks[0].description.contains("禁止使用 float 累加金额"));
+
+        assert_eq!(tasks[1].depends_on, vec![tasks[0].id.clone()]);
+        assert!(tasks[1].description.contains("完整结论写入 RESULT.md"));
+        assert!(tasks[1].description.contains("差异率 <= 0.01%"));
+        assert_eq!(tasks[1].verify_cmd.as_deref(), Some("cargo test"));
     }
 }

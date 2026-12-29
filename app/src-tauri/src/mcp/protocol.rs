@@ -883,6 +883,126 @@ fn tool_list() -> Value {
                     },
                     "required": ["goal_id"]
                 }
+            },
+            {
+                "name": "distill_sop_draft",
+                "description": "【只读提炼】从已完成任务、多步流水线批次或群聊记录反向提炼可复用的结构化 SOP（CustomPlaybook）草案，包含输入变量（inputVars）、执行步骤（steps）、验收清单（checklist）与反例库（antiPatterns）。不会直接写入数据库，仅返回草案 JSON 供人工审阅或后续调用 propose_playbook_sop 提交提案",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_kind": {
+                            "type": "string",
+                            "enum": ["task", "pipeline_batch", "chat_group"],
+                            "description": "提炼来源类型：task（单任务）、pipeline_batch（多步流水线）或 chat_group（群聊协作记录）"
+                        },
+                        "task_id": {
+                            "type": "string",
+                            "description": "当 source_kind=task 时必填：目标任务 ID"
+                        },
+                        "task_ids": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "当 source_kind=pipeline_batch 时可选：流水线包含的任务 ID 列表"
+                        },
+                        "root_task_id": {
+                            "type": "string",
+                            "description": "当 source_kind=pipeline_batch 时可选：末端/任意任务 ID，服务端会自动沿 depends_on 回溯整条流水线"
+                        },
+                        "group_id": {
+                            "type": "string",
+                            "description": "当 source_kind=chat_group 时必填：群聊 ID"
+                        },
+                        "limit_messages": {
+                            "type": "integer",
+                            "description": "当 source_kind=chat_group 时可选：采样的最近消息条数（5-60，默认 30）"
+                        },
+                        "hint_name": {
+                            "type": "string",
+                            "description": "可选：期望的 SOP 模板名称提示"
+                        },
+                        "include_anti_patterns": {
+                            "type": "boolean",
+                            "description": "可选：是否从返工/审查记录中提炼反例库，默认 true"
+                        },
+                        "include_verify_cmd": {
+                            "type": "boolean",
+                            "description": "可选：是否保留自动化验收命令，默认 true"
+                        }
+                    },
+                    "required": ["source_kind"]
+                }
+            },
+            {
+                "name": "propose_playbook_sop",
+                "description": "【受控提案】将提炼好的结构化 SOP 草案提交至司南主动参谋收件箱（proactive_insights，kind=playbook_sop_proposal，action_type=create_playbook），必须经人工点击「采纳」后才会落盘为正式 CustomPlaybook。内置只读权限拦截、密钥脱敏、14 天指纹去重冷却期与 24 小时频控上限",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "draft": {
+                            "type": "object",
+                            "description": "distill_sop_draft 返回的 SOP 草案对象（或符合同结构的对象，必须含 name、steps 与 sourceRefs）",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "inputVars": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "key": { "type": "string" },
+                                            "label": { "type": "string" },
+                                            "defaultValue": { "type": ["string", "null"] },
+                                            "required": { "type": "boolean" }
+                                        },
+                                        "required": ["key", "label"]
+                                    }
+                                },
+                                "steps": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "title": { "type": "string" },
+                                            "role": { "type": "string" },
+                                            "promptTemplate": { "type": "string" },
+                                            "autoApprove": { "type": "boolean" },
+                                            "verifyCmd": { "type": ["string", "null"] },
+                                            "assignedTool": { "type": ["string", "null"] },
+                                            "employeeId": { "type": ["string", "null"] },
+                                            "checklist": { "type": "array", "items": { "type": "string" } },
+                                            "antiPatterns": { "type": "array", "items": { "type": "string" } }
+                                        },
+                                        "required": ["title", "role"]
+                                    }
+                                },
+                                "checklist": { "type": "array", "items": { "type": "string" } },
+                                "antiPatterns": { "type": "array", "items": { "type": "string" } },
+                                "sourceKind": { "type": "string" },
+                                "sourceRefs": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["name", "steps", "sourceRefs"]
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "为何建议将此流程沉淀为可复用 SOP 的简明理由"
+                        },
+                        "severity": {
+                            "type": "string",
+                            "enum": ["info", "warn", "high"],
+                            "description": "可选：提案优先级，默认 info"
+                        },
+                        "proposer_employee_id": {
+                            "type": "string",
+                            "description": "可选：提案数字员工 ID（用于权限与白名单校验）"
+                        },
+                        "proposer_handle": {
+                            "type": "string",
+                            "description": "可选：提案数字员工 @handle（如 资料官）"
+                        }
+                    },
+                    "required": ["draft", "rationale"]
+                }
             }
         ]
     })
@@ -936,6 +1056,8 @@ const CLOUD_ASSISTANT_TOOLS: &[&str] = &[
     "upsert_goal_milestones",
     "resolve_milestone_review",
     "compile_goal_report",
+    "distill_sop_draft",
+    "propose_playbook_sop",
 ];
 
 /// 只读权限级别允许的工具集合
@@ -952,6 +1074,7 @@ const READONLY_ASSISTANT_TOOLS: &[&str] = &[
     "list_canonical_facts",
     "list_conflict_tickets",
     "get_goal_board",
+    "distill_sop_draft",
 ];
 
 /// 按数字员工的权限级别与 MCP 白名单，导出 OpenAI Function Calling 格式的 `tools` 数组（含已挂载外部 MCP 工具）

@@ -642,7 +642,6 @@ pub async fn archive_task_to_knowledge(
         "documents-changed",
         json!({ "reason": "task-archived", "taskId": id, "relPath": doc.rel_path }),
     );
-    crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     Ok(doc)
 }
 
@@ -727,7 +726,6 @@ pub fn review_task(
             "documents-changed",
             json!({ "reason": "task-archived", "taskId": id, "relPath": rel_path }),
         );
-        crate::advisor::spawn_background_embedding_sync(state.db.clone(), root);
     }
     Ok((!warnings.is_empty()).then(|| warnings.join(" · ")))
 }

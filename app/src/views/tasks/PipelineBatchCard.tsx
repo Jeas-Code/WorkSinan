@@ -1,6 +1,6 @@
 import { Fragment, useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, GitBranch } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, GitBranch, Loader2, Sparkles } from "lucide-react";
 import { cn, TASK_STATUS_META } from "../../lib/utils";
 import type { TaskItem } from "../../lib/types";
 import type { PipelineBatch, PipelineOverallStatus } from "./autonomyHelpers";
@@ -47,23 +47,27 @@ export function PipelineBatchCard({
   batch,
   defaultExpanded = true,
   renderTask,
+  onDistillBatch,
+  distilling = false,
 }: {
   batch: PipelineBatch;
   defaultExpanded?: boolean;
   renderTask: (task: TaskItem, index: number) => ReactNode;
+  onDistillBatch?: (batch: PipelineBatch) => void;
+  distilling?: boolean;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const badge = OVERALL_BADGE[batch.overallStatus];
 
   return (
     <section className="overflow-hidden rounded-2xl border border-indigo-200/80 bg-white/90 shadow-sm">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full px-4 py-3 text-left transition hover:bg-indigo-50/40"
-      >
+      <div className="px-4 py-3 transition hover:bg-indigo-50/40">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
             {expanded ? (
               <ChevronDown size={15} className="shrink-0 text-indigo-500" />
             ) : (
@@ -79,8 +83,24 @@ export function PipelineBatchCard({
             >
               {badge.label}
             </span>
-          </div>
+          </button>
           <div className="flex items-center gap-2.5 text-[11px] text-slate-500">
+            {onDistillBatch ? (
+              <button
+                type="button"
+                disabled={distilling}
+                onClick={() => onDistillBatch(batch)}
+                title="将整条流水线批次的步骤、验收与反例反向提炼为可复用 SOP"
+                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/80 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50"
+              >
+                {distilling ? (
+                  <Loader2 size={11} className="animate-spin" />
+                ) : (
+                  <Sparkles size={11} />
+                )}
+                提炼 SOP
+              </button>
+            ) : null}
             <span>
               已完成 {batch.doneCount} / {batch.total} 步
             </span>
@@ -96,7 +116,11 @@ export function PipelineBatchCard({
           </div>
         </div>
 
-        <div className="mt-2 flex flex-wrap items-center gap-1 pl-6">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-2 flex w-full flex-wrap items-center gap-1 pl-6 text-left"
+        >
           {batch.tasks.map((step, idx) => {
             const meta = TASK_STATUS_META[step.status];
             return (
@@ -112,8 +136,8 @@ export function PipelineBatchCard({
               </Fragment>
             );
           })}
-        </div>
-      </button>
+        </button>
+      </div>
 
       {expanded ? (
         <div className="space-y-2.5 border-t border-indigo-100 bg-slate-50/50 p-3">

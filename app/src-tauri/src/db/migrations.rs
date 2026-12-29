@@ -83,10 +83,15 @@ const MIGRATIONS: &[Migration] = &[
         c.execute_batch(include_str!("v38.sql"))
             .map_err(|e| e.to_string())
     }),
+    (39, |c| c.execute_batch(include_str!("v39.sql")).map_err(|e|e.to_string())),
+    (40, |c| {
+        c.execute_batch(include_str!("v40.sql"))
+            .map_err(|e| e.to_string())
+    }),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 38;
+pub const LATEST_VERSION: i64 = 40;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1434,7 +1439,7 @@ mod fts_migration_tests {
 
     #[test]
     fn l4_t00_restores_committed_wal_and_rejects_future_schema() {
-        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37] {
+        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37, 38] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pilot.db");
             let source = Connection::open(&path).unwrap();
@@ -1478,5 +1483,51 @@ mod fts_migration_tests {
             drop(restored);
             assert!(init(&restore).is_err());
         }
+    }
+
+    #[test]
+    fn migrates_v39_to_v40_playbook_sop_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v39.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..39] {
+                func(&conn).unwrap();
+                conn.pragma_update(None, "user_version", ver).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO custom_playbooks (id, name, description, steps_json, tags, created_at, updated_at)
+                 VALUES ('pb-v39', '旧版流水线', '来自 v39', '[{\"title\":\"步骤1\",\"role\":\"执行\",\"promptTemplate\":\"处理 {topic}\",\"autoApprove\":false}]', '[\"旧版\"]', '2026-12-28 10:00:00', '2026-12-28 10:00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, title, description, status, auto_run, context_doc_ids, progress, created_at, updated_at)
+                 VALUES ('t-v39', 'v39 任务', '', 'todo', 0, '[]', 0, '2026-12-28 10:00:00', '2026-12-28 10:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v39 升级到 v40 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+        run_migrations(&conn).unwrap();
+
+        let pb = db::get_custom_playbook(&conn, "pb-v39")
+            .unwrap()
+            .expect("旧版 Playbook 应保留");
+        assert!(pb.input_vars.is_empty());
+        assert!(pb.checklist.is_empty());
+        assert!(pb.anti_patterns.is_empty());
+        assert!(pb.source_kind.is_none());
+        assert!(pb.source_refs.is_empty());
+        assert_eq!(pb.run_count, 0);
+        assert_eq!(pb.pass_count, 0);
+        assert_eq!(pb.steps.len(), 1);
+        assert!(pb.steps[0].checklist.is_empty());
+        assert!(pb.steps[0].anti_patterns.is_empty());
+
+        let has_col = column_exists(&conn, "tasks", "source_playbook_id").unwrap();
+        assert!(has_col, "tasks.source_playbook_id 列应已创建");
     }
 }

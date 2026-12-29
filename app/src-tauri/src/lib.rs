@@ -15,9 +15,11 @@ pub mod logging;
 pub mod mcp;
 pub mod memory;
 pub mod projects;
+mod knowledge;
 pub mod quick_chat;
 pub mod runner;
 pub mod scheduler;
+pub mod sop_distill;
 pub mod task_io;
 pub mod traffic_gateway;
 pub mod traffic_monitor;
@@ -703,6 +705,8 @@ pub fn run() {
             commands::system::sync_app_appearance,
             commands::system::open_workspace_dir,
             commands::system::open_output_dir,
+            knowledge::knowledge_action,
+            knowledge::kb_refresh_site,
             commands::docs::open_document,
             commands::docs::list_documents,
             commands::docs::read_document_content,
@@ -846,6 +850,7 @@ pub fn run() {
             commands::autonomy::answer_clarification,
             commands::autonomy::list_playbooks,
             commands::autonomy::save_custom_playbook,
+            commands::autonomy::distill_sop_draft,
             commands::autonomy::run_playbook,
             commands::autonomy::get_daily_digest,
             commands::autonomy::get_project_memory,

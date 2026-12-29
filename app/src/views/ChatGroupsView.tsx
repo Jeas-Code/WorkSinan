@@ -34,6 +34,7 @@ import {
   Play,
   Plus,
   Send,
+  Sparkles,
   Target,
   Terminal,
   Trash2,
@@ -61,8 +62,10 @@ import type {
   DigitalEmployee,
   Goal,
   GoalInput,
+  SopDistillDraft,
   ToastTone,
 } from "../lib/types";
+import { PlaybookModal } from "./tasks/AutonomyModals";
 import {
   ATTACHMENT_MAX_BYTES,
   baseName,
@@ -264,6 +267,8 @@ export default function ChatGroupsView({
     messageIds: string[] | null;
   } | null>(null);
   const [savingKnowledge, setSavingKnowledge] = useState(false);
+  const [distillDraft, setDistillDraft] = useState<SopDistillDraft | null>(null);
+  const [distillingSop, setDistillingSop] = useState(false);
 
   // 日志查看弹窗
   const [logModal, setLogModal] = useState<{ title: string; content: string } | null>(null);
@@ -783,6 +788,28 @@ export default function ChatGroupsView({
       notify(`沉淀知识库失败：${errText(error)}`, "error");
     } finally {
       setSavingKnowledge(false);
+    }
+  };
+
+  const handleDistillGroupSop = async () => {
+    if (!activeGroup || distillingSop) return;
+    setDistillingSop(true);
+    try {
+      const draft = await api.distillSopDraft({
+        source: {
+          kind: "chat_group",
+          group_id: activeGroup.id,
+          limit_messages: Math.max(activeGroup.contextMessageLimit || 15, 25),
+        },
+        hintName: `${activeGroup.name} SOP`,
+        includeAntiPatterns: true,
+        includeVerifyCmd: true,
+      });
+      setDistillDraft(draft);
+    } catch (error) {
+      notify(`提炼群聊 SOP 失败：${errText(error)}`, "error");
+    } finally {
+      setDistillingSop(false);
     }
   };
 
@@ -1517,6 +1544,14 @@ export default function ChatGroupsView({
                 ) : null}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
+                <SecondaryButton
+                  onClick={() => void handleDistillGroupSop()}
+                  disabled={messages.length === 0 || activeTopic?.archived || distillingSop}
+                  className="px-2.5 py-1.5"
+                  title="基于当前群最近协作记录，反向提炼为可复用的 SOP 流水线"
+                >
+                  {distillingSop ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} 提炼 SOP
+                </SecondaryButton>
                 <SecondaryButton
                   onClick={() => openSaveKnowledgeModal()}
                   disabled={messages.length === 0 || activeTopic?.archived}
@@ -2438,6 +2473,16 @@ export default function ChatGroupsView({
           {logModal?.content}
         </pre>
       </Modal>
+
+      <PlaybookModal
+        open={distillDraft !== null}
+        onClose={() => setDistillDraft(null)}
+        initialDraft={distillDraft}
+        notify={notify}
+        onCreated={() => {
+          notify("SOP 流水线已就绪，可前往任务工作台查看进展", "success");
+        }}
+      />
 
       {/* 附件预览弹窗 */}
       <Modal

@@ -889,6 +889,11 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
         "pdf" => {
             let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
             match pdf_to_markdown(&bytes) {
+                Ok(body) if body.contains("未完整读取") => {
+                    let asset=copy_asset_to_workspace(root,doc_type,path)?;
+                    let body=format!("[打开原 PDF 文件](<worksinan-asset://{asset}>)\n\n{body}");
+                    Ok(Converted{title:fallback.clone(),tags:vec!["待补读".into()],summary:summary_of(&body),body:truncate_body(&body),asset_rel_path:Some(asset)})
+                }
                 Ok(body) => Ok(Converted {
                     title: fallback.clone(),
                     tags: Vec::new(),
@@ -900,7 +905,7 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
                     let asset_rel = copy_asset_to_workspace(root, doc_type, path)?;
                     if let Some(ocr_text) = ocr::ocr_pdf_local(path) {
                         let body = format!(
-                            "[打开原 PDF 文件](<worksinan-asset://{asset_rel}>)\n\n## 扫描件 OCR 识别正文\n\n{ocr_text}\n"
+                            "[打开原 PDF 文件](<worksinan-asset://{asset_rel}>)\n\n> 未完整读取：扫描件自动识别范围为前 32 页，请核对原件页数与识别结果。\n\n## 扫描件 OCR 识别正文\n\n{ocr_text}\n"
                         );
                         Ok(Converted {
                             title: fallback.clone(),

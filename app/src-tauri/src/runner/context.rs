@@ -6,7 +6,6 @@ use rusqlite::Connection;
 
 use crate::config::ToolDef;
 use crate::db::{self, Task};
-use crate::workspace;
 
 pub fn output_dir_for(workspace_root: &Path, task_id: &str) -> PathBuf {
     workspace_root.join("outputs").join(task_id)
@@ -605,17 +604,9 @@ pub(crate) fn load_auto_recalled_docs_with_embedding(
             if existing.contains(hit.id.as_str()) || !seen_ids.insert(hit.id.clone()) {
                 continue;
             }
-            let content = workspace::read_document(root, &hit.rel_path)
-                .unwrap_or_else(|_| hit.summary.clone());
-            let clipped: String = content.chars().take(4000).collect();
-            let body = if content.chars().count() > 4000 {
-                format!(
-                    "{clipped}\n\n（……正文已截断，完整内容请读取 {}）",
-                    hit.rel_path
-                )
-            } else {
-                clipped
-            };
+            let Ok(content)=crate::knowledge::context(conn,root,&hit.id) else{continue};
+            crate::knowledge::remember(conn,task,&hit.id).ok();
+            let body=content.chars().take(4000).collect();
             recalled.push((hit.rel_path, format!("[自动召回] {}", hit.title), body));
         }
     }
@@ -675,7 +666,7 @@ pub(crate) fn load_similar_completed_tasks(
 
     let mut scored: Vec<(i64, String, String, String)> = Vec::new();
     for cand in page.items {
-        if cand.id == task.id || dep_set.contains(cand.id.as_str()) {
+        if crate::knowledge::conditional(conn,&cand.id) || cand.id == task.id || dep_set.contains(cand.id.as_str()) {
             continue;
         }
         let mut score = 0i64;
@@ -738,7 +729,7 @@ pub(crate) fn load_dependency_summaries(
         let Ok(Some(dep)) = db::get_task(conn, dep_id) else {
             continue;
         };
-        if dep.status != "done" || dep.project_id != task.project_id {
+        if crate::knowledge::conditional(conn,&dep.id) || dep.status != "done" || dep.project_id != task.project_id {
             continue;
         }
         let dep_dir = dep
@@ -777,15 +768,10 @@ pub(crate) fn load_context_docs(
     for id in &task.context_doc_ids {
         match db::get_document_by_id(conn, id)? {
             Some(doc) => {
-                if crate::projects::has_projects(conn)? {
-                    let content =
-                        crate::projects::read_document(conn, root, task.project_id.as_deref(), id)?;
-                    result.push((String::new(), doc.title, content));
-                } else {
-                    let content = workspace::read_document(root, &doc.rel_path)
-                        .unwrap_or_else(|e| format!("（读取失败: {e}）"));
-                    result.push((doc.rel_path, doc.title, content));
-                }
+                let content=crate::knowledge::scoped(conn,root,id,task.project_id.as_deref())?;
+                crate::knowledge::remember(conn,task,id)?;
+                if crate::projects::has_projects(conn)?{result.push((String::new(),"项目资料".into(),content));}
+                else{result.push((doc.rel_path,doc.title,content));}
             }
             // 文档可能已被删除或索引失效；显式写进上下文，避免 AI 误以为「没有关联文档」
             None => result.push((
@@ -1566,9 +1552,44 @@ mod tests {
         let conn = crate::db::init(&root.join("data/test.db")).unwrap();
         crate::workspace::sync_documents(&conn, root).unwrap();
 
+        let doc = crate::db::get_document_by_rel(&conn, "knowledge/erp-reconcile.md")
+            .unwrap()
+            .expect("应已同步知识库文档");
+        let version = crate::knowledge::current(&conn, &doc.id).unwrap();
+
         let mut task = sample_task(root.join("outputs/task-recall"));
         task.id = "task-recall".to_string();
         task.title = "修复 ERP 对账金额精度误差".to_string();
+
+        // v39 证据治理：含金额/数字的关键行在人工核实前不应直接暴露给上下文
+        let (_out_pending, ctx_pending) =
+            super::prepare_context_with_limit(root, &conn, &task, "AGENTS_PENDING.md", 2).unwrap();
+        let pending_content = fs::read_to_string(&ctx_pending).unwrap();
+        assert!(
+            pending_content.contains("[自动召回] ERP 对账口径规范"),
+            "FTS5 自动召回应命中高相关知识库文档"
+        );
+        assert!(
+            !pending_content.contains("0.01 元"),
+            "未核实的关键金额行应被 v39 证据治理拦截"
+        );
+
+        // 核实文档后，自动召回上下文应注入确认后的关键正文
+        crate::knowledge::run(
+            &conn,
+            root,
+            "review",
+            &serde_json::json!({
+                "doc": doc.id,
+                "version": version,
+                "line": 0,
+                "decision": "confirmed",
+                "note": "财务确认口径",
+                "expires": "",
+                "last": 0
+            }),
+        )
+        .unwrap();
 
         let (_out, ctx_path) =
             super::prepare_context_with_limit(root, &conn, &task, "AGENTS.md", 2).unwrap();
@@ -1579,7 +1600,7 @@ mod tests {
         );
         assert!(
             content.contains("0.01 元"),
-            "召回文档的正文应注入上下文文件"
+            "核实后的召回文档正文应注入上下文文件"
         );
 
         let (_out0, ctx_path_zero) =

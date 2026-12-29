@@ -20,6 +20,7 @@ import type {
   Bootstrap,
   DigitalEmployee,
   DocumentItem,
+  SopDistillDraft,
   TagInfo,
   TaskItem,
   TaskStatusCounts,
@@ -46,6 +47,7 @@ import {
   countDownstreamDependents,
   summarizeDependencies,
 } from "./tasks/autonomyHelpers";
+import type { PipelineBatch } from "./tasks/autonomyHelpers";
 import { PipelineBatchCard } from "./tasks/PipelineBatchCard";
 import { TaskViews } from "./tasks/TaskViews";
 import { TaskCard } from "./tasks/TaskCard";
@@ -117,6 +119,8 @@ export default function TasksView({
   const [showCreate, setShowCreate] = useState(false);
   const [showViews,setShowViews]=useState(false);
   const [showPlaybook, setShowPlaybook] = useState(false);
+  const [distillDraft, setDistillDraft] = useState<SopDistillDraft | null>(null);
+  const [distillingKey, setDistillingKey] = useState<string | null>(null);
   const [showAdvisor, setShowAdvisor] = useState(false);
   const [showReviewInbox, setShowReviewInbox] = useState(false);
   const [waiver,setWaiver]=useState<{task:TaskItem;items:TaskItem[]}|null>(null);
@@ -475,6 +479,54 @@ export default function TasksView({
     [notify],
   );
 
+  const handleDistillTask = useCallback(
+    async (task: TaskItem) => {
+      if (distillingKey) return;
+      setDistillingKey(`task:${task.id}`);
+      try {
+        const draft = await api.distillSopDraft({
+          source: { kind: "task", task_id: task.id },
+          includeAntiPatterns: true,
+          includeVerifyCmd: true,
+        });
+        setDistillDraft(draft);
+        setDetail(null);
+        setShowPlaybook(true);
+      } catch (error) {
+        notify(`提炼 SOP 失败：${errText(error)}`, "error");
+      } finally {
+        setDistillingKey(null);
+      }
+    },
+    [distillingKey, notify],
+  );
+
+  const handleDistillBatch = useCallback(
+    async (batch: PipelineBatch) => {
+      if (distillingKey) return;
+      setDistillingKey(`batch:${batch.key}`);
+      try {
+        const draft = await api.distillSopDraft({
+          source: {
+            kind: "pipeline_batch",
+            task_ids: batch.tasks.map((t) => t.id),
+            root_task_id: batch.tasks[0]?.id ?? null,
+          },
+          hintName: `${batch.title} SOP`,
+          includeAntiPatterns: true,
+          includeVerifyCmd: true,
+        });
+        setDistillDraft(draft);
+        setShowPlaybook(true);
+      } catch (error) {
+        notify(`提炼流水线 SOP 失败：${errText(error)}`, "error");
+      } finally {
+        setDistillingKey(null);
+      }
+    },
+    [distillingKey, notify],
+  );
+
   const handleCompleteDesktop = async (task: TaskItem, summary: string) => {
     setBusyId(task.id);
     try {
@@ -738,6 +790,8 @@ export default function TasksView({
                     key={batch.key}
                     batch={batch}
                     renderTask={(item) => renderTaskCard(item)}
+                    onDistillBatch={(b) => void handleDistillBatch(b)}
+                    distilling={distillingKey === `batch:${batch.key}`}
                   />
                 ))}
               </div>
@@ -839,6 +893,8 @@ export default function TasksView({
           onClose={() => setDetail(null)}
           onReview={(task) => task.clarificationQuestion ? setClarifyTarget(task) : setReviewTarget(task)}
           onCopyAttachments={(task) => void copyAttachments(task)}
+          onDistillSop={(task) => void handleDistillTask(task)}
+          distillingSop={distillingKey === `task:${activeDetailTask.id}`}
           notify={notify}
         />
       ) : null}
@@ -865,8 +921,12 @@ export default function TasksView({
 
       <PlaybookModal
         open={showPlaybook}
-        onClose={() => setShowPlaybook(false)}
+        onClose={() => {
+          setShowPlaybook(false);
+          setDistillDraft(null);
+        }}
         bootstrap={bootstrap}
+        initialDraft={distillDraft}
         notify={notify}
         onCreated={() => {
           void loadTasks();

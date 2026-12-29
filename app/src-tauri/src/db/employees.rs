@@ -590,6 +590,8 @@ pub fn default_employee_presets() -> Vec<EmployeeInput> {
                 "list_pending_tasks".to_string(),
                 "create_subtask".to_string(),
                 "get_task_result".to_string(),
+                "distill_sop_draft".to_string(),
+                "propose_playbook_sop".to_string(),
             ]),
             enabled: Some(true),
         },

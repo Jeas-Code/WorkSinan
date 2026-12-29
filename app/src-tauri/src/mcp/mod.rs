@@ -2,7 +2,7 @@ pub mod client;
 mod protocol;
 pub(crate) mod scope;
 pub(crate) mod tools;
-mod web;
+pub(crate) mod web;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -80,6 +80,12 @@ pub(crate) async fn execute_tool_in_process_scoped(
     arguments: &Value,
     readonly: bool,
 ) -> (String, bool) {
+    if readonly && name == "propose_playbook_sop" {
+        return (
+            "当前数字员工为只读权限，禁止通过 propose_playbook_sop 提交 SOP 提案".to_string(),
+            true,
+        );
+    }
     if readonly
         && name == "fetch_webpage"
         && arguments.get("save_to_knowledge").and_then(Value::as_bool) == Some(true)

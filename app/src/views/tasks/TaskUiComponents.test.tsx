@@ -2,7 +2,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { DigitalEmployee, TaskItem } from "../../lib/types";
-import { buildPipelineBatches, summarizeDependencies } from "./autonomyHelpers";
+import {
+  buildPipelineBatches,
+  normalizePlaybookDraftSteps,
+  normalizePlaybookInputVars,
+  parsePlaybookLines,
+  summarizeDependencies,
+} from "./autonomyHelpers";
 import { PipelineBatchCard } from "./PipelineBatchCard";
 import { TaskCard } from "./TaskCard";
 
@@ -149,12 +155,14 @@ describe("PipelineBatchCard 组件渲染", () => {
       createElement(PipelineBatchCard, {
         batch: batches[0],
         defaultExpanded: true,
+        onDistillBatch: vi.fn(),
         renderTask: (task) => createElement("div", { "data-task": task.id }, task.title),
       }),
     );
 
     expect(html).toContain("修复对账误差");
     expect(html).toContain("执行中");
+    expect(html).toContain("提炼 SOP");
     expect(html).toContain("已完成 1 / 3 步");
     expect(html).toContain("33%");
     expect(html).toContain("1/3 定位");
@@ -163,5 +171,51 @@ describe("PipelineBatchCard 组件渲染", () => {
     expect(html).toContain('data-task="p1"');
     expect(html).toContain('data-task="p2"');
     expect(html).toContain('data-task="p3"');
+  });
+});
+
+describe("SOP Playbook 规范化辅助函数", () => {
+  it("清洗步骤级验收清单与反例库，并规范化输入变量", () => {
+    expect(parsePlaybookLines("- 检查边界条件\n* 运行单测\n\n• 同步文档")).toEqual([
+      "检查边界条件",
+      "运行单测",
+      "同步文档",
+    ]);
+
+    const steps = normalizePlaybookDraftSteps([
+      {
+        title: " 1. 定位问题 ",
+        role: " 架构师 ",
+        promptTemplate: "排查 {topic} 在 {module} 的根因",
+        autoApprove: true,
+        verifyCmd: " cargo test ",
+        assignedTool: "claude",
+        employeeId: "",
+        checklistText: "- 复现最小用例\n- 记录根因",
+        antiPatternsText: "- 不要盲目改公共签名",
+      },
+      {
+        title: "   ",
+        role: "",
+        promptTemplate: "",
+        autoApprove: false,
+        verifyCmd: "",
+        assignedTool: "",
+        employeeId: "",
+      },
+    ]);
+
+    expect(steps).toHaveLength(1);
+    expect(steps[0].checklist).toEqual(["复现最小用例", "记录根因"]);
+    expect(steps[0].antiPatterns).toEqual(["不要盲目改公共签名"]);
+
+    const vars = normalizePlaybookInputVars([
+      { key: " target_module! ", label: "目标模块", defaultValue: " api ", required: true },
+      { key: "target_module", label: "重复项", defaultValue: null, required: false },
+      { key: "   ", label: "空key", defaultValue: null, required: false },
+    ]);
+    expect(vars).toEqual([
+      { key: "target_module", label: "目标模块", defaultValue: "api", required: true },
+    ]);
   });
 });

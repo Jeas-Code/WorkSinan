@@ -651,7 +651,7 @@ pub fn save_custom_playbook(
             tags,
             input_vars: input
                 .input_vars
-                .map(&clean_vars)
+                .map(clean_vars)
                 .unwrap_or(existing.input_vars),
             checklist: input
                 .checklist
@@ -684,7 +684,7 @@ pub fn save_custom_playbook(
             description,
             steps,
             tags,
-            input_vars: input.input_vars.map(&clean_vars).unwrap_or_default(),
+            input_vars: input.input_vars.map(clean_vars).unwrap_or_default(),
             checklist: input.checklist.map(clean_string_list).unwrap_or_default(),
             anti_patterns: input
                 .anti_patterns

@@ -111,10 +111,12 @@ pub(super) async fn call_tool(state: &Arc<McpShared>, name: &str, arguments: &Va
                 Ok(root) => root,
                 Err(e) => return tool_error(e),
             };
-            let read=||{let conn=state.db.lock().map_err(|_|"数据库不可用".to_string())?;
- let d=db::get_document_by_rel(&conn,rel_path)?.ok_or("文档不可用")?;
- crate::knowledge::scoped(&conn,&root,&d.id,None)};
- match read() {
+            let read = || {
+                let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+                let d = db::get_document_by_rel(&conn, rel_path)?.ok_or("文档不可用")?;
+                crate::knowledge::scoped(&conn, &root, &d.id, None)
+            };
+            match read() {
                 Ok(content) => tool_text(content),
                 Err(e) => tool_error(e),
             }
@@ -469,7 +471,7 @@ async fn search_workspace_docs_impl(
         .unwrap_or(10)
         .clamp(1, 30) as usize;
 
-    let query_embedding:Option<(String,Vec<f32>)>=None;
+    let query_embedding: Option<(String, Vec<f32>)> = None;
     let used_hybrid = query_embedding.is_some();
 
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
@@ -488,7 +490,9 @@ async fn search_workspace_docs_impl(
     let items: Vec<Value> = hits
         .into_iter()
         .map(|hit| {
-            let safe=crate::knowledge::view(&conn,&hit.id).map(|v|v.context().chars().take(220).collect::<String>()).unwrap_or_default();
+            let safe = crate::knowledge::view(&conn, &hit.id)
+                .map(|v| v.context().chars().take(220).collect::<String>())
+                .unwrap_or_default();
             json!({
                 "relPath": hit.rel_path,
                 "docType": hit.doc_type,
@@ -1558,9 +1562,15 @@ fn list_workspace_docs_impl(state: &Arc<McpShared>, arguments: &Value) -> Result
 
     let docs = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let mut docs=db::list_documents(&conn,doc_type)?;
- for d in &mut docs{d.summary=crate::knowledge::view(&conn,&d.id)?.context().chars().take(180).collect();}
- docs
+        let mut docs = db::list_documents(&conn, doc_type)?;
+        for d in &mut docs {
+            d.summary = crate::knowledge::view(&conn, &d.id)?
+                .context()
+                .chars()
+                .take(180)
+                .collect();
+        }
+        docs
     };
 
     let filtered: Vec<_> = docs
@@ -2296,7 +2306,15 @@ fn submit_fact_candidate_impl(
     let res = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let source_doc_id = db::get_document_by_rel(&conn, source_rel_path)?.map(|doc| doc.id);
-        let auto_promote_if_new=auto_promote_if_new && !crate::knowledge::critical(&format!("{subject_key} {predicate} {fact_value} {source_quote}")) && source_quote.contains(fact_value) && source_doc_id.as_ref().is_some_and(|id|crate::knowledge::view(&conn,id).is_ok_and(|v|db::verify_source_quote(&v.usable(),source_quote)));
+        let auto_promote_if_new = auto_promote_if_new
+            && !crate::knowledge::critical(&format!(
+                "{subject_key} {predicate} {fact_value} {source_quote}"
+            ))
+            && source_quote.contains(fact_value)
+            && source_doc_id.as_ref().is_some_and(|id| {
+                crate::knowledge::view(&conn, id)
+                    .is_ok_and(|v| db::verify_source_quote(&v.usable(), source_quote))
+            });
         db::submit_fact_candidate_for_goal(
             &conn,
             subject_key,
@@ -2414,11 +2432,19 @@ fn resolve_conflict_ticket_impl(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let resolved_by="external";
+    let resolved_by = "external";
     let (ticket, canonical_fact) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let (old,new,sev):(String,String,String)=conn.query_row("SELECT existing_value,candidate_value,severity FROM conflict_tickets WHERE id=?",[ticket_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
-        if sev=="high"||crate::knowledge::critical(&format!("{old} {new}")) {return Err("关键事实请在桌面审核收件箱由用户确认".into())}
+        let (old, new, sev): (String, String, String) = conn
+            .query_row(
+                "SELECT existing_value,candidate_value,severity FROM conflict_tickets WHERE id=?",
+                [ticket_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        if sev == "high" || crate::knowledge::critical(&format!("{old} {new}")) {
+            return Err("关键事实请在桌面审核收件箱由用户确认".into());
+        }
         db::resolve_conflict_ticket(&conn, ticket_id, decision, resolution_note, resolved_by)?
     };
     state.sink.notify(
@@ -3023,11 +3049,7 @@ async fn distill_sop_draft_impl(
                 limit_messages,
             }
         }
-        _ => {
-            return Err(
-                "source_kind 仅支持 task / pipeline_batch / chat_group".to_string(),
-            )
-        }
+        _ => return Err("source_kind 仅支持 task / pipeline_batch / chat_group".to_string()),
     };
     let req = crate::sop_distill::SopDistillRequest {
         source,

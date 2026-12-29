@@ -41,19 +41,31 @@ pub(crate) fn ocr_image_local(path: &Path) -> Option<String> {
 
 /// 尝试使用 `pdftoppm` + `tesseract` 对扫描件 PDF 分批离线 OCR
 pub(crate) fn ocr_pdf_local(path: &Path) -> Option<String> {
-    ocr_range(path,1,32)
+    ocr_range(path, 1, 32)
 }
-pub(crate) fn ocr_range(path:&Path,first:usize,last:usize)->Option<String>{
-    if !path.is_file() || first==0 || last<first || last-first>=32{return None;}
+pub(crate) fn ocr_range(path: &Path, first: usize, last: usize) -> Option<String> {
+    if !path.is_file() || first == 0 || last < first || last - first >= 32 {
+        return None;
+    }
     let tmp_dir = std::env::temp_dir().join(format!("wsn-pdf-ocr-{}", uuid::Uuid::new_v4()));
     if fs::create_dir_all(&tmp_dir).is_err() {
         return None;
     }
     let prefix = tmp_dir.join("page");
     let mut ppm = Command::new("pdftoppm");
-    ppm.args(["-png", "-r", "150", "-scale-to","2200","-f", &first.to_string(), "-l", &last.to_string()])
-        .arg(path)
-        .arg(&prefix);
+    ppm.args([
+        "-png",
+        "-r",
+        "150",
+        "-scale-to",
+        "2200",
+        "-f",
+        &first.to_string(),
+        "-l",
+        &last.to_string(),
+    ])
+    .arg(path)
+    .arg(&prefix);
     let ok = run_hidden(ppm).map(|o| o.status.success()).unwrap_or(false);
     if !ok {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -72,10 +84,17 @@ pub(crate) fn ocr_range(path:&Path,first:usize,last:usize)->Option<String>{
 
     let mut sections = Vec::new();
     for page in &pages {
-        let n=page.file_stem()?.to_str()?.rsplit('-').next()?.parse::<usize>().ok()?;
+        let n = page
+            .file_stem()?
+            .to_str()?
+            .rsplit('-')
+            .next()?
+            .parse::<usize>()
+            .ok()?;
         if let Some(text) = ocr_image_local(page) {
             sections.push(format!("### 第 {} 页\n\n{}", n, text));
-        } else {sections.push(format!("### 第 {n} 页\n\n> 未完整读取：本页文字识别失败"));
+        } else {
+            sections.push(format!("### 第 {n} 页\n\n> 未完整读取：本页文字识别失败"));
         }
     }
     let _ = fs::remove_dir_all(&tmp_dir);

@@ -257,8 +257,12 @@ pub fn process_file_for_folder(
             && !rec.content_hash.is_empty()
             && rec.content_hash == content_hash
         {
-            conn.execute("UPDATE kb_sources SET fault='' WHERE folder=? AND path=? AND fault='原件失联'",rusqlite::params![folder.id,source_str]).map_err(|e|e.to_string())?;
- // 文件 mtime 变了但内容没变：仅刷新元数据时间戳
+            conn.execute(
+                "UPDATE kb_sources SET fault='' WHERE folder=? AND path=? AND fault='原件失联'",
+                rusqlite::params![folder.id, source_str],
+            )
+            .map_err(|e| e.to_string())?;
+            // 文件 mtime 变了但内容没变：仅刷新元数据时间戳
             db::upsert_watch_record(
                 conn,
                 &folder.id,
@@ -276,7 +280,10 @@ pub fn process_file_for_folder(
         // 同路径内容发生实质更新：覆写原目标文档并保留一份 document_versions 历史快照
         if let Some(ref old_rel) = rec.target_rel_path {
             if matches!(rec.status.as_str(), "imported" | "updated" | "failed") {
-                if let Err(reason)=crate::knowledge::protect_edits(conn,workspace_root,old_rel){return Ok(ProcessOutcome::Failed(reason))}
+                if let Err(reason) = crate::knowledge::protect_edits(conn, workspace_root, old_rel)
+                {
+                    return Ok(ProcessOutcome::Failed(reason));
+                }
                 let doc_type = if old_rel.starts_with("meetings/") {
                     "meeting"
                 } else {
@@ -307,7 +314,14 @@ pub fn process_file_for_folder(
                             "updated",
                             "源文件已更新并覆写，旧版已留存历史快照",
                         )?;
-                        crate::knowledge::bind_import(conn,workspace_root,&output.rel_path,&folder.id,&source_str)?;return Ok(ProcessOutcome::Updated(output.rel_path));
+                        crate::knowledge::bind_import(
+                            conn,
+                            workspace_root,
+                            &output.rel_path,
+                            &folder.id,
+                            &source_str,
+                        )?;
+                        return Ok(ProcessOutcome::Updated(output.rel_path));
                     }
                     Err(e) => {
                         db::upsert_watch_record(
@@ -371,7 +385,14 @@ pub fn process_file_for_folder(
                 "imported",
                 "",
             )?;
-            crate::knowledge::bind_import(conn,workspace_root,&output.rel_path,&folder.id,&source_str)?; Ok(ProcessOutcome::Imported(output.rel_path))
+            crate::knowledge::bind_import(
+                conn,
+                workspace_root,
+                &output.rel_path,
+                &folder.id,
+                &source_str,
+            )?;
+            Ok(ProcessOutcome::Imported(output.rel_path))
         }
         Err(e) => {
             db::upsert_watch_record(
@@ -555,19 +576,21 @@ pub fn reload_external_watchers(
         loop {
             match rx.recv_timeout(Duration::from_millis(400)) {
                 Ok(Ok(event)) => {
-                    if matches!(
-                        event.kind,
-                        notify::EventKind::Access(_)
-                    ) {
+                    if matches!(event.kind, notify::EventKind::Access(_)) {
                         continue;
                     }
                     let now = Instant::now();
                     for raw_path in event.paths {
-                        if !raw_path.exists(){
- if let Ok(conn)=db.lock(){let _=conn.execute("UPDATE kb_sources SET fault='原件失联' WHERE path=?",[raw_path.to_string_lossy().as_ref()]);}
- continue;
- }
- if !raw_path.is_file() || should_ignore_path(&raw_path) {
+                        if !raw_path.exists() {
+                            if let Ok(conn) = db.lock() {
+                                let _ = conn.execute(
+                                    "UPDATE kb_sources SET fault='原件失联' WHERE path=?",
+                                    [raw_path.to_string_lossy().as_ref()],
+                                );
+                            }
+                            continue;
+                        }
+                        if !raw_path.is_file() || should_ignore_path(&raw_path) {
                             continue;
                         }
                         let canon = fs::canonicalize(&raw_path).unwrap_or(raw_path);

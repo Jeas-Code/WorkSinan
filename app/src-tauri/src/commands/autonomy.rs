@@ -428,7 +428,12 @@ fn playbook_dto_from_custom(pb: db::CustomPlaybook) -> PlaybookDto {
     }
 }
 
-fn builtin_step(title: &str, role: &str, prompt_template: &str, auto_approve: bool) -> PlaybookStepDto {
+fn builtin_step(
+    title: &str,
+    role: &str,
+    prompt_template: &str,
+    auto_approve: bool,
+) -> PlaybookStepDto {
     PlaybookStepDto {
         title: title.to_string(),
         role: role.to_string(),
@@ -943,17 +948,13 @@ pub(crate) fn build_playbook_tasks_with_vars(
             });
             let mut prev_id: Option<String> = None;
             for (idx, step) in custom_pb.steps.iter().enumerate() {
-                let rendered_title = crate::sop_distill::render_template_vars(
-                    &step.title,
-                    topic,
-                    Some(&vars_map),
-                );
-                let step_title =
-                    if step.title.contains("{topic}") || rendered_title != step.title {
-                        rendered_title
-                    } else {
-                        format!("[{}/{} {}] {topic}", idx + 1, total, rendered_title)
-                    };
+                let rendered_title =
+                    crate::sop_distill::render_template_vars(&step.title, topic, Some(&vars_map));
+                let step_title = if step.title.contains("{topic}") || rendered_title != step.title {
+                    rendered_title
+                } else {
+                    format!("[{}/{} {}] {topic}", idx + 1, total, rendered_title)
+                };
                 let mut desc = if step.prompt_template.trim().is_empty() {
                     format!(
                         "围绕「{topic}」完成阶段「{}」（{}），将结论写入 RESULT.md。",
@@ -1581,7 +1582,8 @@ mod tests {
                 db::CustomPlaybookStep {
                     title: "拉取 {period} 原始账单".to_string(),
                     role: "数据采集".to_string(),
-                    prompt_template: "针对「{topic}」拉取 {period} 账期（币种 {currency}）原始数据".to_string(),
+                    prompt_template: "针对「{topic}」拉取 {period} 账期（币种 {currency}）原始数据"
+                        .to_string(),
                     auto_approve: true,
                     verify_cmd: None,
                     assigned_tool: None,

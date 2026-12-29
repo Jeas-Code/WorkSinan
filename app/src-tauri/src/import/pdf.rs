@@ -92,12 +92,27 @@ pub(super) fn pdf_to_markdown_with_timeout(
     Ok(normalized)
 }
 
-fn pages(input:&[String])->String{
-  if input.iter().all(|s|clean_pdf_text(s).is_empty()){return String::new()}
-  input.iter().enumerate().map(|(i,raw)|{
-    let text=clean_pdf_text(raw);
-    format!("### 第 {} 页\n\n{}",i+1,if text.is_empty(){"> 未完整读取：本页需要本地 OCR"}else{&text})
-  }).collect::<Vec<_>>().join("\n\n")
+fn pages(input: &[String]) -> String {
+    if input.iter().all(|s| clean_pdf_text(s).is_empty()) {
+        return String::new();
+    }
+    input
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let text = clean_pdf_text(raw);
+            format!(
+                "### 第 {} 页\n\n{}",
+                i + 1,
+                if text.is_empty() {
+                    "> 未完整读取：本页需要本地 OCR"
+                } else {
+                    &text
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn clean_pdf_text(raw: &str) -> String {

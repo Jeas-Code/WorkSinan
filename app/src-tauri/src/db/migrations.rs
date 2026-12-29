@@ -83,7 +83,10 @@ const MIGRATIONS: &[Migration] = &[
         c.execute_batch(include_str!("v38.sql"))
             .map_err(|e| e.to_string())
     }),
-    (39, |c| c.execute_batch(include_str!("v39.sql")).map_err(|e|e.to_string())),
+    (39, |c| {
+        c.execute_batch(include_str!("v39.sql"))
+            .map_err(|e| e.to_string())
+    }),
     (40, |c| {
         c.execute_batch(include_str!("v40.sql"))
             .map_err(|e| e.to_string())

@@ -973,7 +973,9 @@ pub struct KnowledgeCitationDto {
     pub rel_path: String,
     pub tags: String,
     pub excerpt: String,
-    pub version:i64, pub location:String, pub line:usize,
+    pub version: i64,
+    pub location: String,
+    pub line: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -1106,17 +1108,34 @@ pub async fn ask_knowledge_base(
     let mut context_blocks = Vec::with_capacity(candidates.len());
 
     for doc in &candidates {
-        let conn=state.db.lock().map_err(|_|"数据库不可用")?;
-        if crate::knowledge::context(&conn,&root,&doc.id).is_err(){continue}
-        let v=crate::knowledge::view(&conn,&doc.id)?;
-        let terms=q.to_lowercase();
-        let Some((line,matched,_))=v.lines.iter().filter(|(_,s,status)|*status=="confirmed"&&!s.starts_with('#'))
-         .filter(|(_,s,_)|terms.split_whitespace().any(|w|s.to_lowercase().contains(w)))
-         .max_by_key(|(_,s,_)|terms.split_whitespace().filter(|w|s.to_lowercase().contains(w)).count()) else{continue};
-        let num=citations.len()+1;
-        let location=crate::knowledge::location(&v.lines,*line);
-        let prompt_body=truncate_chars(matched,1800);
-        let excerpt_src=prompt_body.clone();
+        let conn = state.db.lock().map_err(|_| "数据库不可用")?;
+        if crate::knowledge::context(&conn, &root, &doc.id).is_err() {
+            continue;
+        }
+        let v = crate::knowledge::view(&conn, &doc.id)?;
+        let terms = q.to_lowercase();
+        let Some((line, matched, _)) = v
+            .lines
+            .iter()
+            .filter(|(_, s, status)| *status == "confirmed" && !s.starts_with('#'))
+            .filter(|(_, s, _)| {
+                terms
+                    .split_whitespace()
+                    .any(|w| s.to_lowercase().contains(w))
+            })
+            .max_by_key(|(_, s, _)| {
+                terms
+                    .split_whitespace()
+                    .filter(|w| s.to_lowercase().contains(w))
+                    .count()
+            })
+        else {
+            continue;
+        };
+        let num = citations.len() + 1;
+        let location = crate::knowledge::location(&v.lines, *line);
+        let prompt_body = truncate_chars(matched, 1800);
+        let excerpt_src = prompt_body.clone();
         citations.push(KnowledgeCitationDto {
             index: num,
             doc_id: doc.id.clone(),
@@ -1124,23 +1143,48 @@ pub async fn ask_knowledge_base(
             title: doc.title.clone(),
             rel_path: doc.rel_path.clone(),
             tags: doc.tags.clone(),
-            excerpt: excerpt_src,version:v.version,line:*line,location:location.clone(),
+            excerpt: excerpt_src,
+            version: v.version,
+            line: *line,
+            location: location.clone(),
         });
 
-        context_blocks.push(format!("[{num}] 版本 {} {location}\n{prompt_body}",v.version));
+        context_blocks.push(format!(
+            "[{num}] 版本 {} {location}\n{prompt_body}",
+            v.version
+        ));
     }
-    let searched_count=citations.len();
-    if searched_count==0{return Ok(KnowledgeQaResultDto{answer:"未找到可正式引用的匹配原文，请在健康检查中核实资料或调整关键词。".into(),mode:"local_extract".into(),model:None,citations,searched_count})}
+    let searched_count = citations.len();
+    if searched_count == 0 {
+        return Ok(KnowledgeQaResultDto {
+            answer: "未找到可正式引用的匹配原文，请在健康检查中核实资料或调整关键词。".into(),
+            mode: "local_extract".into(),
+            model: None,
+            citations,
+            searched_count,
+        });
+    }
     if cfg.is_chat_ready() {
         let system_prompt = "你是 WorkSinan 知识库问答助手。请严格基于下方提供的参考文档片段回答用户问题，并在每个关键结论后使用方括号标注原文引用编号（例如 [1]、[2]）。如果参考资料中找不到足够依据，请明确说明缺失部分，不要编造未出现的事实。请使用清晰简洁的中文 Markdown 输出。";
         let user_prompt = format!(
             "用户问题：{q}\n\n参考文档片段（共 {searched_count} 篇）：\n\n{}",
             context_blocks.join("\n---\n")
         );
-        let answer_result=crate::cloud_llm::chat_text(&cfg, system_prompt, &user_prompt).await;
-        {let c=state.db.lock().map_err(|_|"数据库不可用")?;
-        for cit in &citations{let v=crate::knowledge::view(&c,&cit.doc_id)?;
-        if v.version!=cit.version||!v.lines.iter().any(|l|l.0==cit.line&&l.2=="confirmed"){return Err("原文或权限已变化，请重新提问".into())}}}
+        let answer_result = crate::cloud_llm::chat_text(&cfg, system_prompt, &user_prompt).await;
+        {
+            let c = state.db.lock().map_err(|_| "数据库不可用")?;
+            for cit in &citations {
+                let v = crate::knowledge::view(&c, &cit.doc_id)?;
+                if v.version != cit.version
+                    || !v
+                        .lines
+                        .iter()
+                        .any(|l| l.0 == cit.line && l.2 == "confirmed")
+                {
+                    return Err("原文或权限已变化，请重新提问".into());
+                }
+            }
+        }
         match answer_result {
             Ok((answer, _tokens)) => {
                 return Ok(KnowledgeQaResultDto {

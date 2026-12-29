@@ -406,7 +406,9 @@ pub fn build_chat_context_md_for_hop(
                 out.push_str("\n## 相关知识库 / 会议文档\n\n");
                 for hit in hits {
                     out.push_str(&format!("### {}（{}）\n\n", hit.title, hit.rel_path));
-                    let Ok(body)=crate::knowledge::context(conn,workspace_root,&hit.id) else{continue};
+                    let Ok(body) = crate::knowledge::context(conn, workspace_root, &hit.id) else {
+                        continue;
+                    };
                     let clipped: String = body.chars().take(3000).collect();
                     out.push_str(clipped.trim());
                     if body.chars().count() > 3000 {

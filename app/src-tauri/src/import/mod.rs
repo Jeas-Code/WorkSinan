@@ -890,9 +890,15 @@ fn convert_file(root: &Path, doc_type: &str, path: &Path) -> Result<Converted, S
             let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
             match pdf_to_markdown(&bytes) {
                 Ok(body) if body.contains("未完整读取") => {
-                    let asset=copy_asset_to_workspace(root,doc_type,path)?;
-                    let body=format!("[打开原 PDF 文件](<worksinan-asset://{asset}>)\n\n{body}");
-                    Ok(Converted{title:fallback.clone(),tags:vec!["待补读".into()],summary:summary_of(&body),body:truncate_body(&body),asset_rel_path:Some(asset)})
+                    let asset = copy_asset_to_workspace(root, doc_type, path)?;
+                    let body = format!("[打开原 PDF 文件](<worksinan-asset://{asset}>)\n\n{body}");
+                    Ok(Converted {
+                        title: fallback.clone(),
+                        tags: vec!["待补读".into()],
+                        summary: summary_of(&body),
+                        body: truncate_body(&body),
+                        asset_rel_path: Some(asset),
+                    })
                 }
                 Ok(body) => Ok(Converted {
                     title: fallback.clone(),

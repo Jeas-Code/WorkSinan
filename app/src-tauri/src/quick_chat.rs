@@ -335,7 +335,9 @@ pub(crate) fn build_workspace_context_block(
                 if !seen_paths.insert(doc.rel_path.clone()) {
                     continue;
                 }
-                let Ok(body)=crate::knowledge::context(conn,workspace_root,&doc.id) else{continue};
+                let Ok(body) = crate::knowledge::context(conn, workspace_root, &doc.id) else {
+                    continue;
+                };
                 let clipped: String = body.chars().take(2200).collect();
                 recalled_blocks.push(format!(
                     "### [会议纪要] {}（{} · 更新于 {}）\n{}",
@@ -357,7 +359,9 @@ pub(crate) fn build_workspace_context_block(
             if !seen_paths.insert(hit.rel_path.clone()) {
                 continue;
             }
-            let Ok(body)=crate::knowledge::context(conn,workspace_root,&hit.id) else{continue};
+            let Ok(body) = crate::knowledge::context(conn, workspace_root, &hit.id) else {
+                continue;
+            };
             let clipped: String = body.chars().take(2200).collect();
             recalled_blocks.push(format!(
                 "### [{}] {}（{} · 更新于 {}）\n{}",

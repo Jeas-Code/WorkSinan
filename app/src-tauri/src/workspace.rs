@@ -166,7 +166,7 @@ fn upsert_document_raw(
         &parsed.body,
         &updated_at,
     )?;
-    crate::knowledge::describe_source(conn,rel_path,raw)
+    crate::knowledge::describe_source(conn, rel_path, raw)
 }
 
 fn upsert_document_file(

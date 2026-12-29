@@ -418,7 +418,15 @@ pub async fn hybrid_search_documents(
     limit: Option<usize>,
 ) -> Result<Vec<db::DocumentHit>, String> {
     let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-    db::search_documents_with_options(&conn, keyword.trim(), &db::DocumentSearchOptions{doc_type:doc_type.as_deref(),limit:Some(limit.unwrap_or(20)),..Default::default()})
+    db::search_documents_with_options(
+        &conn,
+        keyword.trim(),
+        &db::DocumentSearchOptions {
+            doc_type: doc_type.as_deref(),
+            limit: Some(limit.unwrap_or(20)),
+            ..Default::default()
+        },
+    )
 }
 
 #[tauri::command]

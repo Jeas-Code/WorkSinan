@@ -146,9 +146,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                         .chars()
                         .next_back()
                         .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-                if is_boundary
-                    && earliest.is_none_or(|(best_pos, _)| pos < best_pos)
-                {
+                if is_boundary && earliest.is_none_or(|(best_pos, _)| pos < best_pos) {
                     earliest = Some((pos, prefix));
                 }
             }
@@ -253,7 +251,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
         text.to_string()
     } else {
         let mut s: String = text.chars().take(max_chars).collect();
-        s.push_str("…");
+        s.push('…');
         s
     }
 }
@@ -347,10 +345,7 @@ fn expand_pipeline_chain(conn: &Connection, seed_ids: &[String]) -> Result<Vec<T
         }
     }
     // 拓扑排序（确保 depends_on 上游步骤始终排在下游之前），同层按创建时间与标题稳定排序
-    let mut by_id: HashMap<String, Task> = ordered
-        .into_iter()
-        .map(|t| (t.id.clone(), t))
-        .collect();
+    let mut by_id: HashMap<String, Task> = ordered.into_iter().map(|t| (t.id.clone(), t)).collect();
     let mut indegree: HashMap<String, usize> = HashMap::new();
     let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
     for (id, task) in &by_id {
@@ -416,12 +411,10 @@ pub fn collect_source_evidence(
             if tid.is_empty() {
                 return Err("缺少 task_id 参数".to_string());
             }
-            let task =
-                db::get_task(conn, tid)?.ok_or_else(|| format!("未找到任务: {tid}"))?;
+            let task = db::get_task(conn, tid)?.ok_or_else(|| format!("未找到任务: {tid}"))?;
             let mut terms = vec![task.title.clone()];
             terms.extend(task.tags.clone());
-            let memories =
-                db::recall_relevant_memories(conn, task.work_dir.as_deref(), &terms, 3);
+            let memories = db::recall_relevant_memories(conn, task.work_dir.as_deref(), &terms, 3);
             let mut context = collect_task_block(workspace_root, &task);
             if !memories.is_empty() {
                 let mem_lines: Vec<String> = memories
@@ -762,7 +755,10 @@ pub fn build_heuristic_draft(
                     checklist.push(format!("通过验收命令：`{cmd}`"));
                 }
                 let prompt_template = if t.description.trim().is_empty() {
-                    format!("围绕「{{topic}}」执行「{}」，并将结果写入 RESULT.md。", t.title)
+                    format!(
+                        "围绕「{{topic}}」执行「{}」，并将结果写入 RESULT.md。",
+                        t.title
+                    )
                 } else {
                     format!(
                         "围绕「{{topic}}」参考以下要求完成本步：\n{}",
@@ -791,7 +787,9 @@ pub fn build_heuristic_draft(
             CustomPlaybookStep {
                 title: "步骤 1：梳理背景与目标边界".to_string(),
                 role: "信息整合".to_string(),
-                prompt_template: "围绕「{topic}」检索相关资料与群聊约定，明确范围与输入约束，写入 RESULT.md。".to_string(),
+                prompt_template:
+                    "围绕「{topic}」检索相关资料与群聊约定，明确范围与输入约束，写入 RESULT.md。"
+                        .to_string(),
                 auto_approve: true,
                 verify_cmd: None,
                 assigned_tool: None,
@@ -802,7 +800,9 @@ pub fn build_heuristic_draft(
             CustomPlaybookStep {
                 title: "步骤 2：执行交付与复核沉淀".to_string(),
                 role: "交付复核".to_string(),
-                prompt_template: "按前置方案完成「{topic}」核心产出，逐项核对验收清单并将结论沉淀至知识库。".to_string(),
+                prompt_template:
+                    "按前置方案完成「{topic}」核心产出，逐项核对验收清单并将结论沉淀至知识库。"
+                        .to_string(),
                 auto_approve: false,
                 verify_cmd: None,
                 assigned_tool: None,
@@ -870,11 +870,7 @@ pub async fn distill_from_evidence(
 // ------------------------------------------------------------------ 受控提案（5 道安全护栏）
 
 fn validate_var_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 40
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    !key.is_empty() && key.len() <= 40 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn validate_draft(draft: &SopDistillDraft) -> Result<(), String> {
@@ -913,10 +909,7 @@ fn authorize_proposer(
     handle: Option<&str>,
 ) -> Result<Option<db::DigitalEmployee>, String> {
     let emp = if let Some(id) = employee_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(
-            db::get_employee(conn, id)?
-                .ok_or_else(|| format!("未找到提案数字员工 ID: {id}"))?,
-        )
+        Some(db::get_employee(conn, id)?.ok_or_else(|| format!("未找到提案数字员工 ID: {id}"))?)
     } else if let Some(h) = handle.map(str::trim).filter(|s| !s.is_empty()) {
         Some(
             db::get_employee_by_handle(conn, h)?
@@ -936,10 +929,8 @@ fn authorize_proposer(
                 e.name
             ));
         }
-        if !crate::mcp::client::matches_tool_whitelist(
-            "propose_playbook_sop",
-            &e.allowed_mcp_tools,
-        ) {
+        if !crate::mcp::client::matches_tool_whitelist("propose_playbook_sop", &e.allowed_mcp_tools)
+        {
             return Err(format!(
                 "权限拒绝：数字员工「{}」的 MCP 白名单未授权 propose_playbook_sop",
                 e.name

@@ -604,9 +604,11 @@ pub(crate) fn load_auto_recalled_docs_with_embedding(
             if existing.contains(hit.id.as_str()) || !seen_ids.insert(hit.id.clone()) {
                 continue;
             }
-            let Ok(content)=crate::knowledge::context(conn,root,&hit.id) else{continue};
-            crate::knowledge::remember(conn,task,&hit.id).ok();
-            let body=content.chars().take(4000).collect();
+            let Ok(content) = crate::knowledge::context(conn, root, &hit.id) else {
+                continue;
+            };
+            crate::knowledge::remember(conn, task, &hit.id).ok();
+            let body = content.chars().take(4000).collect();
             recalled.push((hit.rel_path, format!("[自动召回] {}", hit.title), body));
         }
     }
@@ -666,7 +668,10 @@ pub(crate) fn load_similar_completed_tasks(
 
     let mut scored: Vec<(i64, String, String, String)> = Vec::new();
     for cand in page.items {
-        if crate::knowledge::conditional(conn,&cand.id) || cand.id == task.id || dep_set.contains(cand.id.as_str()) {
+        if crate::knowledge::conditional(conn, &cand.id)
+            || cand.id == task.id
+            || dep_set.contains(cand.id.as_str())
+        {
             continue;
         }
         let mut score = 0i64;
@@ -729,7 +734,10 @@ pub(crate) fn load_dependency_summaries(
         let Ok(Some(dep)) = db::get_task(conn, dep_id) else {
             continue;
         };
-        if crate::knowledge::conditional(conn,&dep.id) || dep.status != "done" || dep.project_id != task.project_id {
+        if crate::knowledge::conditional(conn, &dep.id)
+            || dep.status != "done"
+            || dep.project_id != task.project_id
+        {
             continue;
         }
         let dep_dir = dep
@@ -768,10 +776,13 @@ pub(crate) fn load_context_docs(
     for id in &task.context_doc_ids {
         match db::get_document_by_id(conn, id)? {
             Some(doc) => {
-                let content=crate::knowledge::scoped(conn,root,id,task.project_id.as_deref())?;
-                crate::knowledge::remember(conn,task,id)?;
-                if crate::projects::has_projects(conn)?{result.push((String::new(),"项目资料".into(),content));}
-                else{result.push((doc.rel_path,doc.title,content));}
+                let content = crate::knowledge::scoped(conn, root, id, task.project_id.as_deref())?;
+                crate::knowledge::remember(conn, task, id)?;
+                if crate::projects::has_projects(conn)? {
+                    result.push((String::new(), "项目资料".into(), content));
+                } else {
+                    result.push((doc.rel_path, doc.title, content));
+                }
             }
             // 文档可能已被删除或索引失效；显式写进上下文，避免 AI 误以为「没有关联文档」
             None => result.push((

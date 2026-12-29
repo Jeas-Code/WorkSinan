@@ -36,7 +36,7 @@ fn documents(
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or("资料未授权或已失效")?;
-        return crate::knowledge::scoped(c,root,&id,project);
+        return crate::knowledge::scoped(c, root, &id, project);
     }
     let search = name == "search_workspace_docs";
     let query = param("query").to_lowercase();
@@ -82,7 +82,11 @@ fn documents(
         {
             continue;
         }
-        let body=if title.is_empty(){crate::knowledge::snapshot_context(&field(6)?)}else{crate::knowledge::view(c,&field(0)?)?.context()};
+        let body = if title.is_empty() {
+            crate::knowledge::snapshot_context(&field(6)?)
+        } else {
+            crate::knowledge::view(c, &field(0)?)?.context()
+        };
         if title.is_empty() {
             title = "共享文档（固定版本）".into()
         }

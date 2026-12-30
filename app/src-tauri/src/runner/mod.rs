@@ -1747,11 +1747,13 @@ mod cli_args_tests {
         crate::config::ensure_layout(root).unwrap();
         let mut bundle = crate::config::load_config(root).unwrap();
         let (executable, args_template) = if cfg!(target_os = "windows") {
+            // 与 MCP 的测试 CLI 一致，独立传入路径，避免 cmd 重新解释重定向和引号。
             (
-                "cmd".to_string(),
+                "node".to_string(),
                 vec![
-                    "/C".to_string(),
-                    "echo ok > \"{output_dir}\\RESULT.md\"".to_string(),
+                    "-e".to_string(),
+                    "require('fs').writeFileSync(require('path').join(process.argv[1], 'RESULT.md'), 'ok')".to_string(),
+                    "{output_dir}".to_string(),
                 ],
             )
         } else {
@@ -1885,12 +1887,18 @@ mod cli_args_tests {
         .await
         .expect("失败任务应可直接重跑");
 
-        // 等待后台测试 CLI 结束，避免临时目录提前清理
-        for _ in 0..50 {
-            if running.lock().unwrap().is_empty() {
-                break;
+        // 运行槽在状态落库前释放，等待两个任务真正收尾。
+        for _ in 0..200 {
+            {
+                let conn = db_handle.lock().unwrap();
+                if [&done_task.id, &failed_task.id]
+                    .iter()
+                    .all(|id| crate::db::get_task(&conn, id).unwrap().unwrap().status != "running")
+                {
+                    break;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
         let conn = db_handle.lock().unwrap();
@@ -1900,6 +1908,21 @@ mod cli_args_tests {
         assert_eq!(total_tasks, 2, "重跑不应复制出新任务");
 
         let saved_done = crate::db::get_task(&conn, &done_task.id).unwrap().unwrap();
+        let saved_failed = crate::db::get_task(&conn, &failed_task.id)
+            .unwrap()
+            .unwrap();
+        for task in [&saved_done, &saved_failed] {
+            assert_eq!(
+                task.status, "waiting_review",
+                "重跑未正常送审：{:?}",
+                task.review_note
+            );
+            assert_eq!(
+                std::fs::read_to_string(super::output_dir_for(root, &task.id).join("RESULT.md"))
+                    .unwrap(),
+                "ok"
+            );
+        }
         let sources: String = conn
             .query_row(
                 "SELECT coalesce(group_concat(doc),'') FROM kb_task_sources WHERE task=?",

@@ -83,12 +83,12 @@ export function KnowledgeQaDrawer({
       const docIds =
         scope === "current" && currentDoc
           ? [currentDoc.id]
-          : scope === "filtered" && filteredDocs.length > 0
+          : scope === "filtered"
             ? filteredDocs.map((d) => d.id)
             : null;
       const result = await api.askKnowledgeBase({
         question: q,
-        docType: scope === "all" ? docType : docType,
+        docType,
         tag: scope === "filtered" ? activeTag : null,
         docIds,
         limit: 6,
@@ -261,7 +261,7 @@ export function KnowledgeQaDrawer({
                           </span>
                           <FileText size={11} className="shrink-0 text-slate-400" />
                           <span className="truncate text-[11.5px] font-medium text-slate-800">
-                            {cit.title}
+                            {cit.title} · 版本 {cit.version} · {cit.location}
                           </span>
                         </div>
                         {cit.excerpt ? (

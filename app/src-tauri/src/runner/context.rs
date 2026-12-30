@@ -533,6 +533,7 @@ pub(crate) fn load_auto_recalled_docs_with_embedding(
     task: &Task,
     limit: usize,
     query_embedding: Option<(&str, &[f32])>,
+    sources: &mut Vec<String>,
 ) -> Vec<(String, String, String)> {
     if limit == 0 {
         return Vec::new();
@@ -607,7 +608,7 @@ pub(crate) fn load_auto_recalled_docs_with_embedding(
             let Ok(content) = crate::knowledge::context(conn, root, &hit.id) else {
                 continue;
             };
-            crate::knowledge::remember(conn, task, &hit.id).ok();
+            sources.push(hit.id);
             let body = content.chars().take(4000).collect();
             recalled.push((hit.rel_path, format!("[自动召回] {}", hit.title), body));
         }
@@ -777,7 +778,6 @@ pub(crate) fn load_context_docs(
         match db::get_document_by_id(conn, id)? {
             Some(doc) => {
                 let content = crate::knowledge::scoped(conn, root, id, task.project_id.as_deref())?;
-                crate::knowledge::remember(conn, task, id)?;
                 if crate::projects::has_projects(conn)? {
                     result.push((String::new(), "项目资料".into(), content));
                 } else {
@@ -994,6 +994,31 @@ pub fn prepare_context_with_options(
     auto_context_limit: usize,
     query_embedding: Option<(&str, &[f32])>,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let mut sources = Vec::new();
+    let paths = prepare_dispatch_context(
+        workspace_root,
+        conn,
+        task,
+        context_file,
+        auto_context_limit,
+        query_embedding,
+        &mut sources,
+    )?;
+    crate::knowledge::replace_task_sources(conn, task, &sources)?;
+    Ok(paths)
+}
+
+// 在生成上下文时固定版本号，待派发成功后再替换上轮引用。
+pub(super) fn prepare_dispatch_context(
+    workspace_root: &Path,
+    conn: &Connection,
+    task: &Task,
+    context_file: &str,
+    auto_context_limit: usize,
+    query_embedding: Option<(&str, &[f32])>,
+    sources: &mut Vec<(String, i64)>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let mut ids = task.context_doc_ids.clone();
     let profile = ContextProfile::infer(task);
     let budget = profile.budget();
     let effective_auto_limit = auto_context_limit.min(budget.auto_recall_cap);
@@ -1010,6 +1035,7 @@ pub fn prepare_context_with_options(
             task,
             effective_auto_limit,
             query_embedding,
+            &mut ids,
         ));
     }
     let mut context = build_context_content_with_profile(
@@ -1041,6 +1067,9 @@ pub fn prepare_context_with_options(
             ));
         }
         for fact in &canonical_facts {
+            if let Some(id) = &fact.source_doc_id {
+                ids.push(id.clone());
+            }
             let label = if fact.predicate.trim().is_empty() {
                 fact.subject_key.as_str()
             } else {
@@ -1154,6 +1183,17 @@ pub fn prepare_context_with_options(
             .map_err(|e| e.to_string())?;
             context.push_str(&format!("\n本轮审核凭据仅用于 resolve_milestone_review 的 review_ticket 字段。不得写入报告或聊天。review_ticket={ticket}\n"));
         }
+    }
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        // 显式关联的文档缺失时保留占位，让自动验收转人工处理。
+        let version = if db::get_document_by_id(conn, &id)?.is_some() {
+            crate::knowledge::current(conn, &id)?
+        } else {
+            0
+        };
+        sources.push((id, version));
     }
     let context_path = out_dir.join(context_file);
     fs::write(&context_path, context).map_err(|e| format!("写入上下文文件失败: {e}"))?;
@@ -1847,7 +1887,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_context_injects_l1_canonical_facts_and_open_conflict_notice() {
+    fn prepare_context_suspends_disputed_amounts_but_keeps_conflict_notice() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let conn = crate::db::init(&root.join("data/l1.db")).unwrap();
@@ -1903,8 +1943,8 @@ mod tests {
             .find("## 关联知识库 / 会议文档")
             .expect("上下文应包含关联文档段落");
         assert!(l1_pos < docs_pos, "L1 事实应位于原始文档段落之前");
-        assert!(content.contains("erp.settlement.tolerance"));
-        assert!(content.contains("0.01 元"));
+        assert!(!content.contains("0.01 元"), "旧值有争议时不得作为正式事实");
+        assert!(!content.contains("0.05 元"), "新值不得在裁决前进入上下文");
         assert!(content.contains("1 条待裁决的事实冲突工单"));
     }
 }

@@ -1862,9 +1862,13 @@ pub fn collect_cloud_reflection_prompt(
         user_prompt.push_str("（无新增文档）\n");
     } else {
         for doc in &recent_docs {
-            let excerpt = workspace::read_document(workspace_root, &doc.rel_path)
-                .map(|raw| short_clip(strip_frontmatter_for_meeting(&raw), 320))
-                .unwrap_or_else(|_| doc.summary.clone());
+            if !crate::projects::allowed_doc(conn, None, &doc.id)? {
+                continue;
+            }
+            let excerpt = short_clip(&crate::knowledge::view(conn, &doc.id)?.usable(), 320);
+            if excerpt.is_empty() {
+                continue;
+            }
             user_prompt.push_str(&format!(
                 "- [{}] {}（{}，标签：{}）：{}\n",
                 doc.doc_type, doc.title, doc.rel_path, doc.tags, excerpt
@@ -2077,7 +2081,7 @@ fn chunk_markdown_for_embedding(title: &str, tags: &str, body: &str) -> Vec<Mark
 /// 增量构建所有知识库与会议文档的云端分段切片语义向量索引（内容未变自动跳过）
 pub async fn sync_doc_embeddings(
     db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
-    workspace_root: &Path,
+    _workspace_root: &Path,
     cfg: &crate::cloud_llm::CloudLlmConfig,
 ) -> Result<EmbeddingSyncResult, String> {
     if !cfg.is_embedding_ready() {
@@ -2093,9 +2097,17 @@ pub async fn sync_doc_embeddings(
     let mut skipped_unchanged = 0usize;
 
     for doc in docs {
-        let body = workspace::read_document(workspace_root, &doc.rel_path)
-            .map(|raw| short_clip(strip_frontmatter_for_meeting(&raw), 40_000))
-            .unwrap_or_else(|_| doc.summary.clone());
+        let body = {
+            let c = db_handle.lock().map_err(|_| "数据库不可用")?;
+            if !crate::projects::allowed_doc(&c, None, &doc.id)? {
+                continue;
+            }
+            let body = crate::knowledge::view(&c, &doc.id)?.usable();
+            if body.is_empty() {
+                continue;
+            }
+            short_clip(&body, 40_000)
+        };
         let hash_source = format!("v2-chunk:{}\n标签：{}\n{}", doc.title, doc.tags, body);
         let hash = content_hash_hex(&hash_source);
         let existing_hash = {
@@ -2126,6 +2138,16 @@ pub async fn sync_doc_embeddings(
         }
         if let Some(first) = chunk_records.first() {
             let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            let Some(d) = db::get_document_by_id(&conn, &doc_id)? else {
+                continue;
+            };
+            let now = short_clip(&crate::knowledge::view(&conn, &doc_id)?.usable(), 40000);
+            if !crate::projects::allowed_doc(&conn, None, &doc_id)?
+                || hash
+                    != content_hash_hex(&format!("v2-chunk:{}\n标签：{}\n{}", d.title, d.tags, now))
+            {
+                continue;
+            }
             db::replace_doc_embedding_chunks(&conn, &doc_id, &model, &chunk_records)?;
             db::upsert_doc_embedding(&conn, &doc_id, &model, &hash, &first.vector)?;
             newly_indexed += 1;

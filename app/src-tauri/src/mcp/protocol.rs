@@ -462,7 +462,7 @@ fn tool_list() -> Value {
             },
             {
                 "name": "post_task_review_note",
-                "description": "向指定任务回写结构化审查与验证结论（同步追加写入 outputs/<task_id>/REVIEW.md 与任务审核备注）。默认仅写入备注（comment_only）；当任务处于 waiting_review 且调用方为具备审查权限的数字员工时，可执行 approve（通过并流转 done）或 reject（走最大返工次数护栏打回返工，达上限则升级人工）",
+                "description": "向指定任务回写结构化审查与验证结论（同步追加写入 outputs/<task_id>/REVIEW.md 与任务审核备注）。默认仅写入备注（comment_only）；当任务处于 waiting_review 且调用方为具备审查权限的数字员工时，可执行 approve（通过并流转 done，待核实或待补证时须由桌面用户复核）或 reject（走最大返工次数护栏打回返工，达上限则升级人工）",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -627,7 +627,7 @@ fn tool_list() -> Value {
             },
             {
                 "name": "submit_fact_candidate",
-                "description": "提交一条从知识库或会议纪要提取的 L2 候选业务事实。服务端会在 Rust 侧确定性核验 source_quote 是否原文命中 source_rel_path：未命中仅存为待核验 pending（严禁晋升或造工单）；命中且无冲突时可自动晋升为 L1 canonical_facts；命中但与现有 L1 冲突时自动生成待裁决冲突工单（conflict_tickets）",
+                "description": "提交一条从知识库或会议纪要提取的 L2 候选业务事实。服务端会在 Rust 侧确定性核验 source_quote 是否原文命中 source_rel_path：未命中仅存为待核验 pending（严禁晋升或造工单）；普通事实须有已核实证据且无冲突才能自动晋升，关键候选交桌面用户确认；命中但与现有 L1 冲突时自动生成待裁决冲突工单（conflict_tickets）",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -674,7 +674,7 @@ fn tool_list() -> Value {
                         },
                         "auto_promote_if_new": {
                             "type": "boolean",
-                            "description": "可选：原文核验通过且无现有 L1 事实时是否自动晋升，默认 true"
+                            "description": "可选：允许普通候选在有已核实依据时自动晋升，默认 true，关键项仍需桌面复核"
                         }
                     },
                     "required": ["subject_key", "fact_value", "source_rel_path", "source_quote"]
@@ -734,7 +734,7 @@ fn tool_list() -> Value {
             },
             {
                 "name": "resolve_conflict_ticket",
-                "description": "裁决待处理的事实冲突工单：accept_new（采纳新值并递增 L1 canonical_facts 版本号）、keep_old（保留旧值）或 dismiss（忽略）",
+                "description": "裁决非关键且非高风险冲突工单，关键项转交桌面用户。accept_new（采纳新值并递增 L1 canonical_facts 版本号）、keep_old（保留旧值）或 dismiss（忽略）",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -753,7 +753,7 @@ fn tool_list() -> Value {
                         },
                         "resolved_by": {
                             "type": "string",
-                            "description": "可选：裁决人，默认 human"
+                            "description": "兼容字段，实际身份由后端记为 external，不能代替本人确认"
                         }
                     },
                     "required": ["ticket_id", "decision"]

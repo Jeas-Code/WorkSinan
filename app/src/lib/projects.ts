@@ -9,6 +9,7 @@ export interface Project {
   workDir: string | null;
 }
 export interface WorkItem {
+  conditional?: number;
   goalId:string|null;
   topicId:string|null;
   sourceGroupId:string|null;

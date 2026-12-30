@@ -1,3 +1,4 @@
+import {KnowledgeHealth} from "../../components/doc-workbench/KnowledgeHealth";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -208,6 +209,7 @@ export function ReviewInboxModal({
       width="max-w-4xl"
       footer={
         <div className="flex w-full items-center justify-between">
+          <KnowledgeHealth review/>
           <SecondaryButton onClick={() => void loadAll()} disabled={loading}>
             <RefreshCw size={13} className={loading ? "animate-spin" : ""} /> 刷新
           </SecondaryButton>

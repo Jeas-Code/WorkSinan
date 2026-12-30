@@ -169,6 +169,14 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pdf_exposes_unread_page_six() {
+        let mut input = vec!["原始证据".to_string(); 7];
+        input[5].clear();
+        let text = pages(&input);
+        assert!(text.contains("第 6 页\n\n> 未完整读取"));
+        assert!(text.contains("第 7 页\n\n原始证据"));
+    }
+    #[test]
     fn rejects_invalid_pdf_header() {
         let err = pdf_to_markdown(b"not a pdf").unwrap_err();
         assert!(err.contains("%PDF-"));

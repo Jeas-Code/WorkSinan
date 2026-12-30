@@ -123,6 +123,9 @@ export interface AppUpdateCheck {
 }
 
 export interface KnowledgeCitation {
+  version: number;
+  location: string;
+  line: number;
   index: number;
   docId: string;
   docType: string;

@@ -1339,6 +1339,9 @@ fn get_task_result_impl(
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let task =
             db::get_task(&conn, &task_id)?.ok_or_else(|| format!("任务不存在: {task_id}"))?;
+        if crate::knowledge::conditional(&conn, &task_id) {
+            return Err("有条件交付仍待补证，请在交付中心核对限制".into());
+        }
         let runs = db::list_task_runs(&conn, &task_id)?;
         (task, runs)
     };
@@ -2140,6 +2143,9 @@ async fn post_task_review_note_impl(
                     ));
                 }
                 let note = format!("[{}] {raw_note}", emp.name);
+                if crate::knowledge::needs_review(&conn, &task_id) {
+                    return Err("有待核知识，请由桌面用户审核".into());
+                }
                 db::apply_review(&conn, &task_id, true, &note)?;
                 (task, "done".to_string(), 100i64, emp.name, note)
             }
@@ -2435,14 +2441,14 @@ fn resolve_conflict_ticket_impl(
     let resolved_by = "external";
     let (ticket, canonical_fact) = {
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
-        let (old, new, sev): (String, String, String) = conn
+        let (old, new, sev,source): (String, String, String,String) = conn
             .query_row(
-                "SELECT existing_value,candidate_value,severity FROM conflict_tickets WHERE id=?",
+                "SELECT existing_value,candidate_value,severity,source_quote||subject_key FROM conflict_tickets WHERE id=?",
                 [ticket_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
             )
             .map_err(|e| e.to_string())?;
-        if sev == "high" || crate::knowledge::critical(&format!("{old} {new}")) {
+        if sev == "high" || crate::knowledge::critical(&format!("{old} {new} {source}")) {
             return Err("关键事实请在桌面审核收件箱由用户确认".into());
         }
         db::resolve_conflict_ticket(&conn, ticket_id, decision, resolution_note, resolved_by)?

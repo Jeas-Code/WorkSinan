@@ -1,3 +1,5 @@
+import { KnowledgeHealth } from "./doc-workbench/KnowledgeHealth";
+import { knowledge } from "../lib/knowledge";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -96,6 +98,7 @@ export default function DocWorkbench({
   const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState(() => initialCache.query);
   const [tagFilter, setTagFilter] = useState(() => initialCache.tagFilter);
+  const [citation,setCitation]=useState<{title:string;body:string;line:number}>();
   const [showQaDrawer, setShowQaDrawer] = useState(false);
   const [hits, setHits] = useState<DocumentHit[] | null>(null);
   const [searching, setSearching] = useState(false);
@@ -845,7 +848,8 @@ export default function DocWorkbench({
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">{title}</h1>
           <p className="mt-1 text-xs text-slate-500">{subtitle}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {docType==="knowledge" && <KnowledgeHealth/>}
           <SecondaryButton
             onClick={() => void importFiles()}
             disabled={importing !== ""}
@@ -1039,20 +1043,18 @@ export default function DocWorkbench({
           currentDoc={selected}
           notify={notify}
           onSelectCitation={(cit) => {
-            const match =
-              docs.find((d) => d.id === cit.docId || d.relPath === cit.relPath) ??
-              filtered.find((d) => d.id === cit.docId || d.relPath === cit.relPath);
-            if (match) {
-              void openDoc(match);
-            } else {
-              void api
-                .openDocument(cit.relPath)
-                .catch((error) => notify(errText(error), "error"));
-            }
+            knowledge<string>("history",{doc:cit.docId,version:cit.version}).then(body=>setCitation({title:cit.title+" · 版本 "+cit.version+" · "+cit.location,body,line:cit.line})).catch(e=>notify(errText(e),"error"));
           }}
         />
       </div>
 
+      {citation&&<Modal open title={citation.title} onClose={()=>setCitation(undefined)}>
+        <p className="mb-3 text-xs text-slate-500">引用时的正文片段 · 此版本仅供追溯</p>
+        {citation.body.split("\n").slice(Math.max(0,citation.line-5),citation.line+4).map((s,i)=>{
+          const line=Math.max(0,citation.line-5)+i+1;
+          return <p key={line} className={"whitespace-pre-wrap break-all px-2 py-1 text-sm "+(line===citation.line?"bg-amber-100 text-amber-950":"text-slate-600")}>{line}  {s}</p>
+        })}
+      </Modal>}
       <CreateDocModal
         open={showNew}
         label={newLabel}

@@ -525,6 +525,9 @@ fn archive_task_result_to_knowledge(
     task: &Task,
     review_note: Option<&str>,
 ) -> Result<db::Document, String> {
+    if crate::knowledge::conditional(conn, &task.id) {
+        return Err("有条件交付尚未完成补证，不能归档为正式知识".into());
+    }
     let resolved = resolve_task_output(task.clone());
     let dir = runner::artifact_dir(root, &resolved);
     let result_body = fs::read_to_string(dir.join("RESULT.md"))
@@ -673,6 +676,9 @@ pub fn review_task(
         if task.status != "waiting_review" {
             return Err(format!("任务状态为 {}，当前不可审核", task.status));
         }
+        if approved && crate::knowledge::conditional(&conn, &id) {
+            return Err("请先在任务产物的有条件交付窗口完成补证，或选择创建补证待办".into());
+        }
         db::apply_review(&conn, &id, approved, &note)?;
         // 微反思钩子：任务被审核打回且写有具体原因时，自动沉淀一条待确认的避坑经验
         if !approved && !note.is_empty() {
@@ -741,6 +747,27 @@ pub async fn dispatch_task(
     let cfg_handle = state.config.clone();
     let running = state.running.clone();
     runner::dispatch(
+        db_handle,
+        cfg_handle,
+        running,
+        id,
+        tool_key,
+        Arc::new(AppSink { app: app.clone() }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn rerun_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    tool_key: Option<String>,
+) -> Result<(), String> {
+    let db_handle = state.db.clone();
+    let cfg_handle = state.config.clone();
+    let running = state.running.clone();
+    runner::rerun(
         db_handle,
         cfg_handle,
         running,

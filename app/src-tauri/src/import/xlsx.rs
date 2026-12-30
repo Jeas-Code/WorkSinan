@@ -292,6 +292,42 @@ mod tests {
     use crate::import::zip::stored_zip;
 
     #[test]
+    fn tracks_row_401_column_y_sheet_21_and_formula_gaps() {
+        let mut xml = String::from("<sheetData>");
+        for i in 1..=400 {
+            xml.push_str(&format!(r#"<row r="{i}"><c r="A{i}"><v>1</v></c></row>"#))
+        }
+        xml.push_str(r#"<row r="401"><c r="Y401"><v>1200000</v></c><c r="Z401"><f>Y401-A401</f><v>999</v></c><c r="AA401"><f>Y401</f></c></row></sheetData>"#);
+        let names: Vec<_> = (1..=21)
+            .map(|i| format!("xl/worksheets/sheet{i}.xml"))
+            .collect();
+        let sheets: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                (
+                    k.as_str(),
+                    if i == 20 {
+                        xml.as_str()
+                    } else {
+                        "<sheetData/>"
+                    },
+                )
+            })
+            .collect();
+        let text = xlsx_to_markdown(&stored_zip(&sheets)).unwrap();
+        for token in [
+            "工作表 21",
+            "| 401 |",
+            "1200000",
+            "公式 Z401=Y401-A401",
+            "未完整读取",
+            "AA401",
+        ] {
+            assert!(text.contains(token), "{token}");
+        }
+    }
+    #[test]
     fn xlsx_reader_builds_markdown_table() {
         let sheet = r#"<worksheet><sheetData>
             <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>

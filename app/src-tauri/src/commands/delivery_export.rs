@@ -1,3 +1,4 @@
+pub mod conditional;
 use super::resolve_task_output;
 use crate::{db, runner, AppState};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,9 @@ struct Batch {
 }
 
 fn snapshot(state: &AppState, ids: Vec<String>) -> Result<Batch, String> {
+    prepare(state, ids, false)
+}
+fn prepare(state: &AppState, ids: Vec<String>, conditional: bool) -> Result<Batch, String> {
     if ids.is_empty() || ids.len() > 80 {
         return Err("一次请选择 1–80 个任务".into());
     }
@@ -67,7 +71,15 @@ fn snapshot(state: &AppState, ids: Vec<String>) -> Result<Batch, String> {
             return Err("请勿重复选择任务".into());
         }
         let task = db::get_task(&conn, &id)?
-            .filter(|t| t.status == "done" && t.blocked.is_none())
+            .filter(|t| {
+                t.blocked.is_none()
+                    && if conditional {
+                        t.status == "done"
+                            || (t.status == "waiting_review" && t.clarification_question.is_none())
+                    } else {
+                        t.status == "done" && !crate::knowledge::conditional(&conn, &id)
+                    }
+            })
             .map(resolve_task_output)
             .ok_or_else(|| "任务不存在或尚未完成".to_string());
         tasks.push((id, task));

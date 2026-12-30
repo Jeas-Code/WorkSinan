@@ -1,3 +1,4 @@
+import ConditionalDelivery from "./ConditionalDelivery";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -12,6 +13,7 @@ import {
   Minimize2,
   Package,
   Paperclip,
+  RotateCcw,
   Sparkles,
   Terminal,
   X,
@@ -44,6 +46,7 @@ export interface TaskDetailDrawerProps {
   origin?: { x: number; y: number };
   onClose: () => void;
   onReview: (task: TaskItem) => void;
+  onRerun?: (task: TaskItem) => void;
   onCopyAttachments: (task: TaskItem) => void;
   onDistillSop?: (task: TaskItem) => void;
   distillingSop?: boolean;
@@ -56,6 +59,7 @@ export function TaskDetailDrawer({
   origin,
   onClose,
   onReview,
+  onRerun,
   onCopyAttachments,
   onDistillSop,
   distillingSop = false,
@@ -236,6 +240,22 @@ export function TaskDetailDrawer({
                 <CheckCheck size={13} /> 审核
               </button>
             ) : null}
+            {(task.status === "done" || task.status === "failed") &&
+            !task.blocked &&
+            !task.clarificationQuestion &&
+            onRerun ? (
+              <button
+                type="button"
+                onClick={() => {
+                  requestClose();
+                  onRerun(task);
+                }}
+                title="原地重新派发执行当前任务（保留原任务记录，不复制为新待办）"
+                className="flex items-center gap-1 rounded-md bg-indigo-500/25 px-2 py-1 text-[11px] text-indigo-200 transition hover:bg-indigo-500/35"
+              >
+                <RotateCcw size={13} /> 重跑
+              </button>
+            ) : null}
             {task.status === "done" || (task.status === "waiting_review" && !task.clarificationQuestion) ? (
               <>
                 {onDistillSop ? (
@@ -312,6 +332,7 @@ export function TaskDetailDrawer({
           </div>
         </div>
 
+        {(task.status==="waiting_review"&&!task.clarificationQuestion||task.status==="done")&&!task.blocked&&tab==="artifacts"&&<div className="flex justify-end border-b bg-white px-4 py-1.5"><ConditionalDelivery key={task.id} id={task.id} waiting={task.status==="waiting_review"} onChanged={requestClose}/></div>}
         {task.status === "failed" && !task.blocked && (
           <TaskRecoveryPanel key={`${task.id}:${task.revision}`} task={task} notify={notify} onResolved={requestClose} />
         )}

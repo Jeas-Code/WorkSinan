@@ -258,6 +258,8 @@ export const api = {
   deleteTask: (id: string) => invoke<void>("delete_task", { id }),
   dispatchTask: (id: string, toolKey?: string | null) =>
     invoke<void>("dispatch_task", { id, toolKey: toolKey ?? null }),
+  rerunTask: (id: string, toolKey?: string | null) =>
+    invoke<void>("rerun_task", { id, toolKey: toolKey ?? null }),
   abortTask: (id: string) => invoke<void>("abort_task", { id }),
   completeDesktopTask: (id: string, summary?: string) =>
     invoke<void>("complete_desktop_task", { id, summary: summary ?? null }),

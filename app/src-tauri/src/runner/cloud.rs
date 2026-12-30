@@ -687,7 +687,11 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             } else {
                 ("failed", last_progress, 1)
             }
-        } else if task.auto_approve {
+        } else if task.auto_approve
+            && db_handle
+                .lock()
+                .is_ok_and(|c| !crate::knowledge::needs_review(&c, &task_id))
+        {
             ("done", 100, 0)
         } else {
             ("waiting_review", 100, 0)

@@ -91,10 +91,14 @@ const MIGRATIONS: &[Migration] = &[
         c.execute_batch(include_str!("v40.sql"))
             .map_err(|e| e.to_string())
     }),
+    (41, |c| {
+        c.execute_batch(include_str!("v41.sql"))
+            .map_err(|e| e.to_string())
+    }),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 40;
+pub const LATEST_VERSION: i64 = 41;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1442,7 +1446,7 @@ mod fts_migration_tests {
 
     #[test]
     fn l4_t00_restores_committed_wal_and_rejects_future_schema() {
-        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37, 38] {
+        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37, 38, 39, 40] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pilot.db");
             let source = Connection::open(&path).unwrap();

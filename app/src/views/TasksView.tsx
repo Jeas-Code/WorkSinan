@@ -426,6 +426,36 @@ export default function TasksView({
     [notify, runAction,taskMap],
   );
 
+  const handleRerun = useCallback(
+    (task: TaskItem) => {
+      const employee = task.employeeId ? employeeMap.get(task.employeeId) : undefined;
+      if (!task.assignedTool && employee?.runtimeMode !== "cloud_llm") {
+        notify("该任务还没有分配 AI 工具，请先编辑任务选择 AI 工具", "error");
+        return;
+      }
+      const unresolved = (task.dependsOn ?? []).filter(
+        (id) => taskMap.get(id)?.status !== "done",
+      );
+      if (unresolved.length > 0) {
+        notify("请先完成前置依赖任务后再重跑", "error");
+        return;
+      }
+      void confirm({
+        title: "确认从头重跑",
+        message: `「${task.title}」将沿用原任务和产物目录，可能覆盖文件或重复执行外部操作。请先核对上轮产物和回执。确定重新执行吗？`,
+        confirmLabel: "确认重跑",
+        danger: true,
+      }).then((ok) => {
+        if (ok) void runAction(
+          task,
+          () => api.rerunTask(task.id, task.assignedTool),
+          "任务已重新派发，正在后台执行",
+        );
+      });
+    },
+    [confirm, employeeMap, notify, runAction, taskMap],
+  );
+
   const handleAbort = useCallback(
     (task: TaskItem) => {
       void confirm({
@@ -612,6 +642,7 @@ export default function TasksView({
         downstreamCount={downstreamMap.get(task.id) ?? 0}
         busy={busyId === task.id}
         onDispatch={handleDispatch}
+        onRerun={handleRerun}
         onAbort={handleAbort}
         onDelete={handleDelete}
         onEdit={setEditTask}
@@ -892,6 +923,7 @@ export default function TasksView({
           origin={detail.origin}
           onClose={() => setDetail(null)}
           onReview={(task) => task.clarificationQuestion ? setClarifyTarget(task) : setReviewTarget(task)}
+          onRerun={handleRerun}
           onCopyAttachments={(task) => void copyAttachments(task)}
           onDistillSop={(task) => void handleDistillTask(task)}
           distillingSop={distillingKey === `task:${activeDetailTask.id}`}

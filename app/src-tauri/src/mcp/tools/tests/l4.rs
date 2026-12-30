@@ -345,14 +345,30 @@ fn l4_draft_version_and_scoped_facts() {
     .unwrap();
     assert_ne!(stamp, policy::draft_version(&c, &g).unwrap());
     for (scope, n) in [("a", "100"), ("b", "130")] {
+        let path = format!("knowledge/{scope}.md");
+        let quote = format!("同名业务指标为 {n}");
+        db::upsert_document(
+            &c,
+            "knowledge",
+            &path,
+            scope,
+            "",
+            "",
+            &quote,
+            &db::now_string(),
+        )
+        .unwrap();
+        let doc = db::get_document_by_rel(&c, &path).unwrap().unwrap();
+        let version = crate::knowledge::current(&c, &doc.id).unwrap();
+        c.execute("INSERT INTO kb_reviews(version,line,decision,note,expires,actor,created) VALUES(?,1,'confirmed','核对原件','','桌面用户',?)",rusqlite::params![version,db::now_string()]).unwrap();
         db::submit_fact_candidate_for_goal(
             &c,
             "同名业务指标",
             "值",
             n,
-            None,
-            "demo.md",
-            "样例",
+            Some(&doc.id),
+            &path,
+            &quote,
             true,
             1.0,
             "测试",

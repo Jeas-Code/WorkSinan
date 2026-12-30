@@ -13,6 +13,7 @@ import {
   Paperclip,
   Pencil,
   Play,
+  RotateCcw,
   Square,
   SquareCheck,
   Terminal,
@@ -35,6 +36,7 @@ interface Props {
   downstreamCount?: number;
   busy: boolean;
   onDispatch: (task: TaskItem) => void;
+  onRerun?: (task: TaskItem) => void;
   onAbort: (task: TaskItem) => void;
   onDelete: (task: TaskItem) => void;
   onEdit: (task: TaskItem) => void;
@@ -55,6 +57,7 @@ export const TaskCard = memo(function TaskCard({
   downstreamCount = 0,
   busy,
   onDispatch,
+  onRerun,
   onAbort,
   onDelete,
   onEdit,
@@ -264,11 +267,42 @@ export const TaskCard = memo(function TaskCard({
               </IconAction>
             </>
           ) : task.blocked ? null : task.status === "failed" ? (
-            <button type="button" className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white"
-              onClick={event => triggerDetail("artifacts", event)}>核对与恢复</button>
+            <>
+              {onRerun && !task.clarificationQuestion ? (
+                <button
+                  type="button"
+                  className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-700"
+                  onClick={() => onRerun(task)}
+                >
+                  <RotateCcw size={13} />
+                  重跑
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-amber-700"
+                onClick={(event) => triggerDetail("artifacts", event)}
+              >
+                核对与恢复
+              </button>
+            </>
+          ) : task.status === "done" && onRerun && !task.clarificationQuestion ? (
+            <button
+              type="button"
+              className="flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
+              onClick={() => onRerun(task)}
+            >
+              <RotateCcw size={13} />
+              重跑
+            </button>
           ) : task.status === "todo" ? (
-            <button type="button" className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs text-white" onClick={()=>onDispatch(task)}>
-              <Play size={13}/>立即派发
+            <button
+              type="button"
+              className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs text-white transition hover:bg-indigo-700"
+              onClick={() => onDispatch(task)}
+            >
+              <Play size={13} />
+              立即派发
             </button>
           ) : null}
           {task.status === "waiting_review" && !task.clarificationQuestion ? (

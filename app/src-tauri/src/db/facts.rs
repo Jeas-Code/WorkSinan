@@ -253,8 +253,11 @@ pub fn list_canonical_facts_for_goal(
             map_canonical_fact,
         )
         .map_err(|e| format!("查询规范事实列表失败: {e}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("读取规范事实失败: {e}"))
+    let mut facts = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取规范事实失败: {e}"))?;
+    facts.retain(|f| crate::knowledge::available_fact(conn, f).unwrap_or(false));
+    Ok(facts)
 }
 
 pub fn list_conflict_tickets(
@@ -660,6 +663,13 @@ pub fn resolve_conflict_ticket(
         return Err(format!("冲突工单已裁决（当前状态：{}）", ticket.status));
     }
 
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if target_status == "accepted_new" {
+        let stale:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM fact_candidates a LEFT JOIN kb_fact_version k ON a.id=k.candidate LEFT JOIN documents d ON d.id=a.source_doc_id WHERE a.id=? AND a.source_doc_id IS NOT NULL AND (d.id IS NULL OR k.version IS NULL OR k.version<>(SELECT max(id) FROM kb_versions WHERE doc=a.source_doc_id)))",[&ticket.candidate_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if stale {
+            return Err("候选事实的依据已更改，请重新查证".into());
+        }
+    }
     let now = now_string();
     let note = resolution_note
         .map(str::trim)
@@ -800,6 +810,12 @@ pub fn resolve_conflict_ticket(
     updated_ticket.resolution_note = note;
     updated_ticket.resolved_by = Some(resolver);
     updated_ticket.resolved_at = Some(now);
+    if target_status == "accepted_new" && matches!(resolved_by, "human" | "desktop_user") {
+        if let Some(f) = &updated_fact {
+            crate::knowledge::confirm_quote(conn, f)?
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok((updated_ticket, updated_fact))
 }
 

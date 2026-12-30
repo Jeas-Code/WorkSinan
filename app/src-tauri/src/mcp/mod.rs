@@ -770,6 +770,12 @@ fn apply_remote_task_action(
                 db::answer_task_clarification(&conn, task_id, note.trim()).map(|()| "todo")
             }
             "approve" => {
+                if crate::knowledge::needs_review(&conn, task_id) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "资料待核实或交付待补证，请在桌面端复核".into(),
+                    ));
+                }
                 let text = if note.trim().is_empty() {
                     "远程审核通过"
                 } else {
@@ -1244,6 +1250,38 @@ mod tests {
         state.cfg.write().unwrap().tools.im_push.public_callback_url =
             Some("https://demo.trycloudflare.com".to_string());
         (dir, state)
+    }
+
+    #[test]
+    fn remote_approval_cannot_close_a_conditional_delivery() {
+        let (_dir, state) = webhook_test_state(None);
+        let mut task = db::Task::new("待补证".into(), String::new(), None, false, vec![]);
+        task.status = "waiting_review".into();
+        {
+            let c = state.db.lock().unwrap();
+            db::insert_task(&c, &task).unwrap();
+            c.execute("INSERT INTO kb_deliveries(id,task,revision,choice,limitations,files,evidence,created) VALUES('r',?,0,'wait','待补证','{}','[]','')", [&task.id]).unwrap();
+        }
+        assert_eq!(
+            apply_remote_task_action(&state, &task.id, "approve", "")
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        let c = state.db.lock().unwrap();
+        assert_eq!(
+            db::get_task(&c, &task.id).unwrap().unwrap().status,
+            "waiting_review"
+        );
+        c.execute("UPDATE kb_deliveries SET settled='已复核' WHERE id='r'", [])
+            .unwrap();
+        drop(c);
+        assert_eq!(
+            apply_remote_task_action(&state, &task.id, "approve", "")
+                .unwrap()
+                .1,
+            "done"
+        );
     }
 
     #[test]

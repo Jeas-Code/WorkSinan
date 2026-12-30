@@ -101,7 +101,7 @@ pub fn configure_project(
     Ok(())
 }
 fn overview(c: &Connection) -> Res<Value> {
-    let items=records(c,"SELECT json_object('id',t.id,'title',t.title,'status',t.status,'projectId',t.project_id,'employeeId',t.employee_id,'tags',json(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END),'sourceGroupId',t.source_group_id,'goalId',t.goal_id,'topicId',t.topic_id,'question',t.clarification_question,'blocked',t.blocked,'source',t.source_key,'updatedAt',t.updated_at,'completedAt',t.completed_at,'workDir',t.work_dir,'mode',COALESCE(t.autonomy_mode,p.mode,'smart')) FROM tasks t LEFT JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id")?;
+    let items=records(c,"SELECT json_object('id',t.id,'conditional',EXISTS(SELECT 1 FROM kb_deliveries k WHERE k.task=t.id AND k.settled IS NULL),'title',t.title,'status',t.status,'projectId',t.project_id,'employeeId',t.employee_id,'tags',json(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END),'sourceGroupId',t.source_group_id,'goalId',t.goal_id,'topicId',t.topic_id,'question',t.clarification_question,'blocked',t.blocked,'source',t.source_key,'updatedAt',t.updated_at,'completedAt',t.completed_at,'workDir',t.work_dir,'mode',COALESCE(t.autonomy_mode,p.mode,'smart')) FROM tasks t LEFT JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id")?;
     let decisions=records(c,"SELECT json_object('id',d.id,'goalId',d.goal_id,'reason',d.reason) FROM goal_decisions d JOIN goals g ON g.id=d.goal_id WHERE g.status='active' AND d.answer IS NULL AND d.version=COALESCE((SELECT MAX(version) FROM goal_policies WHERE goal_id=g.id),0) ORDER BY d.created_at")?;
     let today = db::today_date_string();
     let completed = items

@@ -125,6 +125,12 @@ pub fn check_final(c: &Connection, id: &str) -> Result<(), String> {
     if stages.is_empty() || stages.iter().any(|m| m.status != "completed") {
         return Err("仍有里程碑未通过验收".into());
     }
+    if tasks
+        .iter()
+        .any(|t| crate::knowledge::conditional(c, &t.id))
+    {
+        return Err("有条件交付仍需补证并复核".into());
+    }
     if tasks.iter().any(|t| t.status != "done") {
         return Err("仍有未完成或未复核的任务".into());
     }

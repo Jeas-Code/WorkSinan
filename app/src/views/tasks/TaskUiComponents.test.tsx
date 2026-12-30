@@ -29,6 +29,7 @@ function makeTask(overrides: Partial<TaskItem> & { id: string; title: string }):
 
 const noopHandlers = {
   onDispatch: vi.fn(),
+  onRerun: vi.fn(),
   onAbort: vi.fn(),
   onDelete: vi.fn(),
   onEdit: vi.fn(),
@@ -122,6 +123,51 @@ describe("TaskCard 组件渲染", () => {
       }),
     );
     expect(readyHtml).toContain("前置已就绪");
+  });
+
+  it("已完成与失败任务显示重跑按钮，待办/执行中/阻塞任务不显示", () => {
+    const doneHtml = renderToStaticMarkup(
+      createElement(TaskCard, {
+        task: makeTask({ id: "d1", title: "已完成任务", status: "done" }),
+        toolName: "Codex CLI",
+        busy: false,
+        ...noopHandlers,
+      }),
+    );
+    expect(doneHtml).toContain("重跑");
+    expect(doneHtml).not.toContain("立即派发");
+
+    const failedHtml = renderToStaticMarkup(
+      createElement(TaskCard, {
+        task: makeTask({ id: "f1", title: "失败任务", status: "failed" }),
+        toolName: "Codex CLI",
+        busy: false,
+        ...noopHandlers,
+      }),
+    );
+    expect(failedHtml).toContain("重跑");
+    expect(failedHtml).toContain("核对与恢复");
+
+    const todoHtml = renderToStaticMarkup(
+      createElement(TaskCard, {
+        task: makeTask({ id: "t1", title: "待办任务", status: "todo" }),
+        toolName: "Codex CLI",
+        busy: false,
+        ...noopHandlers,
+      }),
+    );
+    expect(todoHtml).toContain("立即派发");
+    expect(todoHtml).not.toContain("重跑");
+
+    const blockedDoneHtml = renderToStaticMarkup(
+      createElement(TaskCard, {
+        task: makeTask({ id: "b1", title: "已取消任务", status: "done", blocked: "cancelled" }),
+        toolName: "Codex CLI",
+        busy: false,
+        ...noopHandlers,
+      }),
+    );
+    expect(blockedDoneHtml).not.toContain("重跑");
   });
 });
 

@@ -286,6 +286,28 @@ pub async fn dispatch(
     .await
 }
 
+/// 原地重跑已完成或失败的任务（保留原任务 ID 与历史记录，不复制为新待办）
+pub async fn rerun(
+    db_handle: Arc<Mutex<Connection>>,
+    cfg_handle: Arc<RwLock<ConfigBundle>>,
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    task_id: String,
+    tool_key_override: Option<String>,
+    sink: Arc<dyn EventSink>,
+) -> Result<(), String> {
+    dispatch_inner(
+        db_handle,
+        cfg_handle,
+        running,
+        task_id,
+        tool_key_override,
+        sink,
+        None,
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn dispatch_checked(
     db_handle: Arc<Mutex<Connection>>,
     cfg_handle: Arc<RwLock<ConfigBundle>>,
@@ -294,6 +316,30 @@ pub(crate) async fn dispatch_checked(
     tool_key_override: Option<String>,
     sink: Arc<dyn EventSink>,
     waiver: Option<crate::projects::Waiver>,
+) -> Result<(), String> {
+    dispatch_inner(
+        db_handle,
+        cfg_handle,
+        running,
+        task_id,
+        tool_key_override,
+        sink,
+        waiver,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_inner(
+    db_handle: Arc<Mutex<Connection>>,
+    cfg_handle: Arc<RwLock<ConfigBundle>>,
+    running: Arc<Mutex<HashMap<String, RunningProc>>>,
+    task_id: String,
+    tool_key_override: Option<String>,
+    sink: Arc<dyn EventSink>,
+    waiver: Option<crate::projects::Waiver>,
+    allow_rerun: bool,
 ) -> Result<(), String> {
     let bundle = cfg_handle
         .read()
@@ -310,10 +356,25 @@ pub(crate) async fn dispatch_checked(
     let (task, employee, tool_key, tool, fallback_notice, cloud_cfg_opt) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
         let mut task = db::get_task(&conn, &task_id)?.ok_or_else(|| "任务不存在".to_string())?;
-        if !matches!(task.status.as_str(), "todo" | "failed") {
-            return Err("仅能派发待办或失败任务".into());
+        if allow_rerun {
+            if !matches!(task.status.as_str(), "done" | "failed") {
+                return Err("仅能重跑已完成或失败任务".into());
+            }
+            if task.blocked.is_some() {
+                return Err("任务当前已阻塞，请先解除阻塞再重跑".into());
+            }
+            if task.clarification_question.is_some() {
+                return Err("请先回复澄清问题后再重跑".into());
+            }
+            if db::latest_open_run(&conn, &task_id)?.is_some() {
+                return Err("仍有未结束的执行，请先核对回执".into());
+            }
+        } else {
+            if !matches!(task.status.as_str(), "todo" | "failed") {
+                return Err("仅能派发待办或失败任务".into());
+            }
+            checkpoint::guard_restart(&conn, &task)?;
         }
-        checkpoint::guard_restart(&conn, &task)?;
         crate::projects::guard(&conn, &task, waiver.as_ref())?;
         crate::goal_engine::policy::admission(&conn, &task)?;
         let conservative = crate::projects::effective_mode(&conn, &task)? == "conservative";
@@ -434,6 +495,7 @@ pub(crate) async fn dispatch_checked(
         }
     }
 
+    crate::knowledge::on_demand(&db_handle, &cfg_handle, &task.title).await;
     let query_embedding = if bundle.tools.scheduler.auto_context_limit > 0
         && !db_handle
             .lock()
@@ -446,9 +508,10 @@ pub(crate) async fn dispatch_checked(
         None
     };
     let context_file = context_file_name(&tool);
+    let mut sources = Vec::new();
     let (out_dir, context_path) = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
-        prepare_context_with_options(
+        context::prepare_dispatch_context(
             &workspace_root,
             &conn,
             &task,
@@ -457,6 +520,7 @@ pub(crate) async fn dispatch_checked(
             query_embedding
                 .as_ref()
                 .map(|(m, v)| (m.as_str(), v.as_slice())),
+            &mut sources,
         )?
     };
     let log_path = out_dir.join("run.log");
@@ -512,6 +576,27 @@ pub(crate) async fn dispatch_checked(
             crate::goal_engine::policy::admission(&conn, &current)?;
         }
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if allow_rerun {
+            // 先原地切回 todo（触发器自动清理过期知识库引用与 completed_at 并递增 revision），再派发为 running
+            let now = db::now_string();
+            let changed = tx
+                .execute(
+                    "UPDATE tasks
+                     SET status='todo', progress=0, review_note=NULL, reviewed_at=NULL, retry_count=0, updated_at=?1
+                     WHERE id=?2 AND status IN ('done','failed') AND revision=?3 AND blocked IS NULL AND clarification_question IS NULL",
+                    rusqlite::params![now, task_id, task.revision],
+                )
+                .map_err(|e| format!("重置任务状态失败: {e}"))?;
+            if changed != 1 {
+                return Err("任务已发生变更，请刷新".into());
+            }
+            tx.execute(
+                "INSERT INTO task_events(task_id,action,revision,detail,created_at) VALUES(?1,'rerun',?2,?3,?4)",
+                rusqlite::params![task_id, task.revision + 1, task.status, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        crate::knowledge::replace_task_sources(&tx, &task, &sources)?;
         db::set_task_dispatch(&tx, &task_id, &tool_key, &out_dir.to_string_lossy())?;
         if let Some(w) = &waiver {
             tx.execute("INSERT INTO task_events(task_id,action,revision,detail,created_at) VALUES(?1,'waiver',?2,?3,?4)",rusqlite::params![task_id,w.revision,serde_json::json!({"reason":w.reason,"dependencies":w.dependencies}).to_string(),db::now_string()]).map_err(|e|e.to_string())?;
@@ -1097,7 +1182,11 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     // CLI 已启动后退出码不能证明它没有改文件、发送消息或创建工作单。
     let (status, progress) = if aborted || failure_reason.is_some() {
         ("failed", last_progress)
-    } else if auto_approve {
+    } else if auto_approve
+        && db_handle
+            .lock()
+            .is_ok_and(|c| !crate::knowledge::needs_review(&c, &task_id))
+    {
         ("done", 100)
     } else {
         ("waiting_review", 100)
@@ -1645,5 +1734,281 @@ mod cli_args_tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved.status, "failed");
+    }
+
+    struct NoopSink;
+    impl super::EventSink for NoopSink {
+        fn log(&self, _task_id: &str, _line: &str) {}
+        fn status(&self, _task_id: &str, _status: &str, _progress: i64) {}
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+
+    fn test_config_bundle(root: &std::path::Path) -> crate::config::ConfigBundle {
+        crate::config::ensure_layout(root).unwrap();
+        let mut bundle = crate::config::load_config(root).unwrap();
+        let (executable, args_template) = if cfg!(target_os = "windows") {
+            (
+                "cmd".to_string(),
+                vec![
+                    "/C".to_string(),
+                    "echo ok > \"{output_dir}\\RESULT.md\"".to_string(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "printf 'ok' > \"{output_dir}/RESULT.md\"".to_string(),
+                ],
+            )
+        };
+        bundle.tools.tools.insert(
+            "test_cli".to_string(),
+            crate::config::ToolDef {
+                name: "测试 CLI".to_string(),
+                mode: "cli".to_string(),
+                executable,
+                args_template,
+                context_file: Some("AGENTS.md".to_string()),
+                quota: None,
+                mcp_enabled: false,
+                auto_paste: false,
+                auto_submit: false,
+                auto_paste_delay_ms: None,
+                mcp_short_prompt: false,
+                usage_format: None,
+                usage_aggregate: None,
+                fallback_tools: Vec::new(),
+                timeout_seconds: Some(15),
+            },
+        );
+        bundle
+    }
+
+    #[tokio::test]
+    async fn rerun_reuses_same_task_for_done_and_failed_without_cloning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bundle = test_config_bundle(root);
+        let conn = crate::db::init(&root.join("data").join("rerun.db")).unwrap();
+
+        let mut done_task = crate::db::Task::new(
+            "已完成任务".into(),
+            "原始描述".into(),
+            Some("test_cli".into()),
+            false,
+            vec![],
+        );
+        done_task.status = "done".to_string();
+        done_task.progress = 100;
+        done_task.review_note = Some("旧审核备注".to_string());
+        done_task.retry_count = 2;
+        let rel = "knowledge/rerun.md";
+        std::fs::write(root.join("data").join(rel), "本月收入 120 万").unwrap();
+        let doc = crate::workspace::sync_specific_documents(&conn, root, &[rel.to_string()])
+            .unwrap()
+            .remove(0);
+        done_task.context_doc_ids.push(doc.id.clone());
+        done_task.auto_approve = true;
+        crate::db::insert_task(&conn, &done_task).unwrap();
+        conn.execute(
+            "INSERT INTO kb_task_sources VALUES(?,'obsolete',0,NULL)",
+            [&done_task.id],
+        )
+        .unwrap();
+
+        let mut failed_task = crate::db::Task::new(
+            "已失败任务".into(),
+            "失败描述".into(),
+            Some("test_cli".into()),
+            false,
+            vec![],
+        );
+        failed_task.status = "failed".to_string();
+        failed_task.progress = 40;
+        failed_task.review_note = Some("上轮报错".to_string());
+        crate::db::insert_task(&conn, &failed_task).unwrap();
+        let prior_run =
+            crate::db::insert_run(&conn, &failed_task.id, "test_cli", "cli", "run.log").unwrap();
+        crate::db::finish_run(&conn, prior_run, 1).unwrap();
+        super::checkpoint::mark(&conn, prior_run, "generated").unwrap();
+
+        let db_handle = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let cfg_handle = std::sync::Arc::new(std::sync::RwLock::new(bundle));
+        let running = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let sink: std::sync::Arc<dyn super::EventSink> = std::sync::Arc::new(NoopSink);
+
+        // 普通派发仍拒绝已完成任务，且仍拦截需要核对的失败任务
+        assert!(super::dispatch(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            done_task.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .is_err());
+        assert!(super::dispatch(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            failed_task.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .is_err());
+
+        // 重跑已完成任务：原地重置并进入执行，不复制新任务
+        super::rerun(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            done_task.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .expect("已完成任务应可直接重跑");
+
+        // 重跑失败任务：绕过重启核对门禁并创建新一轮执行
+        super::rerun(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            failed_task.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .expect("失败任务应可直接重跑");
+
+        // 等待后台测试 CLI 结束，避免临时目录提前清理
+        for _ in 0..50 {
+            if running.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let conn = db_handle.lock().unwrap();
+        let total_tasks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_tasks, 2, "重跑不应复制出新任务");
+
+        let saved_done = crate::db::get_task(&conn, &done_task.id).unwrap().unwrap();
+        let sources: String = conn
+            .query_row(
+                "SELECT coalesce(group_concat(doc),'') FROM kb_task_sources WHERE task=?",
+                [&done_task.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sources, doc.id);
+        assert!(crate::knowledge::needs_review(&conn, &done_task.id));
+        assert_eq!(saved_done.retry_count, 0);
+        assert!(saved_done.review_note.is_none());
+        assert!(saved_done.revision >= 2);
+        assert_eq!(
+            crate::db::list_task_runs(&conn, &done_task.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::db::list_task_runs(&conn, &failed_task.id)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let rerun_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_events WHERE action='rerun'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rerun_events, 2);
+    }
+
+    #[tokio::test]
+    async fn rerun_rejects_invalid_states_and_keeps_original_status_on_precheck_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bundle = test_config_bundle(root);
+        let conn = crate::db::init(&root.join("data").join("rerun_guard.db")).unwrap();
+
+        let todo_task = crate::db::Task::new(
+            "待办任务".into(),
+            String::new(),
+            Some("test_cli".into()),
+            false,
+            vec![],
+        );
+        crate::db::insert_task(&conn, &todo_task).unwrap();
+
+        let mut done_no_tool =
+            crate::db::Task::new("无工具已完成".into(), String::new(), None, false, vec![]);
+        done_no_tool.status = "done".to_string();
+        crate::db::insert_task(&conn, &done_no_tool).unwrap();
+
+        let mut blocked_failed = crate::db::Task::new(
+            "阻塞失败".into(),
+            String::new(),
+            Some("test_cli".into()),
+            false,
+            vec![],
+        );
+        blocked_failed.status = "failed".to_string();
+        blocked_failed.blocked = Some("cancelled".to_string());
+        crate::db::insert_task(&conn, &blocked_failed).unwrap();
+
+        let db_handle = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let cfg_handle = std::sync::Arc::new(std::sync::RwLock::new(bundle));
+        let running = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let sink: std::sync::Arc<dyn super::EventSink> = std::sync::Arc::new(NoopSink);
+
+        assert!(super::rerun(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            todo_task.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .is_err());
+
+        assert!(super::rerun(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            blocked_failed.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .is_err());
+
+        assert!(super::rerun(
+            db_handle.clone(),
+            cfg_handle.clone(),
+            running.clone(),
+            done_no_tool.id.clone(),
+            None,
+            sink.clone(),
+        )
+        .await
+        .is_err());
+
+        // 前置校验失败时原状态保持 done，不被误改回 todo
+        let saved = crate::db::get_task(&db_handle.lock().unwrap(), &done_no_tool.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, "done");
     }
 }

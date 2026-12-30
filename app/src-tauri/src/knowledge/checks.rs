@@ -77,12 +77,32 @@ impl Drop for Request {
 }
 #[tauri::command]
 pub async fn kb_refresh_site(state: State<'_, AppState>, site: i64) -> Res<()> {
-    let cfg = state.config.read().map_err(|_| "配置不可用")?.clone();
+    refresh(&state.db, &state.config, site).await
+}
+type Database = std::sync::Arc<Mutex<Connection>>;
+type Config = std::sync::Arc<std::sync::RwLock<crate::config::ConfigBundle>>;
+
+// Choose in-process by topic; the HTTP request is always the exact pre-authorized URL.
+pub async fn on_demand(db: &Database, config: &Config, question: &str) {
+    let sites = {
+        let Ok(c) = db.lock() else { return };
+        let Ok(mut q)=c.prepare("SELECT id FROM kb_sites WHERE enabled AND expires>=? AND instr(?,topic)>0 AND (checked IS NULL OR substr(checked,1,10)<>?) ORDER BY length(topic) DESC,id LIMIT 3") else{return};
+        let today = db::today_date_string();
+        let Ok(rows) = q.query_map(params![today, question, today], |r| r.get::<_, i64>(0)) else {
+            return;
+        };
+        rows.flatten().collect::<Vec<_>>()
+    };
+    for id in sites {
+        let _ = refresh(db, config, id).await;
+    }
+}
+async fn refresh(db: &Database, config: &Config, site: i64) -> Res<()> {
+    let cfg = config.read().map_err(|_| "配置不可用")?.clone();
     if !cfg.tools.web_tools.enabled {
         return Err("联网工具已关闭".into());
     }
-    let (url, rev): (String, i64) = state
-        .db
+    let (url, rev): (String, i64) = db
         .lock()
         .map_err(|_| "数据库不可用")?
         .query_row(
@@ -102,16 +122,10 @@ pub async fn kb_refresh_site(state: State<'_, AppState>, site: i64) -> Res<()> {
     }
     let _guard = Request(url.clone());
     let body = fetch(&url).await;
-    if cfg.workspace_root
-        != state
-            .config
-            .read()
-            .map_err(|_| "配置不可用")?
-            .workspace_root
-    {
+    if cfg.workspace_root != config.read().map_err(|_| "配置不可用")?.workspace_root {
         return Err("工作区已切换".into());
     }
-    let c = state.db.lock().map_err(|_| "数据库不可用")?;
+    let c = db.lock().map_err(|_| "数据库不可用")?;
     if c.execute("UPDATE kb_sites SET revision=revision+(content IS NOT ?1),content=?1,checked=?2 WHERE id=?3 AND url=?4 AND revision=?5 AND enabled AND expires>=?6",params![body.as_ref().ok(),db::now_string(),site,url,rev,db::today_date_string()]).map_err(sql)?!=1{return Err("授权或版本已变化，已丢弃本次结果".into())}
     body.map(|_| ())
 }
@@ -122,12 +136,19 @@ pub(super) fn values(c: &Connection, query: &str, p: impl rusqlite::Params) -> R
     rows.map(|s| serde_json::from_str(&s.map_err(sql)?).map_err(|e| e.to_string()))
         .collect()
 }
-fn inventory(c: &Connection) -> Res<Value> {
+fn inventory(c: &Connection, root: &Path) -> Res<Value> {
     let docs = db::list_documents(c, Some("knowledge"))?;
     let mut rows = Vec::new();
     for d in docs {
         let v = view(c, &d.id)?;
-        let (src,p,authority,folder):(String,Option<String>,bool,Option<String>)=c.query_row("SELECT v.origin,p.name,EXISTS(SELECT 1 FROM kb_authority WHERE version=v.id),s.folder FROM kb_versions v LEFT JOIN projects p ON p.id=v.project LEFT JOIN kb_sources s ON s.doc=v.doc WHERE v.id=?",[v.version],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sql)?;
+        let (mut src,p,authority,folder):(String,Option<String>,bool,Option<String>)=c.query_row("SELECT coalesce(s.path,nullif(v.origin,''),(SELECT '任务 '||task_id FROM archive_receipts a WHERE a.rel_path=d.rel_path LIMIT 1),''),p.name,EXISTS(SELECT 1 FROM kb_authority WHERE version=v.id),s.folder FROM kb_versions v JOIN documents d ON d.id=v.doc LEFT JOIN projects p ON p.id=v.project LEFT JOIN kb_sources s ON s.doc=v.doc WHERE v.id=?",[v.version],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sql)?;
+        if src.is_empty() {
+            if let Ok(raw) = workspace::read_document(root, &d.rel_path) {
+                if let Some((origin, _)) = source_header(&raw) {
+                    src = origin;
+                }
+            }
+        }
         rows.push(json!({"doc":d.id,"title":d.title,"path":d.rel_path,"version":v.version,"project":p,"status":v.status,"fault":v.fault,"source":src,"authority":authority,"folder":folder,"pending":v.lines.iter().filter(|l|l.2!="confirmed").count()}));
     }
     let sites=values(c,"SELECT json_object('id',id,'url',url,'topic',topic,'expires',expires,'published',published,'checked',checked,'ready',content IS NOT NULL) FROM kb_sites WHERE enabled ORDER BY id DESC",[])?;
@@ -136,10 +157,11 @@ fn inventory(c: &Connection) -> Res<Value> {
 }
 fn detail(c: &Connection, id: &str) -> Res<Value> {
     let v = view(c, id)?;
+    let sources=values(c,"SELECT json_object('id',r.id,'path',r.source_path,'folder',r.folder_id,'target',r.target_rel_path) FROM watch_folder_records r JOIN watch_folders f ON f.id=r.folder_id AND f.enabled JOIN kb_versions v ON v.id=? WHERE r.source_path=v.origin OR (v.source_hash<>'' AND v.source_hash=r.content_hash) OR r.target_rel_path=(SELECT rel_path FROM documents WHERE id=v.doc) ORDER BY r.id DESC LIMIT 30",[v.version])?;
     let history=values(c,"SELECT json_object('id',id,'created',created,'source',origin,'hash',source_hash) FROM kb_versions WHERE doc=? ORDER BY id DESC",[id])?;
     let reviews=values(c,"SELECT json_object('id',r.id,'version',r.version,'line',line,'note',note,'decision',decision,'expires',expires,'actor',actor,'created',r.created) FROM kb_reviews r JOIN kb_versions v ON v.id=r.version WHERE v.doc=? ORDER BY r.id DESC LIMIT 100",[id])?;
     Ok(
-        json!({"version":v.version,"status":v.status,"fault":v.fault,"lines":v.lines,"history":history,"reviews":reviews}),
+        json!({"sources":sources,"version":v.version,"status":v.status,"fault":v.fault,"lines":v.lines,"history":history,"reviews":reviews}),
     )
 }
 fn assert_fresh(c: &Connection, root: &Path, id: &str, v: i64) -> Res<()> {
@@ -162,7 +184,7 @@ pub(super) fn verify(c: &Connection, id: &str, limit: usize) -> Res<usize> {
         return Ok(0);
     }
     let mut changed = 0;
-    let mut st=c.prepare("SELECT v.id,v.doc,d.title,v.body FROM kb_authority a JOIN kb_versions v ON a.version=v.id JOIN documents d ON v.doc=d.id WHERE d.project_id IS (SELECT project_id FROM documents WHERE id=?1) AND d.id<>?1 AND v.id=(SELECT max(id) FROM kb_versions WHERE doc=d.id)").map_err(sql)?;
+    let mut st=c.prepare("SELECT v.id,v.doc,d.title FROM kb_authority a JOIN kb_versions v ON a.version=v.id JOIN documents d ON v.doc=d.id WHERE d.project_id IS (SELECT project_id FROM documents WHERE id=?1) AND d.id<>?1 AND v.id=(SELECT max(id) FROM kb_versions WHERE doc=d.id)").map_err(sql)?;
     let mut sources = Vec::new();
     for row in st
         .query_map([id], |r| {
@@ -197,17 +219,14 @@ pub(super) fn verify(c: &Connection, id: &str, limit: usize) -> Res<usize> {
             continue;
         }
         let mut evidence = None;
+        let mut source_line = 0;
         let mut site = None;
         let mut rev = None;
         let mut expires = "";
         let mut note = String::new();
         for (key, title, src) in &sources {
             if let Some((n, _, _)) = src.lines.iter().find(|l| l.1.trim() == quote) {
-                c.execute(
-                    "INSERT OR IGNORE INTO kb_links VALUES(?,?,?,?)",
-                    params![v.version, line, key, n],
-                )
-                .map_err(sql)?;
+                source_line = *n;
                 evidence = Some(*key);
                 note = format!("独立核对《{title}》版本 {key} 第 {n} 行");
                 break;
@@ -242,6 +261,13 @@ pub(super) fn verify(c: &Connection, id: &str, limit: usize) -> Res<usize> {
         .map_err(sql)?
             == 1
         {
+            if let Some(parent) = evidence {
+                c.execute(
+                    "INSERT OR IGNORE INTO kb_links VALUES(?,?,?,?)",
+                    params![v.version, line, parent, source_line],
+                )
+                .map_err(sql)?;
+            }
             c.execute("INSERT INTO kb_reviews(version,line,decision,note,expires,actor,evidence,resource,resource_revision,created) VALUES(?,?,'auto',?,?,'本地证据核对',?,?,?,?)",params![v.version,line,note,expires,evidence,site,rev,db::now_string()]).map_err(sql)?;
             changed += 1;
         }
@@ -264,8 +290,24 @@ pub async fn knowledge_action(
         .workspace_root
         .clone();
     let db = state.db.clone();
+    let config = state.config.clone();
     let out = tokio::task::spawn_blocking(move || {
+        let cfg = config.read().map_err(|_| "配置不可用")?;
+        if cfg.workspace_root != root {
+            return Err("工作区已变化".into());
+        }
         let c = db.lock().map_err(|_| "数据库不可用")?;
+        if action == "list" {
+            // Don't hold the shared app connection while scanning the full inventory.
+            if let Some(path) = c.path().filter(|p| !p.is_empty()).map(str::to_owned) {
+                drop(c);
+                let reader =
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(sql)?;
+                let tx = reader.unchecked_transaction().map_err(sql)?;
+                return inventory(&tx, &root);
+            }
+        }
         run(&c, &root, &action, &input)
     })
     .await
@@ -283,11 +325,74 @@ pub(crate) fn run(c: &Connection, root: &Path, action: &str, a: &Value) -> Res<V
     let note = field("note");
     let expires = field("expires");
     match action {
-        "list" => return inventory(c),
-        "detail" => return detail(c, id),
+        "list" => return inventory(c, root),
+        "detail" => {
+            if let Some(d) = db::get_document_by_id(c, id)? {
+                if let Ok(raw) = workspace::read_document(root, &d.rel_path) {
+                    describe_source(c, &d.rel_path, &raw)?;
+                }
+            }
+            return detail(c, id);
+        }
         "history" => {
             let body:String=c.query_row("SELECT v.body FROM kb_versions v JOIN documents d ON d.id=v.doc WHERE v.doc=? AND v.id=? AND v.project IS d.project_id",params![id,v],|r|r.get(0)).map_err(|_|"版本不存在或已无权查看")?;
             return Ok(json!(body));
+        }
+        "bind" => {
+            let Some(d) = db::get_document_by_id(c, id)? else {
+                return Err("文档已移除".into());
+            };
+            if current(c, id)? != v {
+                return Err("版本已变化".into());
+            }
+            let (folder,path,target,hash):(String,String,Option<String>,String)=c.query_row("SELECT folder_id,source_path,target_rel_path,content_hash FROM watch_folder_records w JOIN kb_versions v ON v.id=? WHERE w.id=? AND (w.source_path=v.origin OR (w.content_hash<>'' AND w.content_hash=v.source_hash) OR w.target_rel_path=?)",params![v,a["record"].as_i64(),d.rel_path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|"来源有变化，请重新核对")?;
+            let f = db::get_watch_folder(c, &folder)?.ok_or("监控目录不存在")?;
+            let source = Path::new(&path);
+            if !f.enabled
+                || !source.is_file()
+                || !source
+                    .canonicalize()
+                    .map_err(|_| "原件不可读")?
+                    .starts_with(
+                        Path::new(&f.path)
+                            .canonicalize()
+                            .map_err(|_| "目录不可读")?,
+                    )
+            {
+                return Err("不在已授权的监控目录内".into());
+            }
+            let manual = target.as_deref() != Some(&d.rel_path);
+            let raw = workspace::read_document(root, &d.rel_path)?;
+            if !c
+                .query_row(
+                    "SELECT body=? FROM kb_versions WHERE id=?",
+                    params![workspace::parse_markdown(&raw, "").body, v],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sql)?
+            {
+                return Err("请先同步磁盘文件".into());
+            }
+            let actual = crate::watch_folders::sha256_file(source)?;
+            if manual && actual != hash {
+                return Err("原件已改变，请先扫描同步".into());
+            }
+            let tx = c.unchecked_transaction().map_err(sql)?;
+            bind_import(c, root, &d.rel_path, &folder, &path)?;
+            c.execute(
+                "UPDATE kb_sources SET manual=?,fault=? WHERE doc=?",
+                params![
+                    manual,
+                    if actual != hash {
+                        "原件已变化，请立即扫描"
+                    } else {
+                        ""
+                    },
+                    id
+                ],
+            )
+            .map_err(sql)?;
+            tx.commit().map_err(sql)?;
         }
         "site" => {
             let u = website(field("url"))?;

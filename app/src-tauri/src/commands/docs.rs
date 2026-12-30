@@ -772,6 +772,8 @@ pub async fn ocr_workspace_doc(
     app: AppHandle,
     state: State<'_, AppState>,
     rel_path: String,
+    first_page: Option<usize>,
+    last_page: Option<usize>,
 ) -> Result<Document, String> {
     let root = task_root(&state)?;
     let (raw_md, title) = {
@@ -818,10 +820,16 @@ pub async fn ocr_workspace_doc(
         }
     } else if kind == "pdf" {
         let abs_clone = abs.clone();
-        let local = tokio::task::spawn_blocking(move || import::ocr::ocr_pdf_local(&abs_clone))
-            .await
-            .ok()
-            .flatten();
+        let start = first_page.unwrap_or(1);
+        let end = last_page.unwrap_or(start.saturating_add(31));
+        if start == 0 || end < start || end - start >= 32 {
+            return Err("请一次选择 1 至 32 页".into());
+        }
+        let local =
+            tokio::task::spawn_blocking(move || import::ocr::ocr_range(&abs_clone, start, end))
+                .await
+                .ok()
+                .flatten();
         local.ok_or_else(|| {
             "未检测到本地 pdftoppm / tesseract，无法直接对 PDF 离线 OCR；可将关键页截图后粘贴到文档再用云端视觉识字".to_string()
         })?
@@ -829,11 +837,23 @@ pub async fn ocr_workspace_doc(
         return Err(format!("暂不支持对 .{ext} 类型资源执行 OCR"));
     };
 
-    let updated_md = upsert_ocr_section(&raw_md, &ocr_text);
+    let updated_md = if kind == "pdf" {
+        format!(
+            "{}\n\n## 本地补读（待核实）\n\n{}\n",
+            raw_md.trim_end(),
+            ocr_text
+        )
+    } else {
+        upsert_ocr_section(&raw_md, &ocr_text)
+    };
     let db = state.db.clone();
     let root_save = root.clone();
     let doc = tokio::task::spawn_blocking(move || {
-        if let Ok(previous) = workspace::read_document(&root_save, &rel_path) {
+        let previous = workspace::read_document(&root_save, &rel_path)?;
+        if previous != raw_md {
+            return Err("原文已变化，请重试".into());
+        }
+        {
             if previous != updated_md {
                 let conn = db.lock().map_err(|_| "数据库不可用".to_string())?;
                 if let Some(existing) = db::get_document_by_rel(&conn, &rel_path)? {
@@ -1022,7 +1042,14 @@ pub async fn ask_knowledge_base(
         .map_err(|_| "读取配置失败".to_string())?
         .workspace_root
         .clone();
+    if doc_ids
+        .as_ref()
+        .is_some_and(|ids| ids.iter().all(|id| id.trim().is_empty()))
+    {
+        return Err("当前筛选范围没有文档".into());
+    }
     let cfg = crate::cloud_llm::load_config(&root);
+    crate::knowledge::on_demand(&state.db, &state.config, &q).await;
     let top_k = limit.unwrap_or(6).clamp(1, 12);
 
     let query_vec = if cfg.is_embedding_ready() {
@@ -1061,7 +1088,9 @@ pub async fn ask_knowledge_base(
         let conn = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
         let hits = db::hybrid_search_documents(
             &conn,
-            &q,
+            q.trim_end_matches(['?', '？', '。'])
+                .trim_end_matches("是多少")
+                .trim_end_matches("是什么"),
             query_vec.as_deref(),
             &cfg.embedding_model,
             effective_type,
@@ -1114,6 +1143,16 @@ pub async fn ask_knowledge_base(
         }
         let v = crate::knowledge::view(&conn, &doc.id)?;
         let terms = q.to_lowercase();
+        let query = terms
+            .trim_end_matches(['?', '？', '。'])
+            .trim_end_matches("是多少")
+            .trim_end_matches("是什么")
+            .trim_end_matches("如何");
+        let terms = if query.is_empty() {
+            terms.as_str()
+        } else {
+            query
+        };
         let Some((line, matched, _)) = v
             .lines
             .iter()

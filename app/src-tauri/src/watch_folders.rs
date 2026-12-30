@@ -140,8 +140,18 @@ pub fn resolve_doc_type(configured: &str, source_path: &Path) -> &'static str {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("读取文件计算哈希失败: {e}"))?;
-    let digest = Sha256::digest(&bytes);
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("读取文件计算哈希失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
@@ -277,6 +287,7 @@ pub fn process_file_for_folder(
             return Ok(ProcessOutcome::Unchanged);
         }
 
+        conn.execute("UPDATE kb_sources SET fault='关联原件已更新，请核对补录' WHERE folder=? AND path=? AND manual=1",rusqlite::params![folder.id,source_str]).map_err(|e|e.to_string())?;
         // 同路径内容发生实质更新：覆写原目标文档并保留一份 document_versions 历史快照
         if let Some(ref old_rel) = rec.target_rel_path {
             if matches!(rec.status.as_str(), "imported" | "updated" | "failed") {
@@ -423,6 +434,9 @@ fn collect_watch_files(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<
     for path in items {
         if out.len() >= MAX_SCAN_FILES {
             return;
+        }
+        if path.is_symlink() {
+            continue;
         }
         if path.is_dir() {
             if !recursive {
@@ -938,5 +952,23 @@ mod tests {
 
         let hits = db::search_documents(&conn, "历史版本", Some("knowledge")).unwrap();
         assert_eq!(hits.len(), 1, "更新后的正文应同步进入 FTS5 全文索引");
+
+        // Changes to user-maintained documents must never be overwritten by the watcher.
+        let path = &knowledge[0].rel_path;
+        let edited = "人工补录，保留批注";
+        workspace::save_document(&root, path, edited).unwrap();
+        fs::write(&spec_file, "来自上游的又一次改版").unwrap();
+        let scan4 = scan_watch_folder(&conn, &root, &folder.id).unwrap();
+        assert_eq!(scan4.failed, 1);
+        assert_eq!(workspace::read_document(&root, path).unwrap(), edited);
+        assert!(crate::knowledge::view(&conn, &knowledge[0].id)
+            .unwrap()
+            .fault
+            .contains("人工修订"));
+        fs::remove_file(&meeting_file).unwrap();
+        assert!(crate::knowledge::view(&conn, &meetings[0].id)
+            .unwrap()
+            .fault
+            .contains("失联"));
     }
 }

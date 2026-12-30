@@ -1,3 +1,4 @@
+import ConditionalDelivery from "../tasks/ConditionalDelivery";
 import { useState } from "react";
 import { ChevronDown, PackageOpen } from "lucide-react";
 import { inputClass, SecondaryButton } from "../../components/ui";
@@ -20,17 +21,18 @@ export default function Deliveries({ projects, employees, overview, open, initia
   const [q, setQ] = useState("");
   const [checked, setChecked] = useState(new Set<string>());
   const [batch, setBatch] = useState<WorkItem[]>([]);
-  const chosen = overview.items.filter(t => checked.has(t.id) && t.status === "done");
+  const chosen = overview.items.filter(t => checked.has(t.id) && t.status === "done" && !t.conditional);
   const [limit, setLimit] = useState(40);
-  const items = overview.items.filter(t => t.status === "done" && (!project || t.projectId === project) && (!day || localDay(t.completedAt) === day)
+  const items = overview.items.filter(t => (t.status === "done" || (t.conditional && t.status==="waiting_review")) && (!project || t.projectId === project) && (!day || localDay(t.completedAt) === day)
     && (!person || t.employeeId === person) && t.title.toLowerCase().includes(q.trim().toLowerCase()))
     .sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""));
+  const ordinary = items.filter(t=>!t.conditional).slice(0,80);
   return <div className="flex h-full flex-col">
     <header className="space-y-4 border-b border-slate-200 bg-white/85 px-6 py-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-xl font-semibold">交付中心 <span className="ml-2 text-sm font-normal text-slate-500">{items.length} 项已完成任务</span></h1>
+        <h1 className="text-xl font-semibold">交付中心 <span className="ml-2 text-sm font-normal text-slate-500">{items.length} 项交付记录</span></h1>
         <div className="flex items-center gap-2">
-          <SecondaryButton onClick={() => setChecked(new Set(items.slice(0, 80).map(t => t.id)))}>选中前 {Math.min(items.length, 80)} 项</SecondaryButton>
+          <SecondaryButton onClick={() => setChecked(new Set(ordinary.map(t => t.id)))}>选中普通交付前 {ordinary.length} 项</SecondaryButton>
           <SecondaryButton onClick={() => setChecked(new Set())}>清空</SecondaryButton>
           <SecondaryButton disabled={!chosen.length} onClick={() => setBatch(chosen)}>汇总并导出 ({chosen.length}/80)</SecondaryButton>
         </div>
@@ -47,15 +49,16 @@ export default function Deliveries({ projects, employees, overview, open, initia
     <div className="min-h-0 flex-1 space-y-3 overflow-auto p-6">
       {!items.length && <p className="py-10 text-center text-sm text-slate-500">没有符合条件的交付记录</p>}
       {items.slice(0, limit).map(t => <section key={t.id} className="ws-glass-card flex items-center gap-3 rounded-xl border p-4">
-        <input aria-label={t.title} type="checkbox" checked={checked.has(t.id)} disabled={chosen.length >= 80 && !checked.has(t.id)}
+        <input aria-label={t.title} type="checkbox" checked={checked.has(t.id)} disabled={!!t.conditional||(chosen.length >= 80 && !checked.has(t.id))}
           onChange={e => { const next = new Set(checked); if (e.target.checked) next.add(t.id); else next.delete(t.id); setChecked(next); }} />
-        <button onClick={() => setBatch([t])} className="flex min-w-0 flex-1 items-center gap-3 text-left">
+        <button onClick={() => t.conditional ? open("tasks", t.id) : setBatch([t])} className="flex min-w-0 flex-1 items-center gap-3 text-left">
           <PackageOpen size={18} className="text-emerald-600" />
           <span className="min-w-0 flex-1">
             <b className="block truncate text-sm font-medium">{t.title}</b>
             <span className="mt-1 block truncate text-xs text-slate-500">{[projects.find(p => p.id === t.projectId)?.name ?? "未归属", employees.find(e => e.id === t.employeeId)?.name, t.completedAt ?? "完成时间未知"].filter(Boolean).join(" · ")}</span>
           </span><ChevronDown size={16} />
         </button>
+        {!!t.conditional && <ConditionalDelivery id={t.id} waiting={t.status==="waiting_review"} onChanged={()=>setBatch([])}/>}
         <SecondaryButton onClick={() => open("tasks", t.id)}>任务详情</SecondaryButton>
       </section>)}
       {batch.length > 0 && <DeliveryFiles tasks={batch} close={() => setBatch([])} show={id => open("tasks", id)} />}

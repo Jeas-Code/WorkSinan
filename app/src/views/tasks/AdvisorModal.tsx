@@ -476,6 +476,7 @@ export function AdvisorModal({
                           )}
                           <p className="text-[10px] text-slate-400">
                             更新于 {item.updatedAt} · 置信度 {Math.round(item.confidence * 100)}% · 已自动召回 {item.hitCount} 次
+                            {item.lastHitAt ? ` · 最近命中 ${item.lastHitAt}` : ""}
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
@@ -567,7 +568,13 @@ export function AdvisorModal({
                             ? "规则体检"
                             : run.kind === "ai_reflect"
                               ? "AI 深度复盘"
-                              : "MCP 写入"}
+                              : run.kind === "cloud_reflect"
+                                ? "云端深度复盘"
+                                : run.kind === "memory_consolidate"
+                                  ? "记忆整理"
+                                  : run.kind === "embedding_sync"
+                                    ? "向量同步"
+                                    : "MCP 写入"}
                         </span>
                         <span className="truncate text-slate-700">{run.summary}</span>
                       </div>

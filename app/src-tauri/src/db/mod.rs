@@ -45,14 +45,15 @@ pub use employees::{
 };
 pub use evolution::{
     bump_memory_hits, confirm_memory_item, consolidate_memories, cosine_similarity,
-    delete_custom_playbook, delete_memory_item, embedding_index_status, get_custom_playbook,
-    get_doc_embedding_hash, get_insight, get_memory_item, hybrid_search_documents,
-    hybrid_search_documents_with_options, insert_custom_playbook, insert_memory_item,
-    latest_reflection_cursor, list_custom_playbooks, list_insights, list_memory_items,
-    list_recent_dismissed_feedback, list_reflection_runs, recall_relevant_memories,
-    record_custom_playbook_pass, record_custom_playbook_run, record_reflection_run,
-    replace_doc_embedding_chunks, resolve_insight, update_custom_playbook, update_memory_item,
-    upsert_doc_embedding, upsert_insight_with_cooldown, upsert_memory_item, CustomPlaybook,
+    delete_custom_playbook, delete_memory_embedding, delete_memory_item, embedding_index_status,
+    get_custom_playbook, get_doc_embedding_hash, get_insight, get_memory_embedding_hash,
+    get_memory_item, hybrid_search_documents, hybrid_search_documents_with_options,
+    insert_custom_playbook, insert_memory_item, latest_reflection_cursor, list_custom_playbooks,
+    list_insights, list_memory_items, list_recent_dismissed_feedback, list_reflection_runs,
+    recall_relevant_memories, recall_relevant_memories_with_embedding, record_custom_playbook_pass,
+    record_custom_playbook_run, record_reflection_run, replace_doc_embedding_chunks,
+    resolve_insight, update_custom_playbook, update_memory_item, upsert_doc_embedding,
+    upsert_insight_with_cooldown, upsert_memory_embedding, upsert_memory_item, CustomPlaybook,
     CustomPlaybookStep, DocChunkRecord, EmbeddingIndexStatus, InsightEvidence,
     MemoryConsolidateResult, MemoryItem, PlaybookInputVar, ProactiveInsight, ReflectionRun,
 };

@@ -419,6 +419,63 @@ pub fn build_chat_context_md_for_hop(
             }
         }
     }
+    if !is_handoff && !scoped {
+        let mut mem_terms: Vec<String> = Vec::new();
+        if !group.name.trim().is_empty() {
+            mem_terms.push(group.name.trim().to_string());
+        }
+        if !employee.role.trim().is_empty() {
+            mem_terms.push(employee.role.trim().to_string());
+        }
+        for tok in user_message
+            .content
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | '.'
+                            | '!'
+                            | '?'
+                            | ';'
+                            | ':'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '，'
+                            | '。'
+                            | '！'
+                            | '？'
+                            | '；'
+                            | '：'
+                            | '、'
+                            | '（'
+                            | '）'
+                    )
+            })
+            .map(str::trim)
+            .filter(|t| t.chars().count() >= 2)
+            .take(6)
+        {
+            mem_terms.push(tok.to_string());
+        }
+        let recalled = db::recall_relevant_memories_with_embedding(
+            conn,
+            effective_work_dir,
+            &mem_terms,
+            query_embedding,
+            3,
+        );
+        if !recalled.is_empty() {
+            let hit_ids: Vec<String> = recalled.iter().map(|m| m.id.clone()).collect();
+            db::bump_memory_hits(conn, &hit_ids);
+            out.push_str("\n## 历史沉淀经验与避坑约束（司南自动召回）\n\n");
+            for item in recalled {
+                out.push_str(&format!("- [{}] {}\n", item.category, item.content.trim()));
+            }
+            out.push('\n');
+        }
+    }
 
     let permitted_tools: Vec<String> =
         mcp::openai_tool_definitions(&employee.permission_level, &employee.allowed_mcp_tools)
@@ -6147,5 +6204,67 @@ mod tests {
         assert!(!hop1.contains("## 项目长期记忆（MEMORY.md）"));
         assert!(!hop1.contains("## 个人工作画像与偏好"));
         assert!(!hop1.contains("## 相关知识库 / 会议文档"));
+    }
+
+    #[test]
+    fn build_chat_context_recalls_semantic_memories_and_bumps_hits() {
+        let (dir, conn, emps) = seeded_employees();
+        let emp = &emps[0];
+        let group = db::seed_default_chat_group(&conn).unwrap().unwrap();
+        let (mem, _) = db::upsert_memory_item(
+            &conn,
+            "rule",
+            "",
+            "发布前检查",
+            "发布前必须先跑 cargo clippy --all-targets -- -D warnings 防止 CI 失败",
+            vec![],
+            0.95,
+            "active",
+        )
+        .unwrap();
+        let now = db::now_string();
+        let user_msg = ChatMessage {
+            topic_id: None,
+            id: "msg-mem-1".to_string(),
+            group_id: group.id.clone(),
+            sender_type: "user".to_string(),
+            sender_id: "user".to_string(),
+            content: "帮我核对一下发布前 clippy 检查清单".to_string(),
+            mentions: vec![emp.id.clone()],
+            reply_to_id: None,
+            linked_task_ids: vec![],
+            tool_calls_log: vec![],
+            attachments: vec![],
+            status: "done".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let map: HashMap<String, DigitalEmployee> =
+            emps.iter().map(|e| (e.id.clone(), e.clone())).collect();
+        let endpoint = format!("http://{}:{}/mcp", "127.0.0.1", 18765);
+
+        let ctx = build_chat_context_md_for_hop(
+            &conn,
+            dir.path(),
+            &endpoint,
+            &group,
+            emp,
+            &user_msg,
+            std::slice::from_ref(&user_msg),
+            &map,
+            None,
+            3,
+            None,
+            0,
+        );
+        assert!(ctx.contains("## 历史沉淀经验与避坑约束（司南自动召回）"));
+        assert!(ctx.contains("cargo clippy --all-targets -- -D warnings"));
+        let updated = db::list_memory_items(&conn, None, Some("active"), 10)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == mem.id)
+            .unwrap();
+        assert_eq!(updated.hit_count, 1);
+        assert!(updated.last_hit_at.is_some());
     }
 }

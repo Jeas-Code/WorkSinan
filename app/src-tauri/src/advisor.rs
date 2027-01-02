@@ -100,9 +100,27 @@ pub fn run_rule_probes(
     let since_5d = (Local::now() - Duration::days(5))
         .format("%Y-%m-%d %H:%M:%S")
         .to_string();
+    let since_3d = (Local::now() - Duration::days(3))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let since_2d = (Local::now() - Duration::days(2))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let since_30d = (Local::now() - Duration::days(30))
         .format("%Y-%m-%d %H:%M:%S")
         .to_string();
+
+    let dismissed_patterns: std::collections::HashSet<String> =
+        db::list_recent_dismissed_feedback(conn, 30)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(title, _)| normalize_title_pattern(&title))
+            .filter(|p| p.chars().count() >= 4)
+            .collect();
+    let is_dismissed_title = |title: &str| {
+        let pat = normalize_title_pattern(title);
+        pat.chars().count() >= 4 && dismissed_patterns.contains(&pat)
+    };
 
     let mut created = 0usize;
 
@@ -174,7 +192,9 @@ pub fn run_rule_probes(
                 created_at: now.clone(),
                 resolved_at: None,
             };
-            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
                 created += 1;
                 missing_todo_added += 1;
             }
@@ -217,7 +237,9 @@ pub fn run_rule_probes(
                 created_at: now.clone(),
                 resolved_at: None,
             };
-            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
                 created += 1;
                 opt_added += 1;
             }
@@ -244,7 +266,9 @@ pub fn run_rule_probes(
                 created_at: now.clone(),
                 resolved_at: None,
             };
-            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
                 created += 1;
                 opt_added += 1;
             }
@@ -309,7 +333,9 @@ pub fn run_rule_probes(
             created_at: now.clone(),
             resolved_at: None,
         };
-        if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+        if !is_dismissed_title(&insight.title)
+            && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+        {
             created += 1;
             break;
         }
@@ -363,7 +389,9 @@ pub fn run_rule_probes(
                 created_at: now.clone(),
                 resolved_at: None,
             };
-            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
                 created += 1;
             }
         }
@@ -461,8 +489,86 @@ pub fn run_rule_probes(
                 created_at: now.clone(),
                 resolved_at: None,
             };
-            if db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)? {
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
                 created += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 探针 6：停滞待审核 / 待澄清任务提醒
+    let mut stalled_review_added = 0usize;
+    for task in &recent_tasks {
+        if stalled_review_added >= 2 {
+            break;
+        }
+        if task.status != "waiting_review" {
+            continue;
+        }
+        let has_clarification = task
+            .clarification_question
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_clarification && task.updated_at <= since_2d {
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "work_rhythm".to_string(),
+                severity: "high".to_string(),
+                title: format!("澄清问题已等待超 2 天：{}", short_clip(&task.title, 26)),
+                rationale: format!(
+                    "任务自 {} 起等待你回复澄清问题（{}），回复后将自动唤醒执行。",
+                    &task.updated_at[..task.updated_at.len().min(10)],
+                    short_clip(task.clarification_question.as_deref().unwrap_or(""), 60)
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "task".to_string(),
+                    label: task.title.clone(),
+                    target_id: task.id.clone(),
+                }],
+                action_type: "none".to_string(),
+                action_payload: json!({ "taskId": task.id }),
+                fingerprint: format!("stalled_clarification:{}", task.id),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
+                created += 1;
+                stalled_review_added += 1;
+            }
+        } else if !has_clarification && task.updated_at <= since_3d {
+            let insight = ProactiveInsight {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "work_rhythm".to_string(),
+                severity: "warn".to_string(),
+                title: format!("待审核任务已积压超 3 天：{}", short_clip(&task.title, 26)),
+                rationale: format!(
+                    "任务自 {} 起停留在待审核状态，建议尽快验收放行（或打回返工），避免阻塞后续依赖任务。",
+                    &task.updated_at[..task.updated_at.len().min(10)]
+                ),
+                evidence: vec![InsightEvidence {
+                    kind: "task".to_string(),
+                    label: task.title.clone(),
+                    target_id: task.id.clone(),
+                }],
+                action_type: "none".to_string(),
+                action_payload: json!({ "taskId": task.id }),
+                fingerprint: format!("stalled_review:{}", task.id),
+                status: "new".to_string(),
+                user_feedback: None,
+                created_at: now.clone(),
+                resolved_at: None,
+            };
+            if !is_dismissed_title(&insight.title)
+                && db::upsert_insight_with_cooldown(conn, &insight, INSIGHT_COOLDOWN_DAYS)?
+            {
+                created += 1;
+                stalled_review_added += 1;
             }
         }
     }
@@ -1506,7 +1612,12 @@ pub async fn distill_meeting_document(
         );
         if let Ok(Ok(chat)) = tokio::time::timeout(
             std::time::Duration::from_secs(45),
-            crate::cloud_llm::chat_json(&cfg, system_prompt, &user_prompt),
+            crate::cloud_llm::chat_json_with_tier(
+                &cfg,
+                crate::cloud_llm::ModelTier::Fast,
+                system_prompt,
+                &user_prompt,
+            ),
         )
         .await
         {
@@ -1943,7 +2054,16 @@ pub async fn run_cloud_reflection(
 }
 说明：若发现用户经常重复执行多步骤同类工作，可输出 actionType="create_playbook"，并在 actionPayload 中提供 {"name", "description", "steps": [{"title", "role", "promptTemplate", "autoApprove"}], "tags": []}。"#;
 
-    let chat = crate::cloud_llm::chat_json(cfg, system_prompt, &user_prompt).await?;
+    let reasoning_model = cfg
+        .model_for_tier(crate::cloud_llm::ModelTier::Reasoning)
+        .to_string();
+    let chat = crate::cloud_llm::chat_json_with_tier(
+        cfg,
+        crate::cloud_llm::ModelTier::Reasoning,
+        system_prompt,
+        &user_prompt,
+    )
+    .await?;
     let insights: Vec<IncomingInsight> = chat
         .value
         .get("insights")
@@ -1963,7 +2083,7 @@ pub async fn run_cloud_reflection(
         let res = submit_advisor_payload(&conn, insights, memories)?;
         let summary = format!(
             "云端模型（{}）复盘完成（{cursor} 至今）：新增 {} 条建议、{} 条待确认记忆，消耗 {} tokens",
-            cfg.model, res.0, res.1, chat.total_tokens
+            reasoning_model, res.0, res.1, chat.total_tokens
         );
         let _ = db::record_reflection_run(
             &conn,
@@ -1982,10 +2102,10 @@ pub async fn run_cloud_reflection(
         insights_created: ins_cnt,
         memories_created: mem_cnt,
         total_tokens: chat.total_tokens,
-        model: cfg.model.clone(),
+        model: reasoning_model.clone(),
         summary: format!(
             "云端复盘完成（{}）：新增 {ins_cnt} 条优化建议、{mem_cnt} 条待确认记忆",
-            cfg.model
+            reasoning_model
         ),
     })
 }
@@ -2154,6 +2274,9 @@ pub async fn sync_doc_embeddings(
         }
     }
 
+    // 顺带增量同步 active 记忆条目向量（失败不影响文档向量同步主流程）
+    let _ = sync_memory_embeddings(db_handle.clone(), cfg).await;
+
     let status = {
         let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
         db::embedding_index_status(&conn, &model)?
@@ -2165,6 +2288,44 @@ pub async fn sync_doc_embeddings(
         total_docs,
         model,
     })
+}
+
+/// 增量同步 active 记忆条目的语义向量，供任务上下文混合记忆召回使用
+pub async fn sync_memory_embeddings(
+    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
+    cfg: &crate::cloud_llm::CloudLlmConfig,
+) -> Result<usize, String> {
+    if !cfg.is_embedding_ready() {
+        return Ok(0);
+    }
+    let model = cfg.embedding_model.trim().to_string();
+    let memories = {
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        db::list_memory_items(&conn, None, Some("active"), 200)?
+    };
+    let mut pending: Vec<(String, String, String)> = Vec::new();
+    for mem in memories {
+        let embed_text = format!("{} {} {}", mem.category, mem.scope_key, mem.content);
+        let hash = content_hash_hex(&embed_text);
+        let existing = {
+            let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+            db::get_memory_embedding_hash(&conn, &mem.id, &model)?
+        };
+        if existing.as_deref() != Some(hash.as_str()) {
+            pending.push((mem.id, hash, short_clip(&embed_text, 1000)));
+        }
+    }
+    let mut synced = 0usize;
+    for batch in pending.chunks(8) {
+        let inputs: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
+        let vectors = crate::cloud_llm::embed_texts(cfg, &inputs).await?;
+        let conn = db_handle.lock().map_err(|_| "数据库不可用".to_string())?;
+        for ((mem_id, hash, _), vec) in batch.iter().zip(vectors) {
+            db::upsert_memory_embedding(&conn, mem_id, &model, hash, &vec)?;
+            synced += 1;
+        }
+    }
+    Ok(synced)
 }
 
 /// 尝试为单条查询文本生成云端语义向量；未配置 Embedding 或网络超时/异常时静默返回 `None`，
@@ -2256,6 +2417,154 @@ pub fn run_scheduled_maintenance(
     }
 
     Ok(outcome)
+}
+
+/// 检查是否满足自动云端深度复盘条件：距上次复盘 >= interval_hours 且期间变更任务 >= min_updated_tasks
+fn should_auto_cloud_reflect(
+    conn: &Connection,
+    interval_hours: i64,
+    min_updated_tasks: i64,
+) -> bool {
+    let last = db::latest_reflection_cursor(conn, "cloud_reflect")
+        .ok()
+        .flatten();
+    if !cursor_is_due(last.as_deref(), interval_hours) {
+        return false;
+    }
+    let since = last.unwrap_or_else(|| {
+        (Local::now() - Duration::days(7))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    });
+    let changed_tasks: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM tasks WHERE updated_at >= ?1",
+            params![since],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    changed_tasks >= min_updated_tasks
+}
+
+struct InFlightGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_acquire_in_flight(flag: &'static std::sync::atomic::AtomicBool) -> Option<InFlightGuard> {
+    flag.compare_exchange(
+        false,
+        true,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    )
+    .ok()
+    .map(|_| InFlightGuard(flag))
+}
+
+static AUTO_REFLECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static AUTO_EMBED_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 低频自动云端深度复盘：已配置云端模型、距上次 >= 24h 且期间至少 5 个任务有更新时自动执行
+pub async fn maybe_run_auto_cloud_reflection(
+    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
+    workspace_root: &Path,
+) -> Option<CloudReflectionResult> {
+    let _guard = try_acquire_in_flight(&AUTO_REFLECT_IN_FLIGHT)?;
+    let cfg = crate::cloud_llm::load_config(workspace_root);
+    if !cfg.is_chat_ready() {
+        return None;
+    }
+    let due = {
+        let Ok(conn) = db_handle.lock() else {
+            return None;
+        };
+        should_auto_cloud_reflect(&conn, 24, 5)
+    };
+    if !due {
+        return None;
+    }
+    run_cloud_reflection(db_handle, workspace_root, &cfg)
+        .await
+        .ok()
+}
+
+/// 检查是否需要后台自动增量同步文档与记忆语义向量：
+/// 1) 存在未索引文档时，距上次同步 >= unindexed_interval_hours 即触发；
+/// 2) 全部已索引但存在文档或活跃记忆时，距上次同步 >= refresh_interval_hours 触发定期增量刷新（捕获内容变更与新记忆）。
+fn should_auto_sync_embeddings(
+    conn: &Connection,
+    model: &str,
+    unindexed_interval_hours: i64,
+    refresh_interval_hours: i64,
+) -> bool {
+    let last = db::latest_reflection_cursor(conn, "embedding_sync")
+        .ok()
+        .flatten();
+    let status = db::embedding_index_status(conn, model).ok();
+    let total_docs = status.as_ref().map_or(0, |s| s.total_docs);
+    let indexed_docs = status.as_ref().map_or(0, |s| s.indexed_docs);
+    if total_docs > 0 && indexed_docs < total_docs {
+        return cursor_is_due(last.as_deref(), unindexed_interval_hours);
+    }
+    let active_memories: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM memory_items WHERE status = 'active'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if total_docs == 0 && active_memories == 0 {
+        return false;
+    }
+    cursor_is_due(last.as_deref(), refresh_interval_hours)
+}
+
+/// 后台自动增量语义向量同步：已配置向量模型且满足冷却条件时静默执行，并写入游标防重复调用
+pub async fn maybe_run_auto_embedding_sync(
+    db_handle: std::sync::Arc<std::sync::Mutex<Connection>>,
+    workspace_root: &Path,
+) -> Option<EmbeddingSyncResult> {
+    let _guard = try_acquire_in_flight(&AUTO_EMBED_IN_FLIGHT)?;
+    let cfg = crate::cloud_llm::load_config(workspace_root);
+    if !cfg.is_embedding_ready() {
+        return None;
+    }
+    let due = {
+        let Ok(conn) = db_handle.lock() else {
+            return None;
+        };
+        should_auto_sync_embeddings(&conn, &cfg.embedding_model, 1, 6)
+    };
+    if !due {
+        return None;
+    }
+    let res = sync_doc_embeddings(db_handle.clone(), workspace_root, &cfg)
+        .await
+        .ok()?;
+    if let Ok(conn) = db_handle.lock() {
+        let now = db::now_string();
+        let summary = format!(
+            "自动向量同步：新增 {} 篇，跳过 {} 篇，已索引 {}/{}（{}）",
+            res.newly_indexed, res.skipped_unchanged, res.total_indexed, res.total_docs, res.model
+        );
+        let _ = db::record_reflection_run(
+            &conn,
+            "embedding_sync",
+            &now,
+            res.total_docs as i64,
+            0,
+            res.newly_indexed as i64,
+            "done",
+            &summary,
+        );
+    }
+    Some(res)
 }
 
 #[cfg(test)]
@@ -2497,5 +2806,130 @@ mod tests {
             .unwrap()
             .instructions
             .contains("缺少边界单测"));
+    }
+
+    #[test]
+    fn probe6_detects_stalled_review_and_clarification_and_respects_dismissed_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = db::init(&root.join("probe6.db")).unwrap();
+
+        let old_4d = (Local::now() - Duration::days(4))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let old_3d = (Local::now() - Duration::days(3))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let mut t_review = Task::new("旧待审任务".into(), String::new(), None, false, vec![]);
+        t_review.status = "waiting_review".to_string();
+        db::insert_task(&conn, &t_review).unwrap();
+        conn.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![old_4d, t_review.id],
+        )
+        .unwrap();
+
+        let t_clar = Task::new("旧澄清任务".into(), String::new(), None, false, vec![]);
+        db::insert_task(&conn, &t_clar).unwrap();
+        db::set_task_clarification_question(&conn, &t_clar.id, "请确认接口超时阈值？").unwrap();
+        conn.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![old_3d, t_clar.id],
+        )
+        .unwrap();
+
+        let scan1 = run_rule_probes(&conn, root).unwrap();
+        assert_eq!(scan1.insights_created, 2);
+        let insights = db::list_insights(&conn, Some("new"), 10).unwrap();
+        assert!(insights
+            .iter()
+            .any(|i| i.severity == "high" && i.title.contains("澄清问题")));
+        assert!(insights
+            .iter()
+            .any(|i| i.severity == "warn" && i.title.contains("待审核任务")));
+
+        // 忽略其中一条建议后，再建一条同名待审任务应被负反馈标题过滤掉
+        let review_insight = insights
+            .iter()
+            .find(|i| i.title.contains("待审核任务"))
+            .unwrap();
+        db::resolve_insight(&conn, &review_insight.id, "dismissed", Some("暂不处理")).unwrap();
+
+        let mut t_review2 = Task::new("旧待审任务".into(), String::new(), None, false, vec![]);
+        t_review2.status = "waiting_review".to_string();
+        db::insert_task(&conn, &t_review2).unwrap();
+        conn.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![old_4d, t_review2.id],
+        )
+        .unwrap();
+
+        let scan2 = run_rule_probes(&conn, root).unwrap();
+        assert_eq!(scan2.insights_created, 0, "已忽略同类标题建议应被抑制");
+    }
+
+    #[test]
+    fn auto_cloud_reflect_gate_requires_five_updated_tasks_and_24h_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("reflect_gate.db")).unwrap();
+
+        for i in 0..4 {
+            let t = Task::new(format!("任务 {i}"), String::new(), None, false, vec![]);
+            db::insert_task(&conn, &t).unwrap();
+        }
+        assert!(!should_auto_cloud_reflect(&conn, 24, 5));
+
+        let t5 = Task::new("任务 5".into(), String::new(), None, false, vec![]);
+        db::insert_task(&conn, &t5).unwrap();
+        assert!(should_auto_cloud_reflect(&conn, 24, 5));
+
+        // 记录一次复盘后，24h 冷却期内不再触发
+        let now = db::now_string();
+        db::record_reflection_run(&conn, "cloud_reflect", &now, 100, 1, 0, "done", "ok").unwrap();
+        assert!(!should_auto_cloud_reflect(&conn, 24, 5));
+    }
+
+    #[test]
+    fn auto_embedding_sync_gate_triggers_on_unindexed_docs_and_respects_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init(&dir.path().join("embed_gate.db")).unwrap();
+
+        // 无文档且无活跃记忆时不触发
+        assert!(!should_auto_sync_embeddings(
+            &conn,
+            "text-embedding-3-small",
+            1,
+            6
+        ));
+
+        // 写入一篇未索引文档后，应触发自动同步
+        db::upsert_document(
+            &conn,
+            "knowledge",
+            "knowledge/arch.md",
+            "架构设计",
+            "",
+            "分层架构",
+            "系统采用分层架构与向量检索",
+            &db::now_string(),
+        )
+        .unwrap();
+        assert!(should_auto_sync_embeddings(
+            &conn,
+            "text-embedding-3-small",
+            1,
+            6
+        ));
+
+        // 刚刚记录过同步游标后，冷却期内不再触发
+        let now = db::now_string();
+        db::record_reflection_run(&conn, "embedding_sync", &now, 1, 0, 1, "done", "ok").unwrap();
+        assert!(!should_auto_sync_embeddings(
+            &conn,
+            "text-embedding-3-small",
+            1,
+            6
+        ));
     }
 }

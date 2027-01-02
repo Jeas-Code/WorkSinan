@@ -95,10 +95,14 @@ const MIGRATIONS: &[Migration] = &[
         c.execute_batch(include_str!("v41.sql"))
             .map_err(|e| e.to_string())
     }),
+    (42, |c| {
+        c.execute_batch(include_str!("v42.sql"))
+            .map_err(|e| e.to_string())
+    }),
 ];
 
 /// 当前数据库结构版本，新增迁移时同步递增
-pub const LATEST_VERSION: i64 = 41;
+pub const LATEST_VERSION: i64 = 42;
 
 fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1446,7 +1450,7 @@ mod fts_migration_tests {
 
     #[test]
     fn l4_t00_restores_committed_wal_and_rejects_future_schema() {
-        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37, 38, 39, 40] {
+        for version in [24, 25, 26, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pilot.db");
             let source = Connection::open(&path).unwrap();
@@ -1536,5 +1540,46 @@ mod fts_migration_tests {
 
         let has_col = column_exists(&conn, "tasks", "source_playbook_id").unwrap();
         assert!(has_col, "tasks.source_playbook_id 列应已创建");
+    }
+
+    #[test]
+    fn migrates_v41_to_v42_memory_hit_and_embeddings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v41.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for (ver, func) in &MIGRATIONS[..41] {
+                func(&conn).unwrap();
+                conn.pragma_update(None, "user_version", ver).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO memory_items (id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at)
+                 VALUES ('mem-v41', 'workflow', 'ERP', '避坑', '历史 v41 记忆', '[]', 0.8, 2, 'active', '2026-12-28 10:00:00', '2026-12-28 10:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init(&db_path).expect("v41 升级到 v42 应成功");
+        assert_eq!(user_version(&conn).unwrap(), LATEST_VERSION);
+        run_migrations(&conn).unwrap();
+
+        assert!(
+            column_exists(&conn, "memory_items", "last_hit_at").unwrap(),
+            "memory_items.last_hit_at 列应已创建"
+        );
+        let mem = db::get_memory_item(&conn, "mem-v41")
+            .unwrap()
+            .expect("历史记忆应保留");
+        assert!(mem.last_hit_at.is_none());
+
+        let table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='memory_embeddings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 1, "memory_embeddings 表应已创建");
     }
 }

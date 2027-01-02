@@ -25,6 +25,8 @@ pub struct MemoryItem {
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub last_hit_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +112,7 @@ fn row_to_memory(row: &rusqlite::Row) -> rusqlite::Result<MemoryItem> {
         status: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
+        last_hit_at: row.get(11)?,
     })
 }
 
@@ -143,8 +146,8 @@ pub fn insert_memory_item(conn: &Connection, item: &MemoryItem) -> Result<(), St
     let status = sanitize_memory_status(&item.status);
     conn.execute(
         "INSERT INTO memory_items
-         (id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         (id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at, last_hit_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             item.id,
             scope,
@@ -157,6 +160,7 @@ pub fn insert_memory_item(conn: &Connection, item: &MemoryItem) -> Result<(), St
             status,
             item.created_at,
             item.updated_at,
+            item.last_hit_at,
         ],
     )
     .map_err(|e| format!("写入记忆条目失败: {e}"))?;
@@ -222,6 +226,7 @@ pub fn upsert_memory_item(
         status: sanitize_memory_status(status),
         created_at: now.clone(),
         updated_at: now,
+        last_hit_at: None,
     };
     insert_memory_item(conn, &item)?;
     Ok((item, true))
@@ -229,7 +234,7 @@ pub fn upsert_memory_item(
 
 pub fn get_memory_item(conn: &Connection, id: &str) -> Result<Option<MemoryItem>, String> {
     conn.query_row(
-        "SELECT id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at
+        "SELECT id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at, last_hit_at
          FROM memory_items WHERE id = ?1",
         params![id],
         row_to_memory,
@@ -246,7 +251,7 @@ pub fn list_memory_items(
 ) -> Result<Vec<MemoryItem>, String> {
     let limit = limit.clamp(1, 200) as i64;
     let mut sql = String::from(
-        "SELECT id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at
+        "SELECT id, scope, scope_key, category, content, evidence_refs, confidence, hit_count, status, created_at, updated_at, last_hit_at
          FROM memory_items WHERE 1=1",
     );
     let mut values: Vec<String> = Vec::new();
@@ -331,16 +336,87 @@ pub fn confirm_memory_item(conn: &Connection, id: &str) -> Result<MemoryItem, St
 }
 
 pub fn delete_memory_item(conn: &Connection, id: &str) -> Result<(), String> {
+    let _ = conn.execute(
+        "DELETE FROM memory_embeddings WHERE memory_id = ?1",
+        params![id],
+    );
     conn.execute("DELETE FROM memory_items WHERE id = ?1", params![id])
         .map_err(|e| format!("删除记忆条目失败: {e}"))?;
     Ok(())
 }
 
-/// 检索与任务最相关的 active 记忆（优先匹配 work_dir / 标签 / 标题关键词）
-pub fn recall_relevant_memories(
+pub fn upsert_memory_embedding(
+    conn: &Connection,
+    memory_id: &str,
+    model: &str,
+    content_hash: &str,
+    vector: &[f32],
+) -> Result<(), String> {
+    let blob = encode_f32_vec(vector);
+    let now = now_string();
+    conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, model, content_hash, vector_blob, dims, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(memory_id) DO UPDATE SET
+           model=excluded.model,
+           content_hash=excluded.content_hash,
+           vector_blob=excluded.vector_blob,
+           dims=excluded.dims,
+           updated_at=excluded.updated_at",
+        params![memory_id, model, content_hash, blob, vector.len() as i64, now],
+    )
+    .map_err(|e| format!("写入记忆向量失败: {e}"))?;
+    Ok(())
+}
+
+pub fn get_memory_embedding_hash(
+    conn: &Connection,
+    memory_id: &str,
+    model: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT content_hash FROM memory_embeddings WHERE memory_id = ?1 AND model = ?2",
+        params![memory_id, model],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("查询记忆向量哈希失败: {e}"))
+}
+
+pub fn delete_memory_embedding(conn: &Connection, memory_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM memory_embeddings WHERE memory_id = ?1",
+        params![memory_id],
+    )
+    .map_err(|e| format!("删除记忆向量失败: {e}"))?;
+    Ok(())
+}
+
+fn parse_memory_age_days(raw: &str) -> f64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    let now = Local::now().naive_local();
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return (now.signed_duration_since(dt).num_seconds().max(0) as f64) / 86_400.0;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let secs = chrono::Utc::now()
+            .signed_duration_since(dt.with_timezone(&chrono::Utc))
+            .num_seconds()
+            .max(0);
+        return secs as f64 / 86_400.0;
+    }
+    0.0
+}
+
+/// 检索与任务最相关的 active 记忆（支持关键词 + 语义向量混合打分 + 艾宾浩斯时间衰减与命中强化）
+pub fn recall_relevant_memories_with_embedding(
     conn: &Connection,
     work_dir: Option<&str>,
     terms: &[String],
+    query_embedding: Option<(&str, &[f32])>,
     limit: usize,
 ) -> Vec<MemoryItem> {
     let Ok(all) = list_memory_items(conn, None, Some("active"), 100) else {
@@ -353,7 +429,30 @@ pub fn recall_relevant_memories(
         .filter(|t| t.chars().count() >= 2)
         .collect();
 
-    let mut scored: Vec<(i64, MemoryItem)> = Vec::new();
+    let mut semantic_sims: std::collections::HashMap<String, f64> =
+        std::collections::HashMap::new();
+    if let Some((model, qvec)) = query_embedding {
+        let model_trimmed = model.trim();
+        if !model_trimmed.is_empty() && !qvec.is_empty() {
+            if let Ok(mut stmt) = conn
+                .prepare("SELECT memory_id, vector_blob FROM memory_embeddings WHERE model = ?1")
+            {
+                if let Ok(rows) = stmt.query_map(params![model_trimmed], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                }) {
+                    for (mid, blob) in rows.flatten() {
+                        let vec = decode_f32_vec(&blob);
+                        let sim = cosine_similarity(qvec, &vec);
+                        if sim >= 0.30 {
+                            semantic_sims.insert(mid, sim);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(f64, MemoryItem)> = Vec::new();
     for item in all {
         if item.scope == "project" {
             // project 记忆由 memory.rs 的 Markdown 文件主承载，这里只补充 workflow/user_profile/tool_routing
@@ -366,13 +465,13 @@ pub fn recall_relevant_memories(
                 continue;
             }
         }
-        let mut score: i64 = (item.confidence * 10.0) as i64;
+        let mut raw_score: f64 = item.confidence * 10.0;
         if item.scope == "user_profile" {
-            score += 5;
+            raw_score += 5.0;
         }
         if let Some(ref wd) = work_dir_norm {
             if !item.scope_key.is_empty() && item.scope_key.replace('\\', "/") == *wd {
-                score += 20;
+                raw_score += 20.0;
             }
         }
         let haystack = format!(
@@ -383,15 +482,24 @@ pub fn recall_relevant_memories(
         );
         for term in &lower_terms {
             if haystack.contains(term) {
-                score += 12;
+                raw_score += 12.0;
             }
         }
-        if score >= 8 {
-            scored.push((score, item));
+        if let Some(&sim) = semantic_sims.get(&item.id) {
+            raw_score += sim * 30.0;
+        }
+        if raw_score >= 8.0 {
+            let anchor = item.last_hit_at.as_deref().unwrap_or(&item.updated_at);
+            let age_days = parse_memory_age_days(anchor);
+            let recency_decay = 0.5_f64.powf(age_days / 45.0).max(0.35);
+            let hit_boost = (1.0 + 0.08 * ((item.hit_count.max(0) as f64) + 1.0).ln()).min(1.4);
+            let final_score = raw_score * recency_decay * hit_boost;
+            scored.push((final_score, item));
         }
     }
     scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
     });
     scored
@@ -401,6 +509,16 @@ pub fn recall_relevant_memories(
         .collect()
 }
 
+/// 检索与任务最相关的 active 记忆（纯关键词 + 衰减打分快捷入口）
+pub fn recall_relevant_memories(
+    conn: &Connection,
+    work_dir: Option<&str>,
+    terms: &[String],
+    limit: usize,
+) -> Vec<MemoryItem> {
+    recall_relevant_memories_with_embedding(conn, work_dir, terms, None, limit)
+}
+
 pub fn bump_memory_hits(conn: &Connection, ids: &[String]) {
     if ids.is_empty() {
         return;
@@ -408,7 +526,7 @@ pub fn bump_memory_hits(conn: &Connection, ids: &[String]) {
     let now = now_string();
     for id in ids {
         let _ = conn.execute(
-            "UPDATE memory_items SET hit_count = hit_count + 1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE memory_items SET hit_count = hit_count + 1, last_hit_at = ?1 WHERE id = ?2",
             params![now, id],
         );
     }
@@ -448,7 +566,8 @@ pub fn consolidate_memories(conn: &Connection) -> Result<MemoryConsolidateResult
         if item.status == "archived" {
             continue;
         }
-        if item.updated_at < stale_cutoff && item.hit_count == 0 && item.confidence < 0.5 {
+        let activity_at = item.last_hit_at.as_deref().unwrap_or(&item.updated_at);
+        if activity_at < stale_cutoff.as_str() && item.hit_count == 0 && item.confidence < 0.5 {
             let _ = conn.execute(
                 "UPDATE memory_items SET status='archived', updated_at=?1 WHERE id=?2",
                 params![now, item.id],
@@ -1651,5 +1770,92 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("第八章 发票冲销回滚机制"));
         assert!(hits[0].snippet.contains("幂等键"));
+    }
+
+    #[test]
+    fn semantic_memory_recall_and_ebbinghaus_decay() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("mem_sem.db")).unwrap();
+
+        // 1. 无关键词重合，仅靠语义向量召回
+        let (sem_mem, _) = upsert_memory_item(
+            &conn,
+            "workflow",
+            "",
+            "财务规范",
+            "发票金额必须采用高精度定点数处理",
+            vec![],
+            0.6,
+            "active",
+        )
+        .unwrap();
+        upsert_memory_embedding(&conn, &sem_mem.id, "embed-v1", "h-sem", &[1.0, 0.0, 0.0]).unwrap();
+
+        let (other_mem, _) = upsert_memory_item(
+            &conn,
+            "workflow",
+            "",
+            "前端规范",
+            "按钮统一使用 Tailwind 圆角样式",
+            vec![],
+            0.6,
+            "active",
+        )
+        .unwrap();
+        upsert_memory_embedding(&conn, &other_mem.id, "embed-v1", "h-oth", &[0.0, 1.0, 0.0])
+            .unwrap();
+
+        let recalled = recall_relevant_memories_with_embedding(
+            &conn,
+            None,
+            &["红字冲销精度".to_string()],
+            Some(("embed-v1", &[0.99, 0.05, 0.0])),
+            1,
+        );
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].id, sem_mem.id);
+
+        // 2. 艾宾浩斯时间衰减 + hit_count 强化：近期高频命中的记忆应压过 120 天未命中的同分记忆
+        let old_ts = (Local::now() - Duration::days(120))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let (old_mem, _) = upsert_memory_item(
+            &conn,
+            "workflow",
+            "ERP",
+            "规范",
+            "旧记忆：ERP 接口需要鉴权头",
+            vec![],
+            0.85,
+            "active",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memory_items SET updated_at = ?1, last_hit_at = NULL, hit_count = 0 WHERE id = ?2",
+            params![old_ts, old_mem.id],
+        )
+        .unwrap();
+
+        let (fresh_mem, _) = upsert_memory_item(
+            &conn,
+            "workflow",
+            "ERP",
+            "规范",
+            "新记忆：ERP 接口必须带幂等键",
+            vec![],
+            0.85,
+            "active",
+        )
+        .unwrap();
+        bump_memory_hits(&conn, std::slice::from_ref(&fresh_mem.id));
+        bump_memory_hits(&conn, std::slice::from_ref(&fresh_mem.id));
+
+        let fresh_loaded = get_memory_item(&conn, &fresh_mem.id).unwrap().unwrap();
+        assert_eq!(fresh_loaded.hit_count, 2);
+        assert!(fresh_loaded.last_hit_at.is_some());
+
+        let ranked = recall_relevant_memories(&conn, None, &["ERP".to_string()], 2);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].id, fresh_mem.id, "近期且高命中记忆应排在首位");
     }
 }

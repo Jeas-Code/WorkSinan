@@ -173,6 +173,9 @@ pub fn create_task(
         "tasks-changed",
         json!({ "reason": "created", "taskId": task.id }),
     );
+    if task.auto_run {
+        crate::scheduler::wake_tasks();
+    }
     Ok(task)
 }
 
@@ -223,6 +226,9 @@ pub fn create_tasks_from_todos(
         "tasks-changed",
         json!({ "reason": "created-from-meeting", "count": tasks.len() }),
     );
+    if tasks.iter().any(|t| t.auto_run) {
+        crate::scheduler::wake_tasks();
+    }
     Ok(tasks)
 }
 
@@ -322,6 +328,9 @@ pub fn update_task(
         "tasks-changed",
         json!({ "reason": "updated", "taskId": updated.id }),
     );
+    if updated.auto_run && updated.status == "todo" {
+        crate::scheduler::wake_tasks();
+    }
     Ok(updated)
 }
 
@@ -727,6 +736,7 @@ pub fn review_task(
         "tasks-changed",
         json!({ "reason": if approved { "approved" } else { "rejected" }, "taskId": id }),
     );
+    crate::scheduler::wake_tasks();
     if let Some(rel_path) = archived_rel {
         let _ = app.emit(
             "documents-changed",

@@ -1137,7 +1137,48 @@ pub(super) fn prepare_dispatch_context(
             }
         }
     }
-    // 若任务指派了数字员工，自动注入其人设、技能 SOP 与权限边界
+    // 重试轮次自动注入上轮失败执行日志尾段，帮助 AI 定位具体异常原因并实现自愈
+    if task.retry_count > 0 {
+        if let Ok(runs) = db::list_task_runs(conn, &task.id) {
+            if let Some(log_path) = runs
+                .iter()
+                .find(|r| r.exit_code.is_some_and(|c| c != 0))
+                .and_then(|r| r.log_path.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                if let Ok(raw_log) = fs::read_to_string(log_path) {
+                    let non_empty: Vec<&str> = raw_log
+                        .lines()
+                        .map(str::trim_end)
+                        .filter(|l| !l.trim().is_empty())
+                        .collect();
+                    if !non_empty.is_empty() {
+                        let tail_joined = non_empty
+                            .iter()
+                            .rev()
+                            .take(40)
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let total_chars = tail_joined.chars().count();
+                        let excerpt: String = if total_chars > 1_200 {
+                            tail_joined.chars().skip(total_chars - 1_200).collect()
+                        } else {
+                            tail_joined
+                        };
+                        context.push_str("\n## 上轮失败日志尾段（自愈重试诊断）\n\n```text\n");
+                        context.push_str(&excerpt);
+                        context.push_str("\n```\n");
+                    }
+                }
+            }
+        }
+    }
+    // 若任务指派了数字员工，将其人设、技能 SOP 与权限边界置于动态文档之前（稳定缓存前缀，提升 Prompt Caching 命中率）
     if let Some(emp_id) = task
         .employee_id
         .as_deref()
@@ -1145,13 +1186,24 @@ pub(super) fn prepare_dispatch_context(
         .filter(|s| !s.is_empty())
     {
         if let Ok(Some(emp)) = db::get_employee(conn, emp_id) {
-            context.push_str(&format_employee_context_section(&emp));
+            let emp_section = format_employee_context_section(&emp);
+            if let Some(pos) = context.find("\n## 关联知识库 / 会议文档\n") {
+                context.insert_str(pos, &emp_section);
+            } else {
+                context.push_str(&emp_section);
+            }
         }
     }
-    // 注入与当前任务高度相关的结构化工作流/避坑记忆（最多 3 条）
+    // 注入与当前任务高度相关的结构化工作流/避坑记忆（最多 3 条，支持关键词 + 语义向量混合召回与时间衰减）
     let mut terms: Vec<String> = task.tags.clone();
     terms.push(task.title.clone());
-    let recalled_memories = db::recall_relevant_memories(conn, task.work_dir.as_deref(), &terms, 3);
+    let recalled_memories = db::recall_relevant_memories_with_embedding(
+        conn,
+        task.work_dir.as_deref(),
+        &terms,
+        query_embedding,
+        3,
+    );
     if !partitioned && !recalled_memories.is_empty() {
         let hit_ids: Vec<String> = recalled_memories.iter().map(|m| m.id.clone()).collect();
         db::bump_memory_hits(conn, &hit_ids);
@@ -1751,7 +1803,16 @@ mod tests {
         let (_out, ctx_path) =
             super::prepare_context_with_limit(root, &conn, &task, "AGENTS.md", 0).unwrap();
         let content = fs::read_to_string(&ctx_path).unwrap();
-        assert!(content.contains("## 指派数字员工人设与技能"));
+        let emp_pos = content
+            .find("## 指派数字员工人设与技能")
+            .expect("上下文应注入数字员工人设段落");
+        let docs_pos = content
+            .find("## 关联知识库 / 会议文档")
+            .expect("上下文应包含关联文档段落");
+        assert!(
+            emp_pos < docs_pos,
+            "数字员工人设与技能应位于动态文档之前以利 Prompt Caching 复用前缀"
+        );
         assert!(content.contains("Jase（@Jase）"));
         assert!(content.contains("软件开发与重构"));
     }
@@ -1946,5 +2007,44 @@ mod tests {
         assert!(!content.contains("0.01 元"), "旧值有争议时不得作为正式事实");
         assert!(!content.contains("0.05 元"), "新值不得在裁决前进入上下文");
         assert!(content.contains("1 条待裁决的事实冲突工单"));
+    }
+
+    #[test]
+    fn prepare_context_injects_previous_failed_run_log_tail_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::init(&root.join("data/retry.db")).unwrap();
+
+        let mut task = sample_task(root.join("outputs/retry-task"));
+        task.id = "retry-task".to_string();
+        task.retry_count = 1;
+        crate::db::insert_task(&conn, &task).unwrap();
+
+        let log_path = root.join("outputs/retry-task/run-1.log");
+        fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        fs::write(
+            &log_path,
+            "[info] starting build\nerror[E0425]: cannot find value `missing_var` in this scope\n",
+        )
+        .unwrap();
+
+        let run_id =
+            crate::db::insert_run(&conn, &task.id, "codex", "cli", &log_path.to_string_lossy())
+                .unwrap();
+        crate::db::finish_run(&conn, run_id, 1).unwrap();
+
+        let (_out, ctx_path) = super::prepare_dispatch_context(
+            root,
+            &conn,
+            &task,
+            "AGENTS.md",
+            0,
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let content = fs::read_to_string(&ctx_path).unwrap();
+        assert!(content.contains("## 上轮失败日志尾段（自愈重试诊断）"));
+        assert!(content.contains("cannot find value `missing_var`"));
     }
 }

@@ -253,6 +253,9 @@ fn fail_before_spawn(
             let _ = db::set_task_status(&conn, task_id, "failed", Some(0));
         }
     }
+    if queued {
+        crate::scheduler::wake_tasks();
+    }
     append_log(log_path, &format!("[WorkSinan] {message}"));
     sink.log(task_id, &format!("[WorkSinan] {message}"));
     sink.status(task_id, if queued { "todo" } else { "failed" }, 0);
@@ -437,32 +440,62 @@ async fn dispatch_inner(
                 if conservative {
                     return Err("保守模式下请手动选择其他已授权工具".into());
                 }
-                let mut switched = false;
-                for fb_key in &selected_tool.fallback_tools {
-                    let Some(fb_tool) = bundle.tools.tools.get(fb_key) else {
-                        continue;
-                    };
-                    if fb_tool.mode != "cli" {
-                        continue;
-                    }
-                    if let Ok(fb_check) = db::evaluate_quota(&conn, fb_key, fb_tool) {
-                        if fb_check.level != "exceeded" {
-                            fallback_notice = Some(format!(
-                                "{} 额度已超限（{}），已自动降级切换为 {}",
-                                selected_tool.name, check.message, fb_tool.name
-                            ));
-                            selected_key = fb_key.clone();
-                            selected_tool = fb_tool.clone();
-                            switched = true;
-                            break;
-                        }
-                    }
-                }
-                if !switched {
+                if let Some((fb_key, fb_tool)) = pick_fallback_cli_tool(
+                    &conn,
+                    &bundle.tools.tools,
+                    &selected_tool.fallback_tools,
+                    &[],
+                ) {
+                    fallback_notice = Some(format!(
+                        "{} 额度已超限（{}），已自动降级切换为 {}",
+                        selected_tool.name, check.message, fb_tool.name
+                    ));
+                    selected_key = fb_key;
+                    selected_tool = fb_tool;
+                } else {
                     return Err(format!(
                         "{} 额度已超限（{}），且无可用降级工具，请更换工具或重置统计",
                         selected_tool.name, check.message
                     ));
+                }
+            } else if !conservative
+                && task.retry_count >= 1
+                && !selected_tool.fallback_tools.is_empty()
+            {
+                // 自愈故障切换：非保守模式下重试时，若上一轮使用当前工具异常退出，自动轮换至健康备用 CLI 工具
+                if let Ok(runs) = db::list_task_runs(&conn, &task.id) {
+                    let prev_failed_same_tool = runs
+                        .iter()
+                        .find(|r| r.finished_at.is_some() || r.exit_code.is_some())
+                        .is_some_and(|r| {
+                            r.tool_key.as_deref() == Some(selected_key.as_str())
+                                && r.exit_code.is_some_and(|c| c != 0)
+                        });
+                    if prev_failed_same_tool {
+                        let mut failed_keys: Vec<String> = Vec::new();
+                        for r in &runs {
+                            if r.exit_code.is_some_and(|c| c != 0) {
+                                if let Some(k) = r.tool_key.as_deref() {
+                                    if !failed_keys.iter().any(|x| x == k) {
+                                        failed_keys.push(k.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((fb_key, fb_tool)) = pick_fallback_cli_tool(
+                            &conn,
+                            &bundle.tools.tools,
+                            &selected_tool.fallback_tools,
+                            &failed_keys,
+                        ) {
+                            fallback_notice = Some(format!(
+                                "{} 上一轮执行异常（第 {} 次重试），已自动切换备用工具 {}",
+                                selected_tool.name, task.retry_count, fb_tool.name
+                            ));
+                            selected_key = fb_key;
+                            selected_tool = fb_tool;
+                        }
+                    }
                 }
             }
             if selected_tool.mode != "cli" && selected_tool.mode != "desktop" {
@@ -652,7 +685,12 @@ async fn dispatch_inner(
     if let Some(notice) = fallback_notice {
         append_log(&log_path, &format!("[WorkSinan] {notice}"));
         sink.log(&task_id, &format!("[WorkSinan] {notice}"));
-        sink.notify("工具额度自动降级", &notice);
+        let notify_title = if notice.contains("额度已超限") {
+            "工具额度自动降级"
+        } else {
+            "故障自愈工具切换"
+        };
+        sink.notify(notify_title, &notice);
     }
     sink.status(&task_id, "running", 5);
 
@@ -1292,6 +1330,7 @@ async fn monitor_cli(child: &mut tokio::process::Child, ctx: CliMonitorCtx) {
     append_log(&log_path, &summary);
     sink.log(&task_id, &summary);
     sink.status(&task_id, status, progress);
+    crate::scheduler::wake_tasks();
 
     if aborted {
         sink.notify("任务已中止", &format!("「{title}」已手动中止"));
@@ -1611,6 +1650,34 @@ pub(crate) fn augment_cli_args_with_image_paths(
     }
 
     args
+}
+
+/// 从 fallback_tools 列表中挑选首个可用且未超限的 CLI 备用工具，优先避开 skip_keys（如本任务已失败的工具）
+fn pick_fallback_cli_tool(
+    conn: &Connection,
+    tools: &HashMap<String, ToolDef>,
+    fallback_keys: &[String],
+    skip_keys: &[String],
+) -> Option<(String, ToolDef)> {
+    for allow_skipped in [false, true] {
+        for fb_key in fallback_keys {
+            if !allow_skipped && skip_keys.iter().any(|k| k == fb_key) {
+                continue;
+            }
+            let Some(fb_tool) = tools.get(fb_key) else {
+                continue;
+            };
+            if fb_tool.mode != "cli" {
+                continue;
+            }
+            if let Ok(fb_check) = db::evaluate_quota(conn, fb_key, fb_tool) {
+                if fb_check.level != "exceeded" {
+                    return Some((fb_key.clone(), fb_tool.clone()));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2033,5 +2100,47 @@ mod cli_args_tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved.status, "done");
+    }
+
+    #[test]
+    fn pick_fallback_cli_tool_rotates_on_retry_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::init(&dir.path().join("fb.db")).unwrap();
+        let mut tools = std::collections::HashMap::new();
+        let mk = |name: &str, mode: &str| crate::config::ToolDef {
+            name: name.to_string(),
+            mode: mode.to_string(),
+            executable: "echo".to_string(),
+            args_template: Vec::new(),
+            context_file: None,
+            quota: None,
+            mcp_enabled: false,
+            auto_paste: false,
+            auto_submit: false,
+            auto_paste_delay_ms: None,
+            mcp_short_prompt: false,
+            usage_format: None,
+            usage_aggregate: None,
+            fallback_tools: Vec::new(),
+            timeout_seconds: None,
+        };
+        tools.insert("desktop_only".to_string(), mk("Desktop", "desktop"));
+        tools.insert("claude_cli".to_string(), mk("Claude Code", "cli"));
+        tools.insert("antigravity_cli".to_string(), mk("Antigravity CLI", "cli"));
+
+        let fallbacks = vec![
+            "desktop_only".to_string(),
+            "claude_cli".to_string(),
+            "antigravity_cli".to_string(),
+        ];
+        // 首次降级跳过 desktop，命中 claude_cli
+        let (k1, _) = super::pick_fallback_cli_tool(&conn, &tools, &fallbacks, &[]).unwrap();
+        assert_eq!(k1, "claude_cli");
+
+        // 若 claude_cli 也已失败过，则优先轮换至尚未失败的 antigravity_cli
+        let (k2, _) =
+            super::pick_fallback_cli_tool(&conn, &tools, &fallbacks, &["claude_cli".to_string()])
+                .unwrap();
+        assert_eq!(k2, "antigravity_cli");
     }
 }

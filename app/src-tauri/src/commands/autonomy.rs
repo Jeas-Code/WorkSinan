@@ -278,6 +278,9 @@ pub fn run_trigger_now(
         json!({ "reason": "trigger-manual", "taskId": task.id }),
     );
     let _ = app.emit("triggers-changed", json!({ "reason": "fired" }));
+    if task.auto_run {
+        crate::scheduler::wake_tasks();
+    }
     Ok(task)
 }
 
@@ -324,6 +327,7 @@ pub async fn answer_clarification(
         }
         return Ok(Some("尚未选择执行工具".into()));
     }
+    crate::scheduler::wake_tasks();
     Ok(None)
 }
 
@@ -1091,6 +1095,9 @@ pub fn run_playbook(
         "tasks-changed",
         json!({ "reason": "playbook-created", "count": created.len() }),
     );
+    if created.iter().any(|t| t.auto_run) {
+        crate::scheduler::wake_tasks();
+    }
     Ok(created)
 }
 

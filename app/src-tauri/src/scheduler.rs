@@ -16,6 +16,14 @@ use crate::logging;
 use crate::runner::{self, EventSink, RunningProc};
 use crate::workspace;
 
+/// 通用任务事件驱动唤醒通道：任务创建、审核通过、澄清回复、运行结束时立即唤醒调度器（500ms 防抖合批）
+pub static TASK_WAKE: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+pub fn wake_tasks() {
+    TASK_WAKE.notify_one();
+}
+
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SchedulerSkip {
@@ -439,8 +447,11 @@ pub fn start_scheduler(
 ) {
     tauri::async_runtime::spawn(async move {
         let mut full_patrol = Instant::now();
+        let mut tasks_woken = false;
         loop {
             let goals_only = Instant::now() < full_patrol;
+            let dispatch_all_tasks = !goals_only || tasks_woken;
+            tasks_woken = false;
             let (enabled, interval_seconds, max_concurrency, cli_tools, ordered_cli_tools) = {
                 match cfg.read() {
                     Ok(bundle) => {
@@ -714,7 +725,7 @@ pub fn start_scheduler(
                 let mut skipped: Vec<SchedulerSkip> = Vec::new();
                 let mut candidates: Vec<(db::Task, Option<String>)> = Vec::new();
                 for task in pending {
-                    if !task.auto_run || (goals_only && task.goal_id.is_none()) {
+                    if !task.auto_run || (!dispatch_all_tasks && task.goal_id.is_none()) {
                         continue;
                     }
                     // 校验前置依赖链：全部前置任务必须已 done，否则暂缓派发
@@ -930,6 +941,57 @@ pub fn start_scheduler(
                                 }
                             }
                         }
+                        // 3.5 低频自动云端深度复盘（仅当已配置云端模型、距上次 >= 24h 且期间变更任务 >= 5 时异步后台执行）
+                        let db_reflect = db.clone();
+                        let root_reflect = root.clone();
+                        let app_reflect = app.clone();
+                        let cfg_reflect = cfg.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(res) = crate::advisor::maybe_run_auto_cloud_reflection(
+                                db_reflect,
+                                &root_reflect,
+                            )
+                            .await
+                            {
+                                append_patrol_log(
+                                    &cfg_reflect,
+                                    &format!("[scheduler] 自动云端深度复盘完成：{}", res.summary),
+                                );
+                                if res.insights_created > 0 || res.memories_created > 0 {
+                                    let _ = app_reflect.emit(
+                                        "insights-changed",
+                                        json!({
+                                            "reason": "auto-cloud-reflection",
+                                            "insights": res.insights_created,
+                                            "memories": res.memories_created
+                                        }),
+                                    );
+                                }
+                            }
+                        });
+                        // 3.6 后台自动增量语义向量同步（已配置向量模型且存在未索引文档或到达定期刷新周期时静默执行）
+                        let db_embed = db.clone();
+                        let root_embed = root.clone();
+                        let cfg_embed = cfg.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(res) =
+                                crate::advisor::maybe_run_auto_embedding_sync(db_embed, &root_embed)
+                                    .await
+                            {
+                                if res.newly_indexed > 0 {
+                                    append_patrol_log(
+                                        &cfg_embed,
+                                        &format!(
+                                            "[scheduler] 自动语义向量同步完成：新增 {} 篇，已索引 {}/{}（{}）",
+                                            res.newly_indexed,
+                                            res.total_indexed,
+                                            res.total_docs,
+                                            res.model
+                                        ),
+                                    );
+                                }
+                            }
+                        });
                     }
 
                     let next_run_at = (chrono::Local::now()
@@ -989,6 +1051,10 @@ pub fn start_scheduler(
                 _=tokio::time::sleep(wait)=>{},
                 _=crate::goal_engine::WAKE.notified(),if enabled=>{
                     // Combine bursts of upstream completions.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                },
+                _=TASK_WAKE.notified(),if enabled=>{
+                    tasks_woken = true;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }

@@ -1,22 +1,24 @@
 //! 云端大模型（`cloud_llm`）后台直跑执行器：
 //! 复用「数字员工」的权限边界（`permission_level` / `allowed_mcp_tools`）、
-//! 进程内 MCP 工具调用、多模态图片附件与上下文压缩，让任务工作台与主动巡检无需唤起本地 CLI
-//! 或桌面 AI 客户端，即可在后台完成资料调研、文档撰写、纪要提炼与子任务拆解，并写入 `RESULT.md`。
+//! 进程内 MCP 工具调用、模型分层路由、SSE 流式输出、只读工具并行执行、多模态图片附件与上下文压缩，
+//! 让任务工作台与主动巡检无需唤起本地 CLI 或桌面 AI 客户端，即可在后台完成资料调研、文档撰写、
+//! 纪要提炼与子任务拆解，并写入 `RESULT.md`。
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::cloud_llm::{self, CloudLlmConfig};
+use crate::cloud_llm::{self, CloudLlmConfig, ModelTier, OpenAiToolCall};
 use crate::config::{ConfigBundle, CLOUD_LLM_TOOL_KEY};
 use crate::db::{self, DigitalEmployee, Task};
 use crate::mcp::{self, McpShared};
 
-use super::context::append_log;
+use super::context::{append_log, ContextProfile};
 use super::usage::publish_progress;
 use super::{
     is_aborted, register_child_task, run_verify_command, wait_cancel, EventSink, RunKind,
@@ -25,6 +27,8 @@ use super::{
 
 const MAX_CLOUD_TOOL_ROUNDS: usize = 8;
 const CLOUD_TOOL_RESULT_MAX_CHARS: usize = 16_000;
+const STREAM_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
+const STREAM_LOG_FLUSH_CHARS: usize = 120;
 
 pub(crate) struct CloudLaunchCtx {
     pub(crate) run_id: i64,
@@ -40,6 +44,122 @@ pub(crate) struct CloudLaunchCtx {
     pub(crate) cfg_handle: Arc<RwLock<ConfigBundle>>,
     pub(crate) running: Arc<Mutex<HashMap<String, RunningProc>>>,
     pub(crate) sink: Arc<dyn EventSink>,
+}
+
+/// 判断工具调用是否纯只读无副作用（可安全并发执行且不触发 `possibly_committed`）
+pub(crate) fn is_readonly_tool(name: &str) -> bool {
+    mcp::scope::is_document(name)
+        || matches!(
+            name,
+            "web_search"
+                | "get_goal_board"
+                | "get_task_result"
+                | "list_tasks"
+                | "list_canonical_facts"
+                | "list_conflict_tickets"
+        )
+}
+
+/// 按任务复杂度、复核标签与是否含图片附件自动选择云端模型分层档位
+pub(crate) fn select_model_tier(task: &Task, has_images: bool) -> ModelTier {
+    if has_images {
+        return ModelTier::Vision;
+    }
+    if task.tags.iter().any(|t| t == "milestone-review") {
+        return ModelTier::Reasoning;
+    }
+    match ContextProfile::infer(task) {
+        ContextProfile::Deep => ModelTier::Reasoning,
+        ContextProfile::Light => ModelTier::Fast,
+        ContextProfile::Standard => ModelTier::Standard,
+    }
+}
+
+/// 将连续的只读工具调用合并为可并发执行的批次，写/副作用工具保持严格串行顺序
+pub(crate) fn partition_tool_call_batches(
+    calls: Vec<OpenAiToolCall>,
+) -> Vec<(bool, Vec<OpenAiToolCall>)> {
+    let mut batches: Vec<(bool, Vec<OpenAiToolCall>)> = Vec::new();
+    for tc in calls {
+        if is_readonly_tool(&tc.name) {
+            if let Some((true, group)) = batches.last_mut() {
+                group.push(tc);
+            } else {
+                batches.push((true, vec![tc]));
+            }
+        } else {
+            batches.push((false, vec![tc]));
+        }
+    }
+    batches
+}
+
+fn prepare_tool_args(
+    tc: &OpenAiToolCall,
+    task: &Task,
+    employee: Option<&DigitalEmployee>,
+) -> Value {
+    let mut args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+    if !args.is_object() {
+        args = json!({});
+    }
+    if let Some(gid) = &task.goal_id {
+        if matches!(
+            tc.name.as_str(),
+            "submit_goal_evidence"
+                | "record_metric_observation"
+                | "request_goal_decision"
+                | "get_goal_board"
+                | "upsert_goal_milestones"
+                | "submit_fact_candidate"
+                | "list_canonical_facts"
+                | "list_conflict_tickets"
+        ) {
+            args["goal_id"] = json!(gid);
+        }
+        if matches!(
+            tc.name.as_str(),
+            "submit_goal_evidence" | "record_metric_observation"
+        ) {
+            args["task_id"] = json!(task.id);
+        }
+    }
+    if tc.name == "resolve_milestone_review" {
+        args["review_task_id"] = json!(task.id);
+        args["reviewer_employee_id"] = json!(task.employee_id);
+    }
+    if tc.name == "create_subtask" {
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(gid) = &task.goal_id {
+                obj.insert("goal_id".into(), json!(gid));
+                obj.insert("milestone_id".into(), json!(task.milestone_id));
+            }
+            if let Some(ref eid) = task.employee_id {
+                obj.entry("employee_id".to_string())
+                    .or_insert_with(|| json!(eid));
+            }
+            if let Some(ref wd) = task.work_dir {
+                obj.entry("work_dir".to_string())
+                    .or_insert_with(|| json!(wd));
+            }
+        }
+    } else if matches!(
+        tc.name.as_str(),
+        "post_task_review_note" | "reject_and_requeue_task"
+    ) {
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(emp) = employee {
+                obj.entry("reviewer_employee_id".to_string())
+                    .or_insert_with(|| json!(emp.id));
+                obj.entry("reviewer".to_string())
+                    .or_insert_with(|| json!(emp.name));
+            } else if let Some(ref eid) = task.employee_id {
+                obj.entry("reviewer_employee_id".to_string())
+                    .or_insert_with(|| json!(eid));
+            }
+        }
+    }
+    args
 }
 
 /// 复用 `mcp::openai_tool_definitions` 按数字员工权限导出 MCP 工具，
@@ -135,6 +255,21 @@ fn build_system_prompt(employee: Option<&DigitalEmployee>) -> String {
     )
 }
 
+fn flush_stream_buffer(
+    buf: &mut String,
+    log_path: &Path,
+    sink: &Arc<dyn EventSink>,
+    task_id: &str,
+) {
+    let text = buf.trim();
+    if !text.is_empty() {
+        let line = format!("[stream] {}", text.replace('\n', " "));
+        append_log(log_path, &line);
+        sink.log(task_id, &line);
+    }
+    buf.clear();
+}
+
 pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
     let CloudLaunchCtx {
         run_id,
@@ -205,13 +340,16 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 })
         });
     }
+    let has_image_attachments = task.attachments.iter().any(|a| a.kind == "image");
+    let initial_tier = select_model_tier(&task, has_image_attachments);
+    let initial_model = cloud_cfg.model_for_tier(initial_tier).to_string();
     let emp_label = employee
         .as_ref()
         .map(|e| format!("，数字员工：{} (@{})", e.name, e.handle))
         .unwrap_or_default();
     let start_msg = format!(
-        "[WorkSinan] 启动云端大模型直跑（模型：{}{}），已挂载 {} 个工具",
-        cloud_cfg.model,
+        "[WorkSinan] 启动云端大模型直跑（模型：{initial_model}，档位：{}{}），已挂载 {} 个工具",
+        initial_tier.label(),
         emp_label,
         tools.len()
     );
@@ -245,6 +383,7 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             }
         }
         let has_multimodal_images = !image_urls.is_empty();
+        let mut active_tier = select_model_tier(&task, has_multimodal_images);
         let user_msg_json = if has_multimodal_images {
             let mut parts = vec![json!({ "type": "text", "text": user_prompt.clone() })];
             for url in image_urls {
@@ -270,11 +409,15 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
         let mut total_input_tokens: i64 = 0;
         let mut total_output_tokens: i64 = 0;
         let mut total_tokens: i64 = 0;
+        let mut total_cached_tokens: i64 = 0;
         let mut possibly_committed = false;
         let mut final_reply = String::new();
         let mut failure_reason: Option<String> = None;
         let mut clarification_question: Option<String> = None;
         let mut last_progress: i64 = 15;
+        let is_readonly_emp = employee
+            .as_ref()
+            .is_some_and(|e| e.permission_level == "readonly");
 
         for round in 1..=MAX_CLOUD_TOOL_ROUNDS {
             if is_aborted(&running, &task_id) {
@@ -288,6 +431,8 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 crate::chat_orchestrator::compact_old_tool_messages(&mut messages, 4);
             }
 
+            let mut stream_buf = String::new();
+            let mut last_flush = Instant::now();
             let step_result = tokio::select! {
                 _ = wait_cancel(&cancel) => {
                     let msg = "[WorkSinan] 收到中止指令，已停止云端模型执行";
@@ -295,8 +440,24 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                     sink.log(&task_id, msg);
                     break;
                 }
-                res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &tools) => res,
+                res = cloud_llm::chat_step_stream_with_tools_for_tier(
+                    &cloud_cfg,
+                    active_tier,
+                    &messages,
+                    &tools,
+                    |delta| {
+                        stream_buf.push_str(delta);
+                        if stream_buf.contains('\n')
+                            || stream_buf.chars().count() >= STREAM_LOG_FLUSH_CHARS
+                            || last_flush.elapsed() >= STREAM_LOG_FLUSH_INTERVAL
+                        {
+                            flush_stream_buffer(&mut stream_buf, &log_path, &sink, &task_id);
+                            last_flush = Instant::now();
+                        }
+                    },
+                ) => res,
             };
+            flush_stream_buffer(&mut stream_buf, &log_path, &sink, &task_id);
 
             let step = match step_result {
                 Ok(s) => s,
@@ -308,12 +469,15 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                     let note = "[WorkSinan] 当前云端模型不支持图片多模态输入，已自动降级为纯文本上下文重试…";
                     append_log(&log_path, note);
                     sink.log(&task_id, note);
+                    active_tier = select_model_tier(&task, false);
                     messages[1] = json!({
                         "role": "user",
                         "content": format!(
                             "{user_prompt}\n\n> 注：当前云端模型不支持直接识图，图片附件已保存为本地路径。"
                         )
                     });
+                    let mut retry_buf = String::new();
+                    let mut retry_flush = Instant::now();
                     let retry_res = tokio::select! {
                         _ = wait_cancel(&cancel) => {
                             let msg = "[WorkSinan] 收到中止指令，已停止云端模型执行";
@@ -321,8 +485,24 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                             sink.log(&task_id, msg);
                             break;
                         }
-                        res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &tools) => res,
+                        res = cloud_llm::chat_step_stream_with_tools_for_tier(
+                            &cloud_cfg,
+                            active_tier,
+                            &messages,
+                            &tools,
+                            |delta| {
+                                retry_buf.push_str(delta);
+                                if retry_buf.contains('\n')
+                                    || retry_buf.chars().count() >= STREAM_LOG_FLUSH_CHARS
+                                    || retry_flush.elapsed() >= STREAM_LOG_FLUSH_INTERVAL
+                                {
+                                    flush_stream_buffer(&mut retry_buf, &log_path, &sink, &task_id);
+                                    retry_flush = Instant::now();
+                                }
+                            },
+                        ) => res,
                     };
+                    flush_stream_buffer(&mut retry_buf, &log_path, &sink, &task_id);
                     match retry_res {
                         Ok(s) => s,
                         Err(retry_err) => {
@@ -339,6 +519,7 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             total_input_tokens += step.input_tokens;
             total_output_tokens += step.output_tokens;
             total_tokens += step.total_tokens;
+            total_cached_tokens += step.cached_tokens;
 
             let next_prog = (15 + round as i64 * 9).min(88);
             if next_prog > last_progress {
@@ -352,167 +533,197 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             }
 
             messages.push(step.assistant_message);
-            for tc in step.tool_calls {
+            let batches = partition_tool_call_batches(step.tool_calls);
+            let mut aborted_during_tools = false;
+
+            for (is_readonly_batch, batch) in batches {
                 if is_aborted(&running, &task_id) {
+                    aborted_during_tools = true;
                     break;
                 }
-                if !tools.iter().any(|def| {
-                    def.pointer("/function/name").and_then(Value::as_str) == Some(tc.name.as_str())
-                }) {
-                    messages.push(json!({"role":"tool","tool_call_id":tc.id,"content":"该工具不在当前任务的授权范围内"}));
-                    continue;
-                }
-                if !(mcp::scope::is_document(&tc.name)
-                    || matches!(
-                        tc.name.as_str(),
-                        "web_search"
-                            | "get_goal_board"
-                            | "get_task_result"
-                            | "list_tasks"
-                            | "list_canonical_facts"
-                            | "list_conflict_tickets"
-                    ))
-                {
-                    possibly_committed = true;
-                }
-                let mut args: Value =
-                    serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                if !args.is_object() {
-                    args = json!({});
-                }
-                if let Some(gid) = &task.goal_id {
-                    if matches!(
-                        tc.name.as_str(),
-                        "submit_goal_evidence"
-                            | "record_metric_observation"
-                            | "request_goal_decision"
-                            | "get_goal_board"
-                            | "upsert_goal_milestones"
-                            | "submit_fact_candidate"
-                            | "list_canonical_facts"
-                            | "list_conflict_tickets"
-                    ) {
-                        args["goal_id"] = json!(gid);
-                    }
-                    if matches!(
-                        tc.name.as_str(),
-                        "submit_goal_evidence" | "record_metric_observation"
-                    ) {
-                        args["task_id"] = json!(task.id);
-                    }
-                }
-                if tc.name == "resolve_milestone_review" {
-                    args["review_task_id"] = json!(task.id);
-                    args["reviewer_employee_id"] = json!(task.employee_id);
-                }
-                if tc.name == "create_subtask" {
-                    if let Some(obj) = args.as_object_mut() {
-                        if let Some(gid) = &task.goal_id {
-                            obj.insert("goal_id".into(), json!(gid));
-                            obj.insert("milestone_id".into(), json!(task.milestone_id));
-                        }
-                        if let Some(ref eid) = task.employee_id {
-                            obj.entry("employee_id".to_string())
-                                .or_insert_with(|| json!(eid));
-                        }
-                        if let Some(ref wd) = task.work_dir {
-                            obj.entry("work_dir".to_string())
-                                .or_insert_with(|| json!(wd));
-                        }
-                    }
-                } else if matches!(
-                    tc.name.as_str(),
-                    "post_task_review_note" | "reject_and_requeue_task"
-                ) {
-                    if let Some(obj) = args.as_object_mut() {
-                        if let Some(ref emp) = employee {
-                            obj.entry("reviewer_employee_id".to_string())
-                                .or_insert_with(|| json!(emp.id));
-                            obj.entry("reviewer".to_string())
-                                .or_insert_with(|| json!(emp.name));
-                        } else if let Some(ref eid) = task.employee_id {
-                            obj.entry("reviewer_employee_id".to_string())
-                                .or_insert_with(|| json!(eid));
-                        }
-                    }
-                }
 
-                let call_log = if tc.name == "resolve_milestone_review" {
-                    "[tool] 提交独立复核".to_owned()
-                } else {
-                    format!("[tool] 调用 {}({})", tc.name, tc.arguments)
-                };
-                append_log(&log_path, &call_log);
-                sink.log(&task_id, &call_log);
+                // 连续多个只读工具调用并行执行，按原始顺序回填 tool 消息
+                if is_readonly_batch && batch.len() > 1 {
+                    let par_msg = format!("[WorkSinan] 并行执行 {} 个只读工具调用…", batch.len());
+                    append_log(&log_path, &par_msg);
+                    sink.log(&task_id, &par_msg);
 
-                if tc.name == "request_clarification" {
-                    let question = args
-                        .get("question")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if question.is_empty() {
+                    let mut results: Vec<Option<(String, String, String)>> =
+                        vec![None; batch.len()];
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for (idx, tc) in batch.into_iter().enumerate() {
+                        let authorized = tools.iter().any(|def| {
+                            def.pointer("/function/name").and_then(Value::as_str)
+                                == Some(tc.name.as_str())
+                        });
+                        if !authorized {
+                            results[idx] = Some((
+                                tc.id,
+                                tc.name,
+                                "该工具不在当前任务的授权范围内".to_string(),
+                            ));
+                            continue;
+                        }
+                        let args = prepare_tool_args(&tc, &task, employee.as_ref());
+                        let call_log = format!("[tool] 调用 {}({})", tc.name, tc.arguments);
+                        append_log(&log_path, &call_log);
+                        sink.log(&task_id, &call_log);
+
+                        let shared = mcp_shared.clone();
+                        let project_id = task.project_id.clone();
+                        join_set.spawn(async move {
+                            let (raw_output, _is_err) = mcp::scope::execute(
+                                &shared,
+                                project_id.as_deref(),
+                                &tc.name,
+                                &args,
+                                is_readonly_emp,
+                            )
+                            .await;
+                            (idx, tc.id, tc.name, raw_output)
+                        });
+                    }
+
+                    while !join_set.is_empty() {
+                        let next = tokio::select! {
+                            _ = wait_cancel(&cancel) => {
+                                join_set.abort_all();
+                                let msg = "[WorkSinan] 收到中止指令，已停止并行工具调用";
+                                append_log(&log_path, msg);
+                                sink.log(&task_id, msg);
+                                aborted_during_tools = true;
+                                break;
+                            }
+                            res = join_set.join_next() => res,
+                        };
+                        match next {
+                            Some(Ok((idx, tc_id, tc_name, raw_output))) => {
+                                results[idx] = Some((tc_id, tc_name, raw_output));
+                            }
+                            Some(Err(err)) => {
+                                eprintln!("并行只读工具执行任务异常: {err}");
+                            }
+                            None => break,
+                        }
+                    }
+
+                    if aborted_during_tools {
+                        break;
+                    }
+
+                    for item in results.into_iter().flatten() {
+                        let (tc_id, tc_name, output) = item;
+                        let clipped_output: String =
+                            output.chars().take(CLOUD_TOOL_RESULT_MAX_CHARS).collect();
+                        let preview: String = clipped_output.chars().take(180).collect();
+                        let res_log = format!("[tool] {tc_name} -> {}", preview.replace('\n', " "));
+                        append_log(&log_path, &res_log);
+                        sink.log(&task_id, &res_log);
                         messages.push(json!({
                             "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": "澄清问题不能为空"
+                            "tool_call_id": tc_id,
+                            "content": clipped_output
                         }));
-                        continue;
                     }
-                    clarification_question = Some(question.to_string());
-                    break;
+                    continue;
                 }
 
-                let output = if tc.name == "write_artifact" {
-                    match execute_write_artifact(&out_dir, &args) {
-                        Ok(msg) => {
-                            sink.output_changed(&task_id);
-                            msg
-                        }
-                        Err(e) => e,
+                for tc in batch {
+                    if is_aborted(&running, &task_id) {
+                        aborted_during_tools = true;
+                        break;
                     }
-                } else {
-                    let (raw_output, _is_err) = tokio::select! {
-                        _ = wait_cancel(&cancel) => {
-                            let msg = "[WorkSinan] 收到中止指令，已停止工具调用";
-                            append_log(&log_path, msg);
-                            sink.log(&task_id, msg);
-                            break;
-                        }
-                        res = mcp::scope::execute(
-                            &mcp_shared,
-                            task.project_id.as_deref(),
-                            &tc.name,
-                            &args,
-                            employee
-                                .as_ref()
-                                .is_some_and(|e| e.permission_level == "readonly"),
-                        ) => res,
+                    if !tools.iter().any(|def| {
+                        def.pointer("/function/name").and_then(Value::as_str)
+                            == Some(tc.name.as_str())
+                    }) {
+                        messages.push(json!({"role":"tool","tool_call_id":tc.id,"content":"该工具不在当前任务的授权范围内"}));
+                        continue;
+                    }
+                    if !is_readonly_tool(&tc.name) {
+                        possibly_committed = true;
+                    }
+                    let args = prepare_tool_args(&tc, &task, employee.as_ref());
+
+                    let call_log = if tc.name == "resolve_milestone_review" {
+                        "[tool] 提交独立复核".to_owned()
+                    } else {
+                        format!("[tool] 调用 {}({})", tc.name, tc.arguments)
                     };
-                    if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
-                        if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {
-                            if !tid.is_empty() {
-                                register_child_task(&running, &task_id, tid);
+                    append_log(&log_path, &call_log);
+                    sink.log(&task_id, &call_log);
+
+                    if tc.name == "request_clarification" {
+                        let question = args
+                            .get("question")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if question.is_empty() {
+                            messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": "澄清问题不能为空"
+                            }));
+                            continue;
+                        }
+                        clarification_question = Some(question.to_string());
+                        break;
+                    }
+
+                    let output = if tc.name == "write_artifact" {
+                        match execute_write_artifact(&out_dir, &args) {
+                            Ok(msg) => {
+                                sink.output_changed(&task_id);
+                                msg
+                            }
+                            Err(e) => e,
+                        }
+                    } else {
+                        let (raw_output, _is_err) = tokio::select! {
+                            _ = wait_cancel(&cancel) => {
+                                let msg = "[WorkSinan] 收到中止指令，已停止工具调用";
+                                append_log(&log_path, msg);
+                                sink.log(&task_id, msg);
+                                aborted_during_tools = true;
+                                break;
+                            }
+                            res = mcp::scope::execute(
+                                &mcp_shared,
+                                task.project_id.as_deref(),
+                                &tc.name,
+                                &args,
+                                is_readonly_emp,
+                            ) => res,
+                        };
+                        if let Ok(parsed_out) = serde_json::from_str::<Value>(&raw_output) {
+                            if let Some(tid) = parsed_out.get("taskId").and_then(Value::as_str) {
+                                if !tid.is_empty() {
+                                    register_child_task(&running, &task_id, tid);
+                                }
                             }
                         }
-                    }
-                    raw_output
-                };
+                        raw_output
+                    };
 
-                let clipped_output: String =
-                    output.chars().take(CLOUD_TOOL_RESULT_MAX_CHARS).collect();
-                let preview: String = clipped_output.chars().take(180).collect();
-                let res_log = format!("[tool] {} -> {}", tc.name, preview.replace('\n', " "));
-                append_log(&log_path, &res_log);
-                sink.log(&task_id, &res_log);
+                    let clipped_output: String =
+                        output.chars().take(CLOUD_TOOL_RESULT_MAX_CHARS).collect();
+                    let preview: String = clipped_output.chars().take(180).collect();
+                    let res_log = format!("[tool] {} -> {}", tc.name, preview.replace('\n', " "));
+                    append_log(&log_path, &res_log);
+                    sink.log(&task_id, &res_log);
 
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": clipped_output
-                }));
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": clipped_output
+                    }));
+                }
+                if clarification_question.is_some() || aborted_during_tools {
+                    break;
+                }
             }
-            if clarification_question.is_some() {
+            if clarification_question.is_some() || aborted_during_tools {
                 break;
             }
         }
@@ -558,6 +769,7 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                     }
                 }
                 sink.status(&task_id, "waiting_review", last_progress);
+                crate::scheduler::wake_tasks();
                 sink.notify(
                     "AI 请求澄清",
                     &format!("「{}」需要你确认：{question}", task.title),
@@ -579,14 +791,33 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
                 "role": "user",
                 "content": "工具调用已结束，请不要再调用任何工具。请直接根据以上上下文与工具结果，输出结构清晰、可直接审阅的最终中文 Markdown 交付结论。"
             }));
+            let mut synth_buf = String::new();
+            let mut synth_flush = Instant::now();
             let synth_res = tokio::select! {
                 _ = wait_cancel(&cancel) => None,
-                res = cloud_llm::chat_step_with_tools(&cloud_cfg, &messages, &[]) => Some(res),
+                res = cloud_llm::chat_step_stream_with_tools_for_tier(
+                    &cloud_cfg,
+                    active_tier,
+                    &messages,
+                    &[],
+                    |delta| {
+                        synth_buf.push_str(delta);
+                        if synth_buf.contains('\n')
+                            || synth_buf.chars().count() >= STREAM_LOG_FLUSH_CHARS
+                            || synth_flush.elapsed() >= STREAM_LOG_FLUSH_INTERVAL
+                        {
+                            flush_stream_buffer(&mut synth_buf, &log_path, &sink, &task_id);
+                            synth_flush = Instant::now();
+                        }
+                    },
+                ) => Some(res),
             };
+            flush_stream_buffer(&mut synth_buf, &log_path, &sink, &task_id);
             if let Some(Ok(step)) = synth_res {
                 total_input_tokens += step.input_tokens;
                 total_output_tokens += step.output_tokens;
                 total_tokens += step.total_tokens;
+                total_cached_tokens += step.cached_tokens;
                 if !step.content.trim().is_empty() {
                     final_reply = step.content;
                 }
@@ -742,11 +973,18 @@ pub(crate) fn launch_cloud(ctx: CloudLaunchCtx) -> Result<(), String> {
             }
         }
 
-        let summary =
-            format!("[WorkSinan] 云端执行结束：状态 {status}，累计消耗 {total_tokens} tokens");
+        let cache_note = if total_cached_tokens > 0 {
+            format!("（其中缓存命中 {total_cached_tokens} tokens）")
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "[WorkSinan] 云端执行结束：状态 {status}，累计消耗 {total_tokens} tokens{cache_note}"
+        );
         append_log(&log_path, &summary);
         sink.log(&task_id, &summary);
         sink.status(&task_id, status, progress);
+        crate::scheduler::wake_tasks();
 
         if aborted {
             sink.notify("任务已中止", &format!("「{}」已手动中止", task.title));
@@ -848,5 +1086,67 @@ mod tests {
         assert!(safe_artifact_path(dir.path(), "C:\\a.txt").is_err());
         let ok = safe_artifact_path(dir.path(), "reports/RESULT.md").unwrap();
         assert_eq!(ok, dir.path().join("reports").join("RESULT.md"));
+    }
+
+    #[test]
+    fn select_model_tier_routes_vision_reasoning_fast_and_standard() {
+        let mut task = Task::new(
+            "修复分页按钮样式".into(),
+            String::new(),
+            None,
+            false,
+            vec![],
+        );
+        assert_eq!(select_model_tier(&task, false), ModelTier::Standard);
+        assert_eq!(select_model_tier(&task, true), ModelTier::Vision);
+
+        task.title = "每日巡检日报汇总".into();
+        assert_eq!(select_model_tier(&task, false), ModelTier::Fast);
+
+        task.title = "系统核心架构深度评审".into();
+        assert_eq!(select_model_tier(&task, false), ModelTier::Reasoning);
+
+        task.title = "普通标题".into();
+        task.tags = vec!["milestone-review".into()];
+        assert_eq!(select_model_tier(&task, false), ModelTier::Reasoning);
+    }
+
+    #[test]
+    fn partition_tool_call_batches_groups_consecutive_readonly_calls() {
+        let calls = vec![
+            OpenAiToolCall {
+                id: "1".into(),
+                name: "search_workspace_docs".into(),
+                arguments: "{}".into(),
+            },
+            OpenAiToolCall {
+                id: "2".into(),
+                name: "web_search".into(),
+                arguments: "{}".into(),
+            },
+            OpenAiToolCall {
+                id: "3".into(),
+                name: "write_artifact".into(),
+                arguments: "{}".into(),
+            },
+            OpenAiToolCall {
+                id: "4".into(),
+                name: "list_tasks".into(),
+                arguments: "{}".into(),
+            },
+            OpenAiToolCall {
+                id: "5".into(),
+                name: "get_goal_board".into(),
+                arguments: "{}".into(),
+            },
+        ];
+        let batches = partition_tool_call_batches(calls);
+        assert_eq!(batches.len(), 3);
+        assert!(batches[0].0);
+        assert_eq!(batches[0].1.len(), 2);
+        assert!(!batches[1].0);
+        assert_eq!(batches[1].1[0].name, "write_artifact");
+        assert!(batches[2].0);
+        assert_eq!(batches[2].1.len(), 2);
     }
 }

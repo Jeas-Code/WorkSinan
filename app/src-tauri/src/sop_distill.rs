@@ -863,7 +863,13 @@ pub async fn distill_from_evidence(
         hint_line, req.include_anti_patterns, req.include_verify_cmd, evidence.prompt_context
     );
 
-    let chat = cloud_llm::chat_json(&cfg, DISTILL_SYSTEM_PROMPT, &user_prompt).await?;
+    let chat = cloud_llm::chat_json_with_tier(
+        &cfg,
+        cloud_llm::ModelTier::Fast,
+        DISTILL_SYSTEM_PROMPT,
+        &user_prompt,
+    )
+    .await?;
     parse_llm_draft_json(&chat.value, req, evidence, chat.total_tokens)
 }
 

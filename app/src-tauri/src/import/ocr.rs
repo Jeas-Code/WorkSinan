@@ -128,7 +128,9 @@ pub(crate) async fn ocr_image_with_cloud(
             { "type": "image_url", "image_url": { "url": data_url } }
         ]
     })];
-    let step = cloud_llm::chat_step_with_tools(cfg, &messages, &[]).await?;
+    let step =
+        cloud_llm::chat_step_with_tools_for_tier(cfg, cloud_llm::ModelTier::Vision, &messages, &[])
+            .await?;
     let trimmed = step.content.trim().to_string();
     if trimmed.is_empty() {
         return Err("视觉模型未返回识别内容".to_string());

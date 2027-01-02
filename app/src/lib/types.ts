@@ -1088,6 +1088,7 @@ export interface MemoryItem {
   status: "active" | "pending_confirm" | "archived" | string;
   createdAt: string;
   updatedAt: string;
+  lastHitAt?: string | null;
 }
 
 export interface SaveMemoryInput {
@@ -1180,6 +1181,9 @@ export interface CloudLlmConfig {
   model: string;
   hasApiKey: boolean;
   embeddingModel: string;
+  fastModel: string;
+  reasoningModel: string;
+  visionModel: string;
   configured: boolean;
 }
 
@@ -1189,6 +1193,9 @@ export interface SaveCloudLlmInput {
   apiKey?: string | null;
   clearApiKey?: boolean;
   embeddingModel?: string | null;
+  fastModel?: string | null;
+  reasoningModel?: string | null;
+  visionModel?: string | null;
 }
 
 export interface CloudLlmTestResult {
